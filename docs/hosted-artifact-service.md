@@ -323,13 +323,13 @@ second range or retry.
 | --- | --- |
 | MCP JSON body | 6 MiB, enforced before JSON parsing |
 | Inline decoded content | 4 MiB |
-| One transfer | 128 MiB |
+| One transfer | 128 MiB, configurable up to 1 GiB when staging quotas permit |
 | Reserved transfer staging, all principals | 512 MiB |
 | Reserved transfer staging, one principal | 128 MiB |
 | Input processing chunk | At most 1 MiB, with smaller core streaming buffers |
 | Concurrent requests | 16 globally, 4 per principal |
 | Live transfer grants | 256 globally, 16 per principal |
-| Grant lifetime | At most 300 seconds and never beyond the issuing token's expiry |
+| Grant lifetime | 300 seconds, configurable up to 900 seconds, never beyond the issuing token's expiry |
 | Request lifetime | 60 seconds, including streaming bodies |
 
 Capacity is reserved for inline writes and pending transfers, and remains held
