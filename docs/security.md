@@ -101,7 +101,13 @@ Desktop notifications, when enabled by the user, are attention signals only. The
 
 ## Dependency audit policy
 
-The scheduled dependency audit fails on high-severity advisories. The only current RustSec exception is `RUSTSEC-2023-0071` (Marvin timing attack in `rsa`), which has no fixed release and is pulled transitively by reqsign's optional Azure client-certificate/JWT support. Infimount does not enable or expose that credential mode. The exact exception is passed to `cargo audit` in `.github/workflows/deps-audit.yml` and must be removed when a fixed `rsa` release is available. JavaScript production audits have no ignored advisories.
+The dependency audit blocks RustSec vulnerabilities regardless of severity, except for three documented scopes enforced by [.github/workflows/deps-audit.yml](../.github/workflows/deps-audit.yml):
+
+- [`RUSTSEC-2023-0071`](https://rustsec.org/advisories/RUSTSEC-2023-0071.html), the Marvin timing attack in `rsa`, has no fixed release. It is pulled transitively by reqsign's optional Azure client-certificate/JWT support, which Infimount does not enable or expose. The audit verifies the documented inverse dependency tree. Remove the exception when a fixed `rsa` release is available.
+- [`RUSTSEC-2026-0462`](rmcp-scoped-rustsec-exception.md) affects rmcp Streamable HTTP clients. A resolved-feature guard restricts Infimount to the unaffected server and stdio scope until the tracked rmcp upgrade removes the exception.
+- [`RUSTSEC-2026-0620`](curve25519-scoped-rustsec-exception.md) explicitly excludes x-only X25519 multiplication. An all-features, all-targets dependency guard allows only the pinned `age 0.11.5` to `x25519-dalek 2.0.1` to `curve25519-dalek 4.1.3` path. All other curve versions must be patched releases at least `5.1.0`.
+
+These scoped exceptions do not claim the affected crate versions are patched. JavaScript production audits have no ignored advisories.
 
 ## MCP Audit Log
 

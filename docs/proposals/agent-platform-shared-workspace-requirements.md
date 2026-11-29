@@ -2,245 +2,317 @@
 
 Status: **proposal, not approved.** This document is decision input under the
 [product scope and decision gate](../../PRODUCT.md#product-scope-and-decision-gate).
-It does not schedule work. Each item below needs acceptance in an ADR (or an
-amendment to [ADR 0012](../adr/0012-hosted-artifact-data-plane.md) /
+It does not schedule work or add release blockers to the accepted artifact
+service. Each extension needs acceptance in an ADR (or an amendment to
+[ADR 0012](../adr/0012-hosted-artifact-data-plane.md) /
 [ADR 0013](../adr/0013-artifact-integrations-and-distribution.md)) before
-implementation PRs start.
+implementation PRs start. Merging this proposal does not record that acceptance.
 
-Baseline evaluated: `main` at the v0.8.2-rc.1 source candidate (PRs #257, #260,
-#261, #262).
+Baseline evaluated: `8a752c8f93f79602a291c3fcf3fac1bb3deced75`, the unpublished
+v0.8.2-rc.1 source candidate after PRs #257, #260, #261, #262 and #263. See
+[acceptance evidence](../artifact-acceptance-review.md). Synthetic qualification
+does not establish live identity-provider or production deployment compatibility.
 
-## 1. Use case
+## 1. Use case and architecture decision
 
-A multi-tenant agent platform runs:
+A multi-tenant agent platform runs a no-code workflow builder, a LangChain
+`deepagents` runtime with a working file tree, and untrusted code in per-run
+Kubernetes containers. Its container-local files currently disappear after a run.
+The platform wants governed persistent storage over operator-owned S3-compatible
+storage, including on-premises deployments, so that:
 
-- a no-code workflow builder whose nodes call LLM agents,
-- a deep-agent runtime (LangChain `deepagents`) that keeps a working file tree,
-- untrusted code-execution sandboxes (one container per run) started on Kubernetes.
+1. An agent or sandbox creates a script, report, chart or dataset.
+2. Later steps and later runs can read and update working files.
+3. A human opens an artifact through the platform UI, including repeated access
+   later and, if explicitly authorized, sharing with another tenant member.
 
-Today the files an agent or sandbox writes live in container-local temporary
-storage and disappear when the run ends. The platform needs **one governed,
-distributed storage layer** so that:
+One storage service is an architectural option, not a demonstrated prerequisite.
+The decision must compare an existing mutable workspace plus explicit Infimount
+publication, an independently operated workspace service reusing the core, and
+an expanded Infimount hosted service. Compare authority boundaries, operating
+cost, maintenance and the effect on the primary desktop storage browser.
 
-1. An agent or sandbox creates a file (code, report, chart, dataset).
-2. Later steps of the same run, and later runs, can read and update it.
-3. The platform shows the file to the human who started the run and gives them a
-   **link they can open from the chat or workflow UI**, possibly later, possibly
-   more than once, possibly to share with a colleague in the same tenant.
-4. Storage is S3-compatible object storage the operator already runs
-   (including air-gapped, on-premises S3).
+## 2. What the source candidate already provides
 
-## 2. What rc.1 already provides
-
-| Need | rc.1 capability | Fit |
+| Need | Current capability | Fit |
 | --- | --- | --- |
-| Distributed backing store | Hosted service over S3-compatible storage via OpenDAL | Good |
-| Agent access protocol | Stateless Streamable HTTP MCP: `list_dir`, `stat_path`, `read_file`, `write_file`, uploads, downloads | Good |
-| Binary files | base64 `write_file` (#249) and staged uploads with size + SHA-256 | Good |
-| Per-user isolation | Grants intersect verified principal, scopes and storage policy | Good model, static mapping (see R1) |
-| Platform-owned link URLs | Delegated issuer webhook (`delivery.mode: delegated`) | Partial (see R3) |
-| Observability | Sanitized audit stream, OTLP counters | Good |
-| Container deployment | Non-root read-only image, Kubernetes example manifests | Partial (see R11) |
-| In-process Python access | Native `infimount` wheel with explicit S3 config | Not suitable for a multi-tenant service (see R10) |
+| Backing store | Hosted S3-compatible storage through OpenDAL | Fits artifact persistence |
+| Agent access | Stateless Streamable HTTP MCP with list, stat, read, create-only write and transfers | Fits the accepted artifact contract |
+| Binary files | Base64 writes and staged uploads with size and SHA-256 verification | Implemented |
+| Per-user isolation | Verified principal, static server grants, scopes and storage policy | Intentional static mapping, see R1 |
+| Human downloads | Delegated platform URL, platform login and server-side OAuth relay | Qualified for short-lived, single-use access, see R3 |
+| Observability | Sanitized audit stream and OTLP counters | Implemented |
+| Deployment | Non-root read-only container and single-replica Kubernetes examples | No production or HA qualification, see R5/R11 |
+| Embedded Python | Native wheel with trusted application-owned configuration | No hostile-code isolation boundary, see R10 |
 
-## 3. Gaps
+## 3. Conditional requirements
 
-Priority: **P0** blocks the use case; **P1** needed for production; **P2** improves it.
+**P0** means prerequisite for the proposed scenario, **P1** means an additional
+production capability, and **P2** means an optional extension. They are not
+retroactive rc.1 requirements. R6 is P0 wherever untrusted sandboxes receive
+storage access. R7 is P0 wherever scheduled jobs need another user's authority.
 
-### R1 (P0): dynamic per-principal grants
+### R1 (P0): scalable per-principal authorization
 
-**Problem.** Grants are a static list of `(issuer, subject, tenant, client_id,
-prefix)` in the config file. Adding a user means editing config and restarting
-the single replica, which also invalidates every live grant. A platform with
-thousands of users cannot enumerate them.
+**Problem.** Current grants enumerate `(issuer, subject, tenant, client, prefix)`
+in operator configuration. Updating that mapping requires restart and invalidates
+in-memory grants. Enumerating users is possible within the 1,024-grant and
+1 MiB configuration limits, but those caps and restarts constrain scaling.
 
-**Requirement.** Support grant *templates* that derive a canonical prefix from
-verified claims, for example `tenants/{tenant}/users/{sub}`, while keeping the
-current guarantees:
+**Requirement.** Compare trusted platform/control-plane grant provisioning with
+operator-owned templates derived from verified identity. If templates are chosen:
 
-- each substituted value is validated as one canonical path segment (no `/`,
-  dot segments, escapes, controls), and rejected rather than encoded;
-- templates are operator configuration, never caller input;
-- optional shared prefixes per tenant (`tenants/{tenant}/shared`) with separate
-  scopes.
+- Identity mapping must include an issuer namespace or another explicitly
+  collision-free mapping. Identical subject/tenant strings across issuers must
+  not silently share a prefix. Any intended aliases require operator ownership.
+- Tenant membership and claim sources must be authoritative. A signed claim alone
+  does not authorize a new prefix. Scopes and storage policy still intersect the
+  resulting grant, including denial when confirmation is required.
+- Each substituted segment must have one canonical representation, with defined
+  Unicode/reserved-name rules and rejection of separators, dot segments, escapes
+  and controls. Templates and shared-prefix permissions are never caller input.
+- Policy revisions, revocation and outstanding-grant invalidation need explicit
+  semantics before configuration can change without restarting.
 
-**Acceptance.** Two users unknown at startup get isolated prefixes with no
-restart; a claim containing `../`, `/`, `%2F` or a control character is rejected
-before any storage call.
+**Acceptance.** Provision two previously unknown users without restart and prove
+isolation. Reject traversal/encoded aliases, missing or conflicting claims and
+unintended cross-issuer collisions before storage access. A valid mapping must
+still fail when scope or storage policy denies the operation.
 
-### R2 (P0): identity-provider compatibility
+### R2 (P0): qualify the selected identity provider
 
-**Problem.** The verifier requires the RFC 9068 profile: header `typ` of
-`at+jwt`, and claims `client_id`, `tenant_id` and `jti`. Many deployed OIDC
-providers issue access tokens with `typ: JWT`, carry the client in `azp`, and
-have no tenant claim (tenancy may come from a group, an organization claim or a
-platform lookup). This has **not** been checked against a real provider yet; it
-needs a live token sample before design.
+**Problem.** The verifier accepts `at+jwt` or `application/at+jwt` and requires
+`client_id`, `jti` and an Infimount-specific `tenant_id`. The tenant claim is not
+an RFC 9068 requirement. For example, Auth0's documented default access-token
+profile uses `JWT` and `azp` and omits `jti`, while its RFC 9068 profile supplies
+`at+jwt`, `client_id` and `jti`. Organization claims are conditional. See the
+[provider profiles](https://auth0.com/docs/secure/tokens/access-tokens/access-token-profiles)
+and [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068.html).
 
-**Requirement.** Configurable claim mapping per issuer (tenant claim name or a
-fixed tenant per issuer, client from `client_id` or `azp`), and an explicit,
-opt-in allowance for `typ: JWT` per issuer. Defaults remain the strict RFC 9068
-profile.
+**Requirement.** First qualify the actual chosen provider and evaluate its
+RFC 9068 configuration or a trusted exchange/broker. If compatibility behavior
+is necessary, define issuer-specific tenant/client mappings, permitted token
+types, access-token versus ID-token discrimination and behavior when `jti` is
+absent. Merely allowing `JWT` and mapping `azp` is insufficient. Preserve pinned
+issuer, audience, algorithm, signature, time, scope and replay protections.
+Strict verification remains the default.
 
-**Acceptance.** Qualification against at least one widely deployed provider's
-real tokens, with the strict profile still the default and still tested.
+**Acceptance.** Use controlled provider test accounts to qualify accepted access
+tokens and rejected ID tokens, wrong audiences, conflicting/missing claims and
+expired authority. Preserve strict-profile regression coverage. No live provider
+has been qualified by this review, and bearer tokens must not enter repository
+fixtures or logs.
 
-### R3 (P0): links a human can actually use
+### R3 (P0): durable, reusable and explicitly shared artifact access
 
-**Problem.** A download grant today is single-use, at most 300 seconds, bound to
-the same issuer, subject, tenant **and OAuth client**, and lost on restart. In
-practice:
+**Problem.** The existing platform login plus server-side OAuth relay already
+lets a human open an artifact. The platform session can differ from the storage
+client, while the relay uses the authorized original storage principal. Direct
+redemption with another OAuth client is intentionally denied. This flow is
+qualified in the [production-process harness](../../scripts/qualify-hosted-process.py).
 
-- An agent creates the file using the agent's client; the human opens the
-  platform UI, which uses a different client, so redemption is rejected.
-- A link posted in a chat message is dead after five minutes or one click,
-  including a range request or browser retry.
-- A colleague in the same tenant cannot open it.
+Current transfer grants are single-use and process-local. Their default maximum
+lifetime is 300 seconds, configurable up to 900 seconds and always capped by the
+issuing token's expiry. A second range or retry needs a fresh grant. These grants
+do not themselves provide durable, reusable or cross-user shares.
 
-**Requirement.** A durable *share* object separate from a one-shot transfer grant:
+**Requirement.** Compare a platform-owned durable URL/index that obtains a fresh
+owner-authorized transfer on each visit with a service-owned durable share object.
+Neither may bypass current authorization. For whichever design is approved:
 
-- redeemable by the same subject/tenant through any of a configured set of
-  trusted clients;
-- multi-use within a configurable lifetime (hours to days), revocable by its
-  owner and by the operator;
-- optional audience beyond the owner: named users, or the whole tenant, decided by
-  an operator-configured authorization callback (so the platform's existing
-  sharing model stays the source of truth);
-- inline display for an operator allow-list of safe types (images, PDF, plain
-  text, CSV) with a sandboxed content-security policy; all other types stay
-  `attachment` + `application/octet-stream`.
-- anonymous public links stay out of scope unless separately decided.
+- Bind access to an immutable object version or verified copy and reauthorize
+  each request. Define persistence, lifetime and owner/operator revocation.
+- Cross-client or cross-user access requires explicit trusted-client and audience
+  policy. An authorization callback, if used, must fail closed and have bounded
+  latency. Same-tenant membership alone must not imply sharing permission.
+- Keep anonymous public links outside scope unless separately approved.
+- Treat inline preview as a separate decision. MIME allow-lists and CSP alone do
+  not make images, PDFs, text or CSV safe. Define isolated-origin/credential
+  handling, sandboxed rendering, `nosniff`, version binding and active-content
+  rejection. Preserve attachment fallback for unqualified content.
 
-**Acceptance.** A file written by an agent client is opened by the same user
-through the platform UI client 24 hours later, twice; a second tenant member is
-admitted only when the callback allows it; revocation takes effect on the next
-request; a non-allow-listed type is never rendered inline.
+**Acceptance.** Open the exact artifact through the platform UI 24 hours later,
+twice, obtaining fresh transfer authority where needed. Admit another member only
+when authorized, deny other tenants/clients and callback failure, and enforce
+revocation on the next request. Test retries/ranges through the chosen relay and
+prove unqualified content cannot execute in the platform's credential context.
 
-### R4 (P0): a mutable working area for agents
+### R4 (P0): a mutable working area somewhere in the architecture
 
-**Problem.** The hosted surface is create-only: no overwrite, edit, delete or
-move. Agents iterate (write a script, fix it, rerun it). The deep-agent backend
-contract needs those operations: `deepagents` 0.7.13 `BackendProtocol` exposes
-`ls`, `read`, `write`, `edit`, `delete`, `glob`, `grep`, `upload_files` and
-`download_files` (checked by importing the installed package).
+**Problem.** Hosted artifact publication is intentionally create-only. In
+[`deepagents==0.7.13`](https://pypi.org/project/deepagents/0.7.13/), `BackendProtocol`
+exposes `ls`, `read`, `write`, `edit`, `glob`, `grep`, binary upload/download and
+optional recursive `delete`. `write` creates or overwrites, and `edit` performs
+exact string replacement. There is no move method. The base permits subset
+implementations and provides asynchronous wrappers. These facts were checked
+against the exact published wheel's `deepagents/backends/protocol.py`.
 
-**Requirement.** Two zones per principal or run:
+**Requirement.** Decide whether the runtime uses an existing mutable backend
+with explicit publication to Infimount or a separately approved hosted workspace
+zone. A full mutable Infimount backend is not implied by the runtime contract.
+For any hosted mutations, define version preconditions, edit conflict behavior,
+bounded search and optional deletion. Move is a separate platform requirement.
+Published objects retain create-only, hash-verified semantics and receipts.
 
-- **workspace zone**: overwrite, edit (replace content with an
-  expected-version or ETag precondition), delete, move and `glob`. `grep` may be
-  bounded or left to the client;
-- **published zone**: today's create-only, hash-verified semantics. Promotion
-  from workspace to published is an explicit create-only copy with a receipt,
-  matching the existing desktop publication model.
+File operations do not supply execution or make remote files visible in a
+sandbox. In this pinned version, `SandboxBackendProtocol` adds execution and
+`CompositeBackend` routes execution to its default backend. Define the handoff
+between storage and the actual per-run container.
 
-**Acceptance.** A `deepagents` backend adapter implements every
-`BackendProtocol` method against the hosted service, with integration tests for
-each; published objects are still never overwritten.
+**Acceptance.** Qualify each advertised method through synchronous and
+asynchronous entry points, including overwrite, exact-string edit ambiguity and
+concurrent conflicts, read pagination, bounded glob/literal grep, ordered binary
+batch results and per-file errors. Test optional deletion if advertised. Show
+write → sandbox reads/runs → explicit publication of the exact output. Published
+objects must remain immutable.
 
-### R5 (P0): durable state and more than one replica
+### R5 (P0 for HA): durable bytes, coordinated state and multiple replicas
 
-**Problem.** Cursors, grants, budgets and replay state are in memory, and only
-one replica is supported. A restart or reschedule kills every outstanding link
-and in-flight upload; one replica is a single point of failure for every agent
-run.
+**Problem.** Committed S3 objects survive a service restart. Cursors, grants,
+budgets and replay state are process-local. Upload stages and download snapshots
+use private local files. Remote-upload stages and download snapshots are unlinked
+and descriptor-owned, while local-upload stages stay privately named for atomic
+publication. A shared metadata database alone cannot make those bytes available
+to another replica. The current contract supports one replica and invalidates
+outstanding transfers on restart.
 
-**Requirement.** Pluggable shared state (Redis-protocol store and/or
-PostgreSQL) for grants, shares, replay protection and quotas, with at least two
-replicas behind one Service. In-memory state stays the default for single-node
-use.
+**Requirement.** Decide which layer owns durable state and immutable bytes before
+designing durable R3 shares. Evaluate a shared state store and a portable staging
+or immutable object-version strategy together. Define globally atomic grant
+claims, quota reservations, commit ownership/fencing, cleanup and create-only
+publication. Specify which in-flight operations survive loss and which fail with
+safe recovery. Preserve bounded single-node operation as an option.
 
-**Acceptance.** A link created through replica A is redeemed through replica B;
-a rolling restart loses no share and double-spends no single-use grant.
+**Acceptance.** A share created through A works through B and after a rolling
+restart. Abruptly terminate A with an active upload/download and verify the
+defined recovery without leaked capacity or partial publication. Concurrent
+redemption consumes a one-shot grant once, and simultaneous creates through
+different replicas produce one winner without overwriting existing bytes.
 
-### R6 (P1): sandbox ingress and egress credentials
+### R6 (P0 for untrusted sandboxes): restricted ingress and egress
 
-**Problem.** Sandboxes run untrusted code. Handing them the user's OAuth token
-grants everything that token allows for up to an hour.
+**Problem.** Untrusted code must not receive a broad user token or backend
+credential. A file-storage API is not itself a sandbox boundary.
 
-**Requirement.** The trusted platform backend can mint a short-lived credential
-bound to one prefix (for example `runs/{run_id}/`), one direction (read, write or
-both), a byte budget and an expiry no longer than the run. Plus a plain HTTP
-contract (and a tiny static CLI) usable from any container image with `curl`,
-including directory upload/download as a tar stream.
+**Requirement.** Compare a trusted platform proxy with narrowly delegated
+credentials. Restrict prefix, operation/direction, byte budget and expiry to the
+run, with revocation and no ability to delegate or create shares. Define a plain
+HTTP handoff usable from the selected container images. A static CLI or tar
+transport is optional and needs separate packaging and path-confinement review.
 
-**Acceptance.** A sandbox credential cannot read or write outside its prefix,
-cannot create shares, and stops working at expiry or when the platform revokes
-the run.
+**Acceptance.** Untrusted code cannot escape its prefix, exceed its budget,
+create shares, obtain underlying authority or continue after expiry/revocation.
+If archive transfer is selected, reject traversal, links and expansion beyond
+budgets. Qualify this boundary before admitting untrusted execution.
 
-### R7 (P1): acting on behalf of a user
+### R7 (P0 for scheduled user work): acting on behalf of a user
 
-**Problem.** Scheduled and webhook-triggered workflows run as a platform service
-account, with no interactive user token. Files must still land in, and be
-downloadable from, the owning user's prefix.
+**Problem.** Scheduled/webhook jobs may lack an interactive user's token but need
+to publish into that user's authorized prefix.
 
-**Requirement.** Either RFC 8693 token exchange accepted from a configured
-service client, or an operator-configured *delegation grant* letting a named
-service client act for subjects in a tenant. The audit record carries both actor
-and subject.
+**Requirement.** Evaluate a provider-supported token exchange or narrowly
+configured delegation. Define allowed actor, subject, tenant, scope and lifetime
+without trusting a caller-supplied subject. Audit both actor and subject, preserve
+policy checks and revoke delegation when ownership or service permission changes.
 
-**Acceptance.** A service-client write appears in the user's prefix, the user can
-open it via R3, and the audit record names both identities.
+**Acceptance.** An authorized service write is visible to the owner via R3 with
+both identities audited. Reject an arbitrary subject, another tenant, excessive
+scope and revoked/expired delegation. Never expand authority by changing a path.
 
-### R8 (P1): run-scoped workspaces, retention and quotas
+### R8 (P1): run ownership, retention and committed quotas
 
-**Requirement.** On-demand creation of `runs/{run_id}` or `threads/{thread_id}`
-prefixes under the owner; retention policies (time to live per zone, cleanup job
-that respects shares); per-user and per-tenant byte and object quotas on
-committed data, not only staging.
+**Requirement.** Define run/thread prefix ownership and byte/object quotas for
+committed data as well as staging. Choose whether a share pins an immutable copy,
+defers deletion or is revoked by deletion. Specify physical deletion, owner
+deletion and retention separately, with quota accounting for pinned versions.
+Reserve declared capacity before staging and enforce actual usage atomically
+across replicas. Define cleanup of abandoned reservations.
 
-**Acceptance.** Expired workspace data is removed without breaking an active
-share; a principal over quota gets a stable error code before bytes are staged.
+**Acceptance.** Race cleanup with redemption, revocation, mutation and owner
+deletion and verify the chosen semantics. Concurrent writes cannot exceed quotas.
+Reject over-budget admission before staging and reclaim abandoned capacity.
 
-### R9 (P1): larger files
+### R9 (P1): resumable and larger transfers
 
-**Requirement.** Transfers above 128 MiB (datasets, model outputs) using
-resumable multipart upload with per-part checksums, keeping today's no-partial-
-publish guarantee.
+**Requirement.** Existing transfers default to 128 MiB and can be configured up
+to 1 GiB when staging quotas permit. Establish actual size/concurrency needs
+before raising that ceiling. Resumable multipart upload is a separate extension
+requiring part identity/checksums, bounded sessions, whole-object verification,
+expiry and atomic create-only completion.
 
-### R10 (P1): client libraries
+**Acceptance.** Resume interrupted transfers, reject changed/foreign/replayed
+parts and checksum failures, and prove no partial destination appears. Exercise
+configured size/quota boundaries, cancellation and abandoned-session cleanup.
 
-**Requirement.** A thin Python client (HTTP + MCP, no embedded storage
-credentials) and an optional `deepagents` backend package built on it. The
-existing native wheel stays for trusted single-tenant embedding; its docs should
-say it is not a multi-tenant service boundary.
+### R10 (P1): client libraries and runtime adapters
 
-### R11 (P1): on-premises and air-gapped deployment
+**Requirement.** Evaluate a thin authenticated Python HTTP/MCP client and an
+optional adapter for the R4 architecture. Native `infimount` remains appropriate
+for trusted embedding with application-owned configuration, including a trusted
+application that supplies its own tenant isolation. It is not an independent
+request-authentication or hostile-code boundary. See
+[Python authority rules](../python-bindings.md#authority-and-configuration).
 
-**Requirement.** A Helm chart (values for issuer, storage, ingress, state store,
-NetworkPolicy), image digests mirrored to private registries, no runtime
-downloads, and configuration reload without dropping durable shares (after R5).
+**Acceptance.** The selected network client retains no backend credentials and
+handles typed denials, expiry, pagination and exact binary bytes without leaking
+tokens. Pin and qualify any advertised runtime/version contract through R4.
+
+### R11 (P1): on-premises and air-gapped operation
+
+**Requirement.** Establish the deployment matrix before selecting Helm or other
+packaging. Cover mirrored image digests, offline dependencies, private issuer/JWKS,
+storage/ingress/state-store configuration, NetworkPolicy and secret rotation.
+Any reload must apply R1 revocation and R5 durability rules.
+
+**Acceptance.** Install and restart in a test environment with external egress
+blocked. Exercise certificate/key rotation, unavailable dependencies, denied
+ingress bypass, supported reloads and recovery with the chosen replica count.
 
 ### R12 (P2): change events
 
-Webhook or queue notification on publish, share creation and redemption so the
-platform can post "your file is ready" messages and keep its own index current.
+**Requirement.** Evaluate webhook/queue notifications for publication and sharing.
+Define delivery guarantees, event IDs, authorization, retry bounds and retention.
+
+**Acceptance.** Duplicate, delayed and reordered delivery cannot create duplicate
+UI artifacts or leak another tenant's metadata. Consumer outage has bounded cost.
 
 ### R13 (P2): artifact metadata and listing
 
-Attach bounded metadata (run ID, workflow ID, agent name, tags) at write time and
-list a principal's artifacts filtered by it, so the UI can show "files from this
-run".
+**Requirement.** Attach bounded run/workflow/agent metadata and support authorized
+filtering with stable pagination. Define who may set each field and index cost.
 
-### R14 (P2): content scanning hook
+**Acceptance.** Filters cannot reveal unauthorized artifacts or counts. Oversized
+metadata fails before publication, and concurrent updates preserve defined paging.
 
-Optional operator-configured scan (for example ClamAV over ICAP) before an object
-becomes published or shareable, failing closed when the scanner is unavailable.
+### R14 (P2): content scanning
 
-## 4. Suggested order
+**Requirement.** Evaluate an operator-configured scanner before publication or
+sharing. Bind its verdict to the exact immutable bytes and scanner policy/version.
+Define bounded quarantine, timeout, rescan and cleanup behavior. Scanning does
+not replace the separate preview isolation decision.
 
-1. Decision record covering R1–R5 (the minimum for the use case).
-2. R2 live-token check first. It is cheap and may change the R1/R3 design.
-3. R1 → R4 → R3 → R5, then R6/R7 together (both are credential minting).
-4. R8–R11 for production, R12–R14 as demand appears.
+**Acceptance.** Scanner outage/timeouts fail closed for gated publication or
+sharing. Reject a verdict for different bytes and test cleanup/retry without
+exposing quarantined content or unbounded resource consumption.
 
-## 5. Open questions for the reviewer
+## 4. Decision and qualification order
 
-- Should the workspace zone (R4) live in this service, or should the agent
-  runtime keep a mutable scratch area elsewhere and use Infimount only for
-  published artifacts? The second keeps ADR 0012's create-only scope but leaves
-  the distributed-scratch problem unsolved.
-- Is tenant-wide or named-user sharing (R3) in scope, or only "same user,
-  different client, longer lifetime"?
-- Which state store is acceptable as a dependency for R5?
-- Does a hosted shared workspace still fit the product thesis, or should it be a
-  separate repository that reuses `infimount_core`?
+1. Decide the product boundary and architecture alternatives in section 1.
+2. Qualify the selected provider (R2) and define authoritative identity (R1).
+3. Define workspace/execution separation (R4), sandbox authority (R6) and any
+   scheduled delegation (R7) required by the chosen first scenario.
+4. Resolve durable byte/state ownership (R5) and retention semantics (R8) before
+   implementing durable sharing (R3) or making a multi-replica claim.
+5. Approve a bounded first slice and its automated gates. Schedule R9–R14 only
+   where the chosen scenario and evidence justify them.
+
+## 5. Open decisions
+
+- Which workspace alternative meets the need with the least additional product
+  and operational surface while preserving the desktop-first thesis?
+- Is platform-owned durable access sufficient, or are service-owned shares and
+  named-user/tenant audiences required? Is inline preview independently needed?
+- Which provider, authority broker, state store and durable byte strategy can the
+  operator support, including offline operation and recovery?
+- What measured file sizes, run concurrency, retention and availability targets
+  determine the first implementation and its acceptance environment?
