@@ -16,9 +16,16 @@ const requireCondition = (condition, message) => {
 };
 
 export class GitHubRequestError extends Error {
-  constructor(status) {
-    super(`GitHub request failed with HTTP ${status}`);
+  constructor(status, { method, route, requestId } = {}) {
+    const safeRequestId = typeof requestId === "string" && requestId.length <= 128
+      && /^[0-9a-f]+(?::[0-9a-f]+)+$/i.test(requestId) ? requestId : undefined;
+    const operation = method && route ? ` (${method} ${route})` : "";
+    super(`GitHub request failed with HTTP ${status}${operation}${safeRequestId ? ` [request ${safeRequestId}]` : ""}`);
+    this.name = "GitHubRequestError";
     this.status = status;
+    this.method = method;
+    this.route = route;
+    this.requestId = safeRequestId;
   }
 }
 
@@ -91,7 +98,10 @@ export async function prepareCandidate(options) {
   const existing = await resolveReleaseTag(request, tag, true);
   requireCondition(existing === null || existing === sha, "candidate tag already identifies a different commit");
   await requireUnpublishedRelease(request, tag);
-  if (!publish) return { tag, source_commit: sha, status: "validated", existing_tag: existing !== null };
+  if (!publish) return {
+    tag, source_commit: sha, status: "validated", existing_tag: existing !== null,
+    tag_creation: "not_attempted", release_dispatch: "not_attempted", publication_authority: "not_checked",
+  };
 
   // The write-capable job repeats all read-only checks. Check main again just
   // before creating anything, and never update or delete an existing reference.
@@ -111,10 +121,23 @@ export async function prepareCandidate(options) {
     try {
       await request("POST", `${REPOSITORY_PATH}/git/refs`, { ref: `refs/tags/${tag}`, sha: annotated.sha });
     } catch (error) {
-      // A concurrent create can only be accepted if the exact commit is now
-      // present. Other failures stay fatal and an existing tag is never moved.
+      // A 422 can be a creation rejection, not just a concurrent create. Accept
+      // it only after positively verifying the approved commit. A missing ref
+      // or failed lookup must preserve the original operation and HTTP status.
       if (!(error instanceof GitHubRequestError) || error.status !== 422) throw error;
-      requireCondition(await resolveReleaseTag(request, tag) === sha, "concurrent tag creation identifies a different commit");
+      let concurrent;
+      try {
+        concurrent = await resolveReleaseTag(request, tag, true);
+      } catch {
+        error.message += ". Concurrent tag creation could not be verified. The original reference-creation error is retained.";
+        throw error;
+      }
+      if (concurrent !== sha) {
+        error.message += concurrent === null
+          ? ". The candidate tag remains absent after the reference-creation failure."
+          : ". Concurrent tag creation identifies a different commit.";
+        throw error;
+      }
     }
   }
   requireCondition(await resolveReleaseTag(request, tag) === sha, "candidate tag changed before release dispatch");
@@ -169,8 +192,17 @@ export function githubRequest(token, fetchImplementation = fetch) {
     });
     const expectedStatuses = method === "GET" ? [200] : route.endsWith("/dispatches") ? [200, 204] : [201];
     if (!expectedStatuses.includes(response.status)) {
-      await response.body?.cancel();
-      throw new GitHubRequestError(response.status);
+      // Method and route come from this script's validated request, not the
+      // response body. The only retained response header is a bounded request ID.
+      const error = new GitHubRequestError(response.status, {
+        method, route, requestId: response.headers.get("x-github-request-id"),
+      });
+      try {
+        await response.body?.cancel();
+      } catch {
+        // Cleanup must not replace the known HTTP failure or expose its message.
+      }
+      throw error;
     }
     if (response.status === 204) return null;
     const chunks = [];
@@ -241,7 +273,10 @@ async function main() {
     });
   console.log(JSON.stringify(result, null, 2));
   if (process.env.GITHUB_STEP_SUMMARY) {
-    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Candidate release automation\n\nTag: \`${result.tag}\`\n\nSource: \`${result.source_commit}\`\n\nResult: \`${result.status}\`\n`);
+    const validationNote = result.status === "validated"
+      ? "\nSource validation only. Tag creation and Release dispatch were not attempted. Publication authority was not checked.\n"
+      : "";
+    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Candidate release automation\n\nTag: \`${result.tag}\`\n\nSource: \`${result.source_commit}\`\n\nResult: \`${result.status}\`\n${validationNote}`);
   }
 }
 
