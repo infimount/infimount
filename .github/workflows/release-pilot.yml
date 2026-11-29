@@ -9,6 +9,7 @@ on:
       - ".github/workflows/lint-repo.yml"
       - ".github/workflows/deps-audit.yml"
       - "scripts/check-rmcp-client-transport-disabled.mjs"
+      - "scripts/check-curve25519-x25519-only.mjs"
       - ".github/workflows/coverage.yml"
       - "apps/desktop/**"
       - "crates/core/**"
