@@ -1382,6 +1382,22 @@ mod tests {
             HostedError::Limit
         );
         drop(response);
+        // The pinned reader's dedicated owner retains its file and reservation
+        // until it receives channel closure. Dropping the body starts cleanup.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let cleared = {
+                    let budget = manager.inner.budget.lock().unwrap();
+                    budget.bytes == 0 && budget.count == 0 && budget.owners.is_empty()
+                };
+                if cleared {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropped response must release all quota after its reader closes");
         assert!(manager
             .create_upload(
                 &alice,
