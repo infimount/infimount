@@ -11,6 +11,11 @@ on:
         description: "Full 40-character merged main commit SHA"
         required: true
         type: string
+      publish:
+        description: "Create the candidate tag and dispatch Release after validation"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -47,7 +52,7 @@ jobs:
   create-tag-and-dispatch:
     name: Create immutable candidate tag and dispatch Release
     needs: [validate]
-    if: github.repository == 'infimount/infimount' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: inputs.publish && github.repository == 'infimount/infimount' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

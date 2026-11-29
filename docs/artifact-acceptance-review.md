@@ -143,6 +143,22 @@ Source-level success on one Linux machine does not replace native macOS,
 Windows or ARM64 evidence. GitHub check runs on the review PR provide the exact
 commit and runner evidence.
 
+### Merge outcome
+
+The maintainer authorized review and merge on 2026-11-29. A final independent
+review found no remaining concrete merge blocker. All 11 distinct PR workflows
+succeeded at `6fc8b713eeb1b6db72fa9a25963b98d843efc1ed`, including the 17-group
+production-process suite on both native image architectures, the five-platform
+Python matrix, and all 30 desktop UI tests. The canceled duplicate Repo Lint
+run was superseded by a successful run on the same commit.
+
+[#262](https://github.com/infimount/infimount/pull/262) was merged as
+`8b699e6230c5c06961e93b5118a5ad6fbca9219f`. Its tree is
+`98a6c37adf1f294ffb71239bc0516f4d756c2fcc`, identical to both the reviewed head
+and the PR merge tree checked by CI. Merge authorization and these source
+results do not establish release publication. The candidate tag was still
+absent at the post-merge check.
+
 ## Items that are not yet demonstrated downstream
 
 The original request described a Deep Agents or sandbox `/outputs/` backend.
@@ -165,3 +181,25 @@ repository restricts `v*` tag creation and the workflow token has no configured
 bypass. This review does not weaken that rule or retry publication. The
 publication route must be reconciled with repository policy after the code and
 scenario review is accepted.
+
+### Release-preparation follow-up
+
+The post-merge review found a concrete error-masking path. When creating the tag
+reference returned HTTP 422, the helper always looked up the tag to check for
+a concurrent create. If the tag was absent, that lookup returned HTTP 404 and
+replaced the original creation failure. This explains how a creation rejection
+could produce the observed log without proving the historical rejection's cause.
+
+The correction preserves the original failure unless a concurrent tag is
+positively verified at the exact approved commit. Diagnostics identify the
+method, repository route, status and a bounded request ID without logging
+response bodies or credentials. Candidate preparation now defaults to read-only
+validation and skips its write-capable job unless `publish` is explicitly true.
+Validation success does not prove publication authority.
+
+The unchanged tag ruleset permits an existing organization administrator to
+create the approved tag. It does not permit the workflow token to do so merely
+because an administrator dispatched the workflow. The
+[release instructions](releasing.md#publication-authority-and-explicit-workflow-publication)
+describe this distinction and the existing authenticated tag-push route. No
+tag, permission change or publishing workflow is needed to validate the fix.

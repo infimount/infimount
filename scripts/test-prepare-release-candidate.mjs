@@ -16,6 +16,7 @@ const TAG = "v0.8.2-rc.1";
 const COMMIT = "a".repeat(40);
 const OTHER = "b".repeat(40);
 const ANNOTATION = "c".repeat(40);
+const REQUEST_ID = "ABCD:1234:5678:90AB:CDEF";
 const preparationContext = () => ({
   repository: "infimount/infimount",
   serverUrl: "https://github.com",
@@ -54,6 +55,7 @@ function fixture(settings = {}) {
   const request = async (method, route, body) => {
     state.calls.push({ method, route, body });
     settings.beforeRequest?.({ method, route, body, state });
+    const failure = (status) => new GitHubRequestError(status, { method, route, requestId: REQUEST_ID });
     if (method === "GET" && route === `${PREFIX}/git/ref/heads/main`) {
       state.mainReads += 1;
       return {
@@ -63,19 +65,19 @@ function fixture(settings = {}) {
     }
     if (method === "GET" && route === `${PREFIX}/git/ref/tags/${tag}`) {
       state.tagReads += 1;
-      if (settings.tagStatus) throw new GitHubRequestError(settings.tagStatus);
-      if (state.reference === null) throw new GitHubRequestError(404);
+      if (settings.tagStatus) throw failure(settings.tagStatus);
+      if (state.reference === null) throw failure(404);
       return state.reference;
     }
     if (method === "GET" && route.startsWith(`${PREFIX}/git/tags/`)) {
       const annotated = state.annotations.get(route.slice(`${PREFIX}/git/tags/`.length));
-      if (!annotated) throw new GitHubRequestError(404);
+      if (!annotated) throw failure(404);
       return annotated;
     }
     if (method === "GET" && route === `${PREFIX}/releases/tags/${tag}`) {
       state.releaseReads += 1;
-      if (settings.releaseStatus) throw new GitHubRequestError(settings.releaseStatus);
-      if (state.release === null) throw new GitHubRequestError(404);
+      if (settings.releaseStatus) throw failure(settings.releaseStatus);
+      if (state.release === null) throw failure(404);
       return state.release;
     }
     if (method === "POST" && route === `${PREFIX}/git/tags`) {
@@ -88,7 +90,7 @@ function fixture(settings = {}) {
       assert.deepEqual(body, { ref: `refs/tags/${tag}`, sha: ANNOTATION });
       if (settings.concurrentSha) {
         state.reference = { ref: `refs/tags/${tag}`, object: { type: "commit", sha: settings.concurrentSha } };
-        throw new GitHubRequestError(422);
+        throw failure(422);
       }
       state.reference = { ref: body.ref, object: { type: "tag", sha: body.sha } };
       return state.reference;
@@ -127,6 +129,9 @@ test("read-only preparation validates exact source and never creates a tag or di
   const result = await prepareCandidate({ ...item.options, publish: false });
   assert.equal(result.status, "validated");
   assert.equal(result.source_commit, COMMIT);
+  assert.equal(result.tag_creation, "not_attempted");
+  assert.equal(result.release_dispatch, "not_attempted");
+  assert.equal(result.publication_authority, "not_checked");
   assert.equal(item.state.validationCount, 1);
   assert.equal(item.state.releaseReads, 1);
   assert.deepEqual(writes(item.state), []);
@@ -235,9 +240,135 @@ test("a concurrent identical tag is recoverable but a different tag is never mov
   const same = fixture({ concurrentSha: COMMIT });
   assert.equal((await prepareCandidate(same.options)).status, "release_dispatched");
   const other = fixture({ concurrentSha: OTHER });
-  await assert.rejects(prepareCandidate(other.options), /different commit/);
+  await assert.rejects(prepareCandidate(other.options), (error) => {
+    assert.equal(error.status, 422);
+    assert.equal(error.method, "POST");
+    assert.equal(error.route, `${PREFIX}/git/refs`);
+    assert.equal(error.requestId, REQUEST_ID);
+    assert.match(error.message, /different commit/);
+    return true;
+  });
   assert.equal(other.state.dispatches.length, 0);
   assert(writes(other.state).every(({ method }) => method === "POST"));
+});
+
+test("reference creation rejection retains HTTP 422 when the recovery tag is missing", async () => {
+  let original;
+  const item = fixture({ beforeRequest: ({ method, route }) => {
+    if (method === "POST" && route === `${PREFIX}/git/refs`) {
+      original = new GitHubRequestError(422, { method, route, requestId: REQUEST_ID });
+      throw original;
+    }
+  } });
+  await assert.rejects(prepareCandidate(item.options), (error) => {
+    assert.equal(error.status, 422, "the missing recovery tag must not replace the original creation rejection with 404");
+    assert.equal(error, original);
+    assert.equal(error.method, "POST");
+    assert.equal(error.route, `${PREFIX}/git/refs`);
+    assert.equal(error.requestId, REQUEST_ID);
+    assert.match(error.message, /tag remains absent/);
+    return true;
+  });
+  assert.equal(item.state.tagReads, 2);
+  assert.equal(item.state.reference, null);
+  assert.deepEqual(item.state.dispatches, []);
+  assert.deepEqual(writes(item.state).map(({ route }) => route), [`${PREFIX}/git/tags`, `${PREFIX}/git/refs`]);
+});
+
+test("failed concurrent-tag verification preserves the original creation error and stops dispatch", async (suite) => {
+  for (const status of [403, 500]) {
+    await suite.test(`verification HTTP ${status}`, async () => {
+      let original;
+      const item = fixture({ beforeRequest: ({ method, route, state }) => {
+        if (method === "POST" && route === `${PREFIX}/git/refs`) {
+          original = new GitHubRequestError(422, { method, route, requestId: REQUEST_ID });
+          throw original;
+        }
+        if (original && method === "GET" && route === `${PREFIX}/git/ref/tags/${TAG}`) {
+          assert.equal(state.reference, null);
+          throw new GitHubRequestError(status, { method, route, requestId: "1111:2222:3333:4444:5555" });
+        }
+      } });
+      await assert.rejects(prepareCandidate(item.options), (error) => {
+        assert.equal(error, original);
+        assert.equal(error.status, 422);
+        assert.equal(error.method, "POST");
+        assert.equal(error.route, `${PREFIX}/git/refs`);
+        assert.equal(error.requestId, REQUEST_ID);
+        assert.match(error.message, /could not be verified/);
+        return true;
+      });
+      assert.deepEqual(item.state.dispatches, []);
+    });
+  }
+});
+
+test("fatal preparation 404s retain the actual operation and stop subsequent writes", async (suite) => {
+  const tagWrites = [`${PREFIX}/git/tags`, `${PREFIX}/git/refs`];
+  const cases = [
+    ["initial main lookup", "GET", `${PREFIX}/git/ref/heads/main`, (state) => state.mainReads === 0, []],
+    ["final main lookup", "GET", `${PREFIX}/git/ref/heads/main`, (state) => state.mainReads === 1, []],
+    ["annotation creation", "POST", `${PREFIX}/git/tags`, () => true, tagWrites.slice(0, 1)],
+    ["reference creation", "POST", `${PREFIX}/git/refs`, () => true, tagWrites],
+    ["required tag lookup", "GET", `${PREFIX}/git/ref/tags/${TAG}`, (state) => state.tagReads > 0, tagWrites],
+    ["required annotation lookup", "GET", `${PREFIX}/git/tags/${ANNOTATION}`, () => true, tagWrites],
+  ];
+  for (const [name, failedMethod, failedRoute, matches, attemptedWrites] of cases) {
+    await suite.test(name, async () => {
+      const item = fixture({ beforeRequest: ({ method, route, state }) => {
+        if (method === failedMethod && route === failedRoute && matches(state)) {
+          throw new GitHubRequestError(404, { method, route, requestId: REQUEST_ID });
+        }
+      } });
+      await assert.rejects(prepareCandidate(item.options), (error) => {
+        assert.equal(error.status, 404);
+        assert.equal(error.method, failedMethod);
+        assert.equal(error.route, failedRoute);
+        assert.equal(error.requestId, REQUEST_ID);
+        return true;
+      });
+      assert.deepEqual(writes(item.state).map(({ route }) => route), attemptedWrites);
+      assert.deepEqual(item.state.dispatches, []);
+    });
+  }
+});
+
+test("a missing annotated object is fatal even when initial tag-ref absence is allowed", async () => {
+  const item = fixture();
+  item.state.reference = { ref: `refs/tags/${TAG}`, object: { type: "tag", sha: ANNOTATION } };
+  await assert.rejects(prepareCandidate(item.options), (error) => {
+    assert.equal(error.status, 404);
+    assert.equal(error.method, "GET");
+    assert.equal(error.route, `${PREFIX}/git/tags/${ANNOTATION}`);
+    return true;
+  });
+  assert.deepEqual(writes(item.state), []);
+});
+
+test("dispatch 404 leaves the immutable tag intact and a retry dispatches without recreating it", async () => {
+  let dispatchFails = true;
+  const item = fixture({ beforeRequest: ({ method, route }) => {
+    if (dispatchFails && method === "POST" && route === `${PREFIX}/actions/workflows/release.yml/dispatches`) {
+      throw new GitHubRequestError(404, { method, route, requestId: REQUEST_ID });
+    }
+  } });
+  await assert.rejects(prepareCandidate(item.options), (error) => {
+    assert.equal(error.status, 404);
+    assert.equal(error.method, "POST");
+    assert.equal(error.route, `${PREFIX}/actions/workflows/release.yml/dispatches`);
+    return true;
+  });
+  const reference = structuredClone(item.state.reference);
+  assert.deepEqual(reference, { ref: `refs/tags/${TAG}`, object: { type: "tag", sha: ANNOTATION } });
+  assert.deepEqual(item.state.dispatches, []);
+  const beforeRetry = item.state.calls.length;
+  dispatchFails = false;
+  assert.equal((await prepareCandidate(item.options)).status, "release_dispatched");
+  assert.deepEqual(item.state.reference, reference);
+  assert.equal(item.state.annotations.size, 1);
+  assert.deepEqual(item.state.calls.slice(beforeRetry).filter(({ method }) => method !== "GET"), [{
+    method: "POST", route: `${PREFIX}/actions/workflows/release.yml/dispatches`, body: { ref: TAG, inputs: { expected_sha: COMMIT } },
+  }]);
 });
 
 test("canonical signing guard verifies the real tag and exact approved merged-main SHA", async () => {
@@ -321,12 +452,71 @@ test("GitHub transport bounds bodies and rejects unsupported destinations or mut
   assert.equal(calls, 1);
 });
 
+test("GitHub failure diagnostics retain method, route and bounded request ID without response or credential data", async () => {
+  const route = `${PREFIX}/git/refs`;
+  const request = githubRequest("fixture-token-secret", async () => new Response("untrusted-response-secret", {
+    status: 422,
+    headers: { "x-github-request-id": REQUEST_ID, "x-unrelated-header": "untrusted-header-secret" },
+  }));
+  await assert.rejects(request("POST", route, { message: "request-body-secret" }), (error) => {
+    assert.equal(error.status, 422);
+    assert.equal(error.method, "POST");
+    assert.equal(error.route, route);
+    assert.equal(error.requestId, REQUEST_ID);
+    assert(error.message.includes(`POST ${route}`));
+    assert(error.message.includes(REQUEST_ID));
+    for (const secret of ["fixture-token-secret", "untrusted-response-secret", "untrusted-header-secret", "request-body-secret"]) {
+      assert(!JSON.stringify(error).includes(secret));
+      assert(!error.message.includes(secret));
+    }
+    return true;
+  });
+  for (const requestId of [undefined, "untrusted-request-id-secret", `${"A".repeat(129)}:B`]) {
+    const failed = githubRequest("fixture-token-secret", async () => new Response("untrusted-response-secret", {
+      status: 404,
+      headers: requestId === undefined ? {} : { "x-github-request-id": requestId },
+    }));
+    await assert.rejects(failed("GET", `${PREFIX}/git/ref/heads/main`), (error) => {
+      assert.equal(error.status, 404);
+      assert.equal(error.requestId, undefined);
+      if (requestId !== undefined) assert(!error.message.includes(requestId));
+      return true;
+    });
+  }
+});
+
+test("GitHub failure diagnostics survive response cleanup errors", async () => {
+  const route = `${PREFIX}/git/refs`;
+  const body = new ReadableStream({
+    cancel() { throw new Error("untrusted-cleanup-secret"); },
+  });
+  const request = githubRequest("fixture-token-secret", async () => new Response(body, {
+    status: 422,
+    headers: { "x-github-request-id": REQUEST_ID },
+  }));
+  await assert.rejects(request("POST", route, { ref: `refs/tags/${TAG}` }), (error) => {
+    assert(error instanceof GitHubRequestError);
+    assert.equal(error.status, 422);
+    assert.equal(error.method, "POST");
+    assert.equal(error.route, route);
+    assert.equal(error.requestId, REQUEST_ID);
+    assert(!error.message.includes("untrusted-cleanup-secret"));
+    return true;
+  });
+});
+
 test("workflow permissions, ordering and canonical release gates retain the intended boundaries", () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const prepare = fs.readFileSync(path.join(root, ".github/workflows/prepare-release-candidate.yml"), "utf8");
   const release = fs.readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8");
   assert.match(prepare, /permissions:\n  contents: read/);
+  const publishInput = prepare.slice(prepare.indexOf("      publish:"), prepare.indexOf("\npermissions:"));
+  assert.match(publishInput, /^      publish:/);
+  assert.match(publishInput, /\n        default: false\n/);
+  assert.match(publishInput, /\n        type: boolean\n/);
   assert.match(prepare, /create-tag-and-dispatch:[\s\S]*needs: \[validate\]/);
+  const preparationWrites = prepare.slice(prepare.indexOf("  create-tag-and-dispatch:"));
+  assert.match(preparationWrites, /^    if: inputs\.publish && github\.repository == 'infimount\/infimount' && github\.ref == 'refs\/heads\/main' && github\.event_name == 'workflow_dispatch'$/m);
   assert.match(prepare, /permissions:\n      contents: write\n      actions: write/);
   assert.match(prepare, /github\.repository == 'infimount\/infimount' && github\.ref == 'refs\/heads\/main'/);
   assert.equal((prepare.match(/persist-credentials: false/g) ?? []).length, 2);

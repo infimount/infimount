@@ -83,25 +83,51 @@ The rehearsal proves signing **integrity** only. It does not prove Apple notariz
 
 ## 3. Create and push tag
 
-### Guarded candidate preparation
+### Validate a prepared candidate
 
 After the exact candidate PR passes all required workflows, merge it and verify
 that the merged tree matches the reviewed source. The
 [`Prepare Release Candidate`](../.github/workflows/prepare-release-candidate.yml)
-workflow provides a GitHub Actions entry point for `vX.Y.Z-rc.N` tags:
+workflow provides a read-only GitHub Actions entry point for prepared
+`vX.Y.Z-rc.N` candidates:
 
 1. Select **Run workflow** on `main`.
 2. Enter the exact prepared `candidate_tag`, such as `v0.8.2-rc.1`.
 3. Enter the full 40-character merged `main` commit in `expected_sha`.
+4. Leave **publish** unchecked. It defaults to `false`.
 
-The first job has read-only repository permissions. It validates the canonical
+The validation job has read-only repository permissions. It validates the canonical
 repository and workflow, the exact workflow and checkout SHA, the current main
-head, the prepared version, and the public release-state documents. A separate
-job repeats these checks before using its limited contents/actions write
-permissions to create an annotated tag and dispatch the existing Release
-workflow. It never updates or deletes a tag. An existing tag must identify the
-same commit, and an existing release must still be a draft. Failed draft runs
-can be retried only while the same exact-source checks pass.
+head, the prepared version, and the public release-state documents. The
+write-capable job is skipped. A successful validation proves the source checks
+passed. It does not test tag-creation permission, signing credentials, published
+artifacts or provider deployment, and does not authorize publication.
+
+### Publication authority and explicit workflow publication
+
+Before creating a tag, inspect the current [release-tag ruleset](https://github.com/infimount/infimount/rules/21283553).
+As checked on 2026-11-29, it restricts creation, updates and deletion of `v*`
+tags and gives its only exception to organization administrators. The Actions
+`GITHUB_TOKEN` has no exception. Its `contents: write` permission is necessary
+for tag creation but does not override the
+[creation restriction](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-creations).
+The [workflow token](https://docs.github.com/en/actions/concepts/security/github_token)
+represents the Actions application. An administrator manually starting a
+workflow does not make that token an administrator.
+
+With this policy, use the existing administrator-authenticated checkout route
+below after release approval. The resulting tag push starts the canonical
+Release workflow. No additional preparation dispatch is needed. Do not weaken
+the ruleset or create a new credential merely to retry the preparation job.
+
+The preparation workflow retains an explicit **publish** option for a token
+that is already permitted to create the tag, or for a deliberate retry using
+an existing identical tag. Selecting it allows the separate write-capable job
+to repeat every validation before creating an annotated tag and dispatching
+Release with its contents/actions write permissions. An existing tag must
+identify the same commit, and an existing release must still be a draft.
+Failed draft runs can be retried only while the same exact-source checks pass.
+The helper never updates or deletes a tag.
 
 The dispatch carries both the tag and approved SHA. Release verifies the actual
 tag, source SHA and current main head before signing, then retains that approved
@@ -115,9 +141,36 @@ The explicit dispatch is required because
 normally do not start another workflow. `workflow_dispatch` is an explicit
 exception. The preparation workflow creates no deployment or stable release.
 
+API failures identify the HTTP method, repository route and status, plus a
+bounded GitHub request ID when available. Response bodies and credentials are
+not logged. A failed tag-reference creation retains its original error if a
+follow-up lookup cannot verify a concurrent tag. Only a positively verified
+tag at the approved commit permits dispatch to continue. A generic 404 from
+older preparation logs does not establish which operation originally failed.
+
 ### Tag from an authenticated checkout
 
-Stable releases and authenticated candidate tagging can continue to use:
+An already authorized administrator can create the exact approved candidate
+from an authenticated checkout. Set `candidate_tag` and `approved_sha` to the
+values from the successful source validation. These are release inputs, not
+values to infer from a newer branch head. Then run:
+
+```bash
+set -euo pipefail
+: "${candidate_tag:?Set the exact validated candidate tag}"
+: "${approved_sha:?Set the exact validated main commit}"
+git fetch origin main
+test "$(git rev-parse origin/main)" = "$approved_sha"
+git tag -a "$candidate_tag" "$approved_sha" -m "Infimount ${candidate_tag#v}"
+git push origin "refs/tags/$candidate_tag"
+```
+
+The source equality check must succeed before tagging. If main has advanced,
+repeat source qualification and validation for the intended commit. Never
+move or delete an existing release tag to repair a failed attempt. The push is
+the release action because it starts the build and publication workflow.
+
+Stable releases can continue to use:
 
 ```bash
 git checkout main
