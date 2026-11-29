@@ -35,7 +35,7 @@ jobs:
         run: bash scripts/check-ftp-disabled.sh
       - name: Guard Tauri v2 updater against legacy ZIP support
         run: bash scripts/check-updater-no-legacy-zip.sh
-      - name: Install Node.js for scoped rmcp guard
+      - name: Install Node.js for scoped advisory guards
         uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -43,13 +43,22 @@ jobs:
         run: |
           node scripts/check-rmcp-client-transport-disabled.mjs --self-test
           node scripts/check-rmcp-client-transport-disabled.mjs
+      - name: Verify scoped curve25519 X25519-only advisory exception
+        run: |
+          node scripts/check-curve25519-x25519-only.mjs --self-test
+          node scripts/check-curve25519-x25519-only.mjs
       - name: Run cargo audit
         # RUSTSEC-2023-0071 has no fixed rsa release.
         # RUSTSEC-2026-0462 only affects rmcp Streamable HTTP CLIENTs.
         # The preceding feature-resolver guard fails if an affected client
         # feature appears. Remove both exception and guard after issue #231
         # upgrades rmcp to a fully patched >=3.9.0 release.
-        run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0462
+        # RUSTSEC-2026-0620 explicitly excludes x-only X25519 multiplication.
+        # The preceding all-features/all-targets guard permits only the exact
+        # age 0.11.5 -> x25519-dalek 2.0.1 -> curve25519-dalek 4.1.3 path.
+        # Every other curve version must be >=5.1.0. See
+        # docs/curve25519-scoped-rustsec-exception.md for removal conditions.
+        run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0462 --ignore RUSTSEC-2026-0620
 
   js-audit:
     name: JavaScript Audit

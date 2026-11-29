@@ -9,9 +9,9 @@ Infimount currently uses only rmcp's server and stdio transports. The
 `LocalSessionManager` and `rmcp::transport::stdio`. No Streamable HTTP
 client is compiled into Infimount under the resolved Cargo feature graph.
 
-The dependency audit remains blocking for all advisories **except**
-RUSTSEC-2023-0071 (preexisting RSA exception) and RUSTSEC-2026-0462.
-The latter is allowed only after
+The dependency audit remains blocking outside the exceptions documented in
+the [dependency audit policy](security.md#dependency-audit-policy).
+RUSTSEC-2026-0462 is allowed only after
 `scripts/check-rmcp-client-transport-disabled.mjs` verifies the
 **resolved** rmcp 1.x feature set from `cargo metadata --locked`.
 It fails if any client feature, including generic Streamable HTTP,
