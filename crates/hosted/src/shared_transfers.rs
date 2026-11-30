@@ -1,6 +1,6 @@
 //! Durable hosted transfer orchestration over shared, bounded state.
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -32,6 +32,35 @@ pub(crate) struct SharedTransfers {
     storage: Arc<StoragePlane>,
     state: SharedState,
     issuer: Option<DelegatedIssuer>,
+    recovery_cursor: Arc<Mutex<Option<String>>>,
+    retention_cursor: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Clone, Copy)]
+struct MaintenanceSchedule {
+    lock_deadline: tokio::time::Instant,
+    recovery_deadline: tokio::time::Instant,
+    retention_deadline: tokio::time::Instant,
+    attempt_timeout: Duration,
+}
+
+impl MaintenanceSchedule {
+    fn new(timeout: Duration) -> Self {
+        let start = tokio::time::Instant::now();
+        let deadline = start + timeout;
+        Self {
+            lock_deadline: start + timeout / 4,
+            recovery_deadline: start + timeout / 2,
+            // Reserve the final eighth for returning before the caller's
+            // overall timeout. Deadlines never slide after a slow attempt.
+            retention_deadline: deadline - timeout / 8,
+            attempt_timeout: timeout / 4,
+        }
+    }
+
+    fn attempt_deadline(&self, phase_deadline: tokio::time::Instant) -> tokio::time::Instant {
+        phase_deadline.min(tokio::time::Instant::now() + self.attempt_timeout)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -119,6 +148,8 @@ impl SharedTransfers {
             storage,
             state,
             issuer,
+            recovery_cursor: Arc::new(Mutex::new(None)),
+            retention_cursor: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1017,19 +1048,37 @@ impl SharedTransfers {
     }
 
     pub(crate) async fn maintenance(&self) -> Result<()> {
-        let mut tx = self.state.lock().await?;
+        let schedule = MaintenanceSchedule::new(Duration::from_secs(
+            self.storage.config().limits.request_timeout_seconds,
+        ));
+        // Provider stages have their own signed expiry and do not depend on
+        // publication recovery succeeding. A conflicting destination or an
+        // unavailable manifest must not strand unrelated expired S3 stages.
+        let provider_cleanup = async {
+            if matches!(&self.storage.config().delivery,crate::delegation::DeliveryConfig::Presigned{options} if options.uploads)
+            {
+                self.storage
+                    .sweep_presigned_staging(crate::now_epoch_seconds())
+                    .await?;
+            }
+            Ok(())
+        };
+        let (state, provider) = tokio::join!(
+            self.maintain_state(schedule),
+            tokio::time::timeout_at(schedule.retention_deadline, provider_cleanup)
+        );
+        state.and(provider.unwrap_or(Err(HostedError::Unavailable)))
+    }
+
+    async fn maintain_state(&self, schedule: MaintenanceSchedule) -> Result<()> {
+        // The ordinary lock wait permits five seconds. The maintenance budget
+        // can be only one second, so every lock acquisition is bounded by the
+        // same absolute schedule as the network work it protects.
+        let mut tx = tokio::time::timeout_at(schedule.lock_deadline, self.state.lock())
+            .await
+            .map_err(|_| HostedError::Unavailable)??;
         let now = crate::now_epoch_seconds();
-        let pending = tx
-            .document
-            .reservations
-            .iter()
-            .filter(|(_, r)| r.phase == ReservationPhase::Publishing)
-            .map(|(id, _)| id.clone())
-            .take(16)
-            .collect::<Vec<_>>();
-        for id in pending {
-            self.recover_publication(&mut tx, &id, true).await?;
-        }
+        let mut first_error = None;
         // A preparation future retains the global lock, including any detached
         // file worker. A returned body instead retains the snapshot inode lock.
         // Once both are absent, a preparing/claimed download was abandoned and
@@ -1073,20 +1122,17 @@ impl SharedTransfers {
             self.state.remove_stage(&id)?;
             tx.release_reservation(&id)?;
         }
-        let expired_objects = tx.mark_expired_objects(now);
-        tx.commit()?;
-        for object in expired_objects {
-            self.storage
-                .delete_managed(
-                    &object.storage_id,
-                    &object.path,
-                    object.version.as_deref(),
-                    object.etag.as_deref(),
+        let mut expired_objects = tx
+            .mark_expired_objects(now)
+            .into_iter()
+            .map(|object| {
+                (
+                    crate::state::object_key(&object.storage_id, &object.path),
+                    object,
                 )
-                .await?;
-            tx.finish_deletion(&object)?;
-            tx.commit()?;
-        }
+            })
+            .collect::<Vec<_>>();
+        tx.commit()?;
         // Remove fsynced stages left after a committed receipt, and interrupted
         // snapshots with no reservation. Active readers hold an inode lock.
         for entry in std::fs::read_dir(self.state.root().join("staging"))
@@ -1103,11 +1149,107 @@ impl SharedTransfers {
                 self.state.remove_stage(&id)?;
             }
         }
-        if matches!(&self.storage.config().delivery,crate::delegation::DeliveryConfig::Presigned{options} if options.uploads)
-        {
-            self.storage.sweep_presigned_staging(now).await?;
+        // Run cheap local cleanup before network recovery. Rotate the bounded
+        // batch so a set of permanently conflicted intents cannot monopolize
+        // every pass. This cursor schedules work and carries no authority.
+        let mut pending = tx
+            .document
+            .reservations
+            .iter()
+            .filter(|(_, r)| r.phase == ReservationPhase::Publishing)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        // Each network attempt opens and validates its own transaction. A
+        // failed or cancelled attempt may have renamed the manifest before a
+        // later fsync failed, so never reuse its in-memory document. Detached
+        // file workers retain the old lock until their OS operation finishes.
+        drop(tx);
+        let last = self
+            .recovery_cursor
+            .lock()
+            .map_err(|_| HostedError::Unavailable)?
+            .clone();
+        if let Some(last) = last {
+            let offset = pending.partition_point(|id| id <= &last);
+            pending.rotate_left(offset);
         }
-        Ok(())
+        for id in pending.into_iter().take(16) {
+            if tokio::time::Instant::now() >= schedule.recovery_deadline {
+                first_error.get_or_insert(HostedError::Unavailable);
+                break;
+            }
+            *self
+                .recovery_cursor
+                .lock()
+                .map_err(|_| HostedError::Unavailable)? = Some(id.clone());
+            let recovery = tokio::time::timeout_at(
+                schedule.attempt_deadline(schedule.recovery_deadline),
+                async {
+                    let mut tx = self.state.lock().await?;
+                    if tx
+                        .document
+                        .reservations
+                        .get(&id)
+                        .is_some_and(|r| r.phase == ReservationPhase::Publishing)
+                    {
+                        self.recover_publication(&mut tx, &id, true).await?;
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_or(Err(HostedError::Unavailable));
+            if let Err(error) = recovery {
+                first_error.get_or_insert(error);
+            }
+        }
+        let last = self
+            .retention_cursor
+            .lock()
+            .map_err(|_| HostedError::Unavailable)?
+            .clone();
+        if let Some(last) = last {
+            // mark_expired_objects preserves the document's object-key order.
+            let offset = expired_objects.partition_point(|(key, _)| key <= &last);
+            expired_objects.rotate_left(offset);
+        }
+        for (key, object) in expired_objects.into_iter().take(16) {
+            if tokio::time::Instant::now() >= schedule.retention_deadline {
+                first_error.get_or_insert(HostedError::Unavailable);
+                break;
+            }
+            *self
+                .retention_cursor
+                .lock()
+                .map_err(|_| HostedError::Unavailable)? = Some(key.clone());
+            let deletion = tokio::time::timeout_at(
+                schedule.attempt_deadline(schedule.retention_deadline),
+                async {
+                    let mut tx = self.state.lock().await?;
+                    if !tx.document.objects.get(&key).is_some_and(|current| {
+                        current.delete_pending && current.publication_id == object.publication_id
+                    }) {
+                        return Ok(());
+                    }
+                    self.storage
+                        .delete_managed(
+                            &object.storage_id,
+                            &object.path,
+                            object.version.as_deref(),
+                            object.etag.as_deref(),
+                        )
+                        .await?;
+                    tx.finish_deletion(&object)?;
+                    tx.commit()
+                },
+            )
+            .await
+            .unwrap_or(Err(HostedError::Unavailable));
+            if let Err(error) = deletion {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 

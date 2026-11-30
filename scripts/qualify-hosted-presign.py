@@ -13,13 +13,16 @@ import base64
 import contextlib
 import hashlib
 import http.client
+import http.server
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import ssl
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -38,8 +41,150 @@ process = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(process)
 
 
+class Evidence(list):
+    def append(self, message):
+        # Emit only these fixed scenario descriptions. A later failure should
+        # preserve the completed evidence without exposing requests or URLs.
+        super().append(message)
+        print("PASS " + message, flush=True)
+
+
+class PublicationGate:
+    """Preserve S3 signature authority and valid framing, with one publication hook."""
+
+    def __init__(self, minio, fixture):
+        self.lock = threading.Lock()
+        self.hook = None
+        self.triggered = threading.Event()
+        self.operation = None
+        self.errors = []
+        gate = self
+        maximum = 32 * 1024 * 1024
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def body(self):
+                if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+                    # Preserve the chunk framing and trailers. Re-encoding a
+                    # signed or checksum-bearing request would change the test.
+                    encoded = bytearray()
+                    for _ in range(16384):
+                        line = self.rfile.readline(8193)
+                        if len(line) > 8192 or not line.endswith(b"\r\n"):
+                            raise ValueError("invalid fixture chunk framing")
+                        size = int(line.split(b";", 1)[0], 16)
+                        if size < 0 or len(encoded) + len(line) + size + 2 > maximum:
+                            raise ValueError("fixture body exceeds bound")
+                        encoded.extend(line)
+                        if size == 0:
+                            for _ in range(128):
+                                trailer = self.rfile.readline(8193)
+                                if len(trailer) > 8192 or not trailer.endswith(b"\r\n"):
+                                    raise ValueError("invalid fixture trailer framing")
+                                encoded.extend(trailer)
+                                if len(encoded) > maximum:
+                                    raise ValueError("fixture trailers exceed bound")
+                                if trailer == b"\r\n":
+                                    return bytes(encoded)
+                            raise ValueError("fixture trailer count exceeds bound")
+                        chunk = self.rfile.read(size + 2)
+                        if len(chunk) != size + 2 or not chunk.endswith(b"\r\n"):
+                            raise ValueError("incomplete fixture chunk")
+                        encoded.extend(chunk)
+                    raise ValueError("fixture chunk count exceeds bound")
+                # An absent length defines no HTTP body here. Do not infer or
+                # add a length to repair that negative test. The provider still
+                # receives the missing signed header and must reject it. This
+                # proves header enforcement, not forwarding of malformed bytes.
+                length = int(self.headers.get("Content-Length", 0))
+                if not 0 <= length <= maximum:
+                    raise ValueError("fixture body exceeds bound")
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ValueError("incomplete fixture body")
+                return body
+
+            def handle_request(self):
+                self.connection.settimeout(15)
+                upstream = http.client.HTTPSConnection("localhost", minio.port,
+                                                       context=fixture.context, timeout=15)
+                try:
+                    gate.before_publication(self.command, self.path)
+                    body = self.body()
+                    # In particular retain Host, Authorization, signed headers,
+                    # raw query and body framing. The real provider validates
+                    # the signature against the original forwarding authority.
+                    upstream.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
+                    for name, value in self.headers.items():
+                        upstream.putheader(name, value)
+                    upstream.endheaders(body if body else None)
+                    response = upstream.getresponse()
+                    payload = response.read(maximum + 1)
+                    if len(payload) > maximum:
+                        raise ValueError("fixture response exceeds bound")
+                    self.send_response_only(response.status)
+                    for name, value in response.getheaders():
+                        if name.lower() not in process.HOP_HEADERS and name.lower() != "content-length":
+                            self.send_header(name, value)
+                    length = response.getheader("Content-Length", "0") if self.command == "HEAD" else str(len(payload))
+                    self.send_header("Content-Length", length)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(payload)
+                except Exception as error:
+                    gate.errors.append(type(error).__name__)
+                    self.send_response_only(502)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                finally:
+                    upstream.close()
+                    self.close_connection = True
+
+            do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = handle_request
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(fixture.directory / "server.pem", fixture.directory / "server.key")
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.endpoint = f"https://localhost:{self.server.server_port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def arm(self, bucket, destination, hook):
+        with self.lock:
+            assert self.hook is None and not self.triggered.is_set(), "publication gate already used"
+            self.hook = ("/" + bucket + "/" + destination, hook)
+
+    def before_publication(self, method, path):
+        parsed = urllib.parse.urlsplit(path)
+        query = urllib.parse.parse_qs(parsed.query)
+        operation = ("put_object" if method == "PUT" and "uploadId" not in query
+                     else "complete_multipart_upload" if method == "POST" and "uploadId" in query else None)
+        with self.lock:
+            if not self.hook or urllib.parse.unquote(parsed.path) != self.hook[0] or operation is None:
+                return
+            _, hook = self.hook
+            self.hook = None
+        hook()
+        self.operation = operation
+        self.triggered.set()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        assert not self.thread.is_alive(), "publication gate did not stop"
+
+
 class Minio:
     def __init__(self, binary: Path, fixture):
+        self.gate = None
         self.directory = fixture.directory / "minio"
         self.directory.mkdir()
         self.data = self.directory / "data"
@@ -81,11 +226,16 @@ class Minio:
             self.bucket = "hosted-presign-" + uuid.uuid4().hex
             self.client.create_bucket(Bucket=self.bucket)
             self.client.put_bucket_versioning(Bucket=self.bucket, VersioningConfiguration={"Status": "Enabled"})
+            self.gate = PublicationGate(self, fixture)
+            self.endpoint = self.gate.endpoint
         except BaseException:
             self.close()
             raise
 
     def close(self):
+        if self.gate:
+            self.gate.close()
+            self.gate = None
         if self.child.poll() is None:
             self.child.terminate()
             try:
@@ -100,7 +250,7 @@ class Minio:
         assert f"{parsed.scheme}://{parsed.netloc}" == self.endpoint, "transfer escaped configured S3 origin"
         headers = headers or {}
         assert not any(name.lower() == "authorization" for name in headers), "OAuth leaked to S3"
-        connection = http.client.HTTPSConnection("localhost", self.port, context=self.context, timeout=15)
+        connection = http.client.HTTPSConnection("localhost", parsed.port, context=self.context, timeout=15)
         try:
             # Construct headers manually so missing Content-Length negative tests
             # cannot be silently repaired by a high-level HTTP client.
@@ -291,6 +441,37 @@ def exercise(args, report):
             assert minio.client.head_object(Bucket=minio.bucket, Key=stage_key)["ContentLength"] == len(data)
             report.append("PUT: private stage, exact bytes/hash, create-only publication, idempotent completion and replay refusal before and after completion")
 
+            verified = b"verified-private-local-source\x00\xff"
+            substituted = b"x" * len(verified)
+            path, grant, stage_key = create_upload("after-verification", verified)
+            assert minio.request("PUT", grant["url"], verified, grant["headers"])[0] == 200
+            original_version = minio.client.head_object(Bucket=minio.bucket, Key=stage_key)["VersionId"]
+
+            def mutate_verified_source():
+                # Publishing is fsynced only after exact bytes/hash have been
+                # verified into a private stage. This hook runs immediately
+                # before the provider receives the final PUT or multipart
+                # completion, so replacement is deterministic, not a timer race.
+                document = json.loads((Path(config["state"]["root"]) / "state.json").read_text())
+                reservation = document["reservations"][grant["upload_id"]]
+                assert reservation["phase"] == "publishing"
+                assert reservation["sha256"] == process.sha(verified)
+                assert reservation["size_bytes"] == len(verified)
+                replacement = minio.client.put_object(Bucket=minio.bucket, Key=stage_key, Body=substituted)
+                assert replacement["VersionId"] != original_version
+
+            minio.gate.arm(minio.bucket, path.removeprefix("/Artifacts/"), mutate_verified_source)
+            result = call("complete_upload", {"id": grant["upload_id"]})
+            assert minio.gate.triggered.is_set(), "publication did not pass the mutation gate"
+            assert minio.gate.operation in ("put_object", "complete_multipart_upload")
+            assert not minio.gate.errors, "provider forwarding or deterministic mutation failed"
+            assert result["sha256"] == process.sha(verified) and result["written_bytes"] == len(verified)
+            assert base64.b64decode(call("read_file", {"path": path})["content"]) == verified
+            changed = minio.client.get_object(Bucket=minio.bucket, Key=stage_key)
+            with contextlib.closing(changed["Body"]):
+                assert changed["Body"].read() == substituted
+            report.append("publication: remote source replaced after verified import and before provider publication, final artifact retains the verified original bytes")
+
             variants = ("wrong-length", "wrong-checksum-body", "wrong-checksum-header", "wrong-path",
                         "missing-checksum", "missing-create-only", "missing-length", "missing-content-type")
             for variant in variants:
@@ -319,6 +500,17 @@ def exercise(args, report):
             assert minio.request("PUT", grant["url"], data, grant["headers"])[0] == 200
             minio.client.put_object(Bucket=minio.bucket, Key=path.removeprefix("/Artifacts/"), Body=b"sentinel")
             call("complete_upload", {"id": grant["upload_id"]}, error="conflict")
+            conflict_id = grant["upload_id"]
+
+            def assert_conflict_reservation_held():
+                document = json.loads((Path(config["state"]["root"]) / "state.json").read_text())
+                reservation = document["reservations"].get(conflict_id)
+                assert reservation is not None, "uncertain publication released its quota reservation"
+                assert reservation["phase"] == "publishing" and reservation["kind"] == "upload"
+                assert reservation["size_bytes"] == len(data) and reservation["sha256"] == process.sha(data)
+                assert conflict_id not in document["receipts"], "conflicting bytes produced a success receipt"
+
+            assert_conflict_reservation_held()
             response = minio.client.get_object(Bucket=minio.bucket, Key=path.removeprefix("/Artifacts/"))
             with contextlib.closing(response["Body"]):
                 assert response["Body"].read() == b"sentinel"
@@ -344,7 +536,8 @@ def exercise(args, report):
             assert minio.head(path) is None
             minio.client.put_object(Bucket=minio.bucket, Key=stage_key, Body=data)
             wait_until(no_stage_versions, "late stage recreation escaped periodic cleanup", timeout=10)
-            report.append("cleanup: expired URL rejected, abandoned versions reclaimed and late stage recreation removed by repeated namespace sweep")
+            assert_conflict_reservation_held()
+            report.append("cleanup: expired URL rejected, abandoned and late stages reclaimed despite a conflicting publication, uncertain quota reservation preserved")
 
             path = root + "/retained/report.bin"
             call("write_file", {"path": path, "content": "retained"})
@@ -392,6 +585,7 @@ def exercise(args, report):
             assert issuances and all(0 < row["ttl_seconds"] <= 30 for row in issuances), "bounded issuance TTL missing"
             assert all(row["subject"] == "alice" and row["tenant"] == "alpha" and
                        row["acting_for"] == "presign-qualification" for row in issuances), "issuance attribution changed"
+            assert not minio.gate.errors, "provider forwarding fixture reported transport failures"
             report.append("audit: verified principal attribution retained, URLs/signatures/OAuth/S3 secrets excluded")
         except BaseException:
             # Do not dump response objects or MinIO logs containing capabilities.
@@ -417,7 +611,7 @@ def main():
     args.image = None
     with args.minio.open("rb") as binary:
         assert hashlib.file_digest(binary, "sha256").hexdigest() == MINIO_SHA256, "MinIO checksum differs from pinned release"
-    report = []
+    report = Evidence()
     exercise(args, report)
     evidence = {"target": "production-binary", "provider": "MinIO", "provider_release": MINIO_RELEASE,
                 "provider_sha256": MINIO_SHA256, "tls": "private-ca-verified", "passed": report,
@@ -425,8 +619,6 @@ def main():
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(evidence, indent=2) + "\n")
-    for line in report:
-        print("PASS " + line, flush=True)
     print(f"Presigned provider acceptance passed: {len(report)} scenario groups.", flush=True)
 
 

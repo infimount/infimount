@@ -73,6 +73,22 @@ is absent, recovery retries the same accepted intent from the same durable bytes
 It never releases an uncertain intent's reservation based only on a missing
 response or an initial NotFound result.
 
+An unresolved publication keeps its quota and verified bytes. Maintenance
+continues unrelated stage cleanup and retention. Recovery and deletion use
+separate time budgets and rotate bounded batches so conflicted or stalled
+operations cannot monopolize every pass. Each attempt loads a fresh durable
+transaction, including after a failed or cancelled commit. Private S3 staging
+cleanup runs independently. A failed maintenance pass makes readiness unhealthy.
+A later successful pass restores it.
+
+For `limits.request_timeout_seconds` of T, one maintenance attempt, including
+its lock wait and network work, gets at most T/4. Recovery stops at T/2 and
+retention and provider cleanup stop at 7T/8, measured from the pass's start.
+Each recovery or retention batch attempts at most 16 records. Size the transfer
+limit and request timeout so full verification and a publication retry fit that
+attempt budget on the actual backend. A slow or unavailable filesystem can
+still retain the coordination lock until its OS operation finishes.
+
 Receipt, committed accounting and event creation are one manifest transaction.
 Successful `complete_upload` retries return the same receipt for the same owner
 for 24 hours. Original attribution is preserved and cannot be replaced. The

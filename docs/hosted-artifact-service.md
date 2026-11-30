@@ -32,7 +32,7 @@ These changes do not enable the separate live-provider execution pilot.
 | H6, accounting | Atomic tenant-prefix admission and exact-version retention |
 | H7, replicas | Private shared POSIX state and stages, portable encrypted cursors and recoverable publication intents |
 | H8, private deployment | Digest-pinned renderer, CA trust, restricted NetworkPolicy and OS-isolated process qualification |
-| H9, notifications | Durable event IDs, authenticated fixed HTTPS destination and bounded at-least-once retries |
+| H9, notifications | Durable event IDs, fixed HTTPS destination with optional bearer authentication and bounded at-least-once retries |
 
 See [shared-state configuration](../deploy/hosted/example-shared-s3.json), the
 [provider contract](hosted-presigned-provider-profile.md) and the
@@ -563,11 +563,13 @@ Arbitrary collector text and URLs are never logged. Failures do not block artifa
 requests. A later cumulative snapshot carries the current totals. Shutdown can
 discard the final unsent interval.
 
-Keep one replica. In-memory cursors, transfer grants, budgets and replay state are
-not shared between replicas. Restart makes existing grants unusable. The
-deployment must preserve create-only destination behavior while the client obtains
-new grants. Distributed coordination, anonymous sharing, dynamic administration,
-and additional storage backends require separate work. Optional
+When `state` is omitted or disabled, keep one replica. In-memory cursors, transfer
+grants, budgets and replay state are not shared between replicas, and restart
+makes existing grants unusable. That deployment must preserve create-only
+destination behavior while the client obtains new grants. Multiple replicas
+require the opt-in [shared state contract](hosted-shared-state.md), including a
+qualified common POSIX volume. Anonymous sharing, dynamic administration and
+additional storage backends require separate work. Optional
 [delegated links](delegated-links.md) preserve authenticated storage redemption.
 The separate [Python binding](python-bindings.md) embeds governed operations in a
 trusted Python process and does not share this service's grants or cursors.

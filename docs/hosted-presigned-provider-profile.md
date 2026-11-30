@@ -167,7 +167,10 @@ python scripts/qualify-hosted-presign.py \
 The harness verifies the binary digest before execution, creates a temporary
 private CA and verifies TLS for both issuer and S3. It checks version and ETag
 semantics, response headers, replay, expiry, signed-header tampering, corrupt
-payloads, publication conflicts, stage mutation, abort, late cleanup, retention
-and audit redaction. Its JSON receipt identifies the provider release and the
-scenario groups actually passed. A failed or environment-blocked run is not a
-passing provider qualification.
+payloads, publication conflicts, stage mutation before verification and at the
+final publication boundary, abort, late cleanup, retention and audit redaction.
+A private-CA TLS forwarding fixture preserves provider signature validation and
+changes the remote stage only after the accepted publication intent is durable.
+The artifact must still contain the verified original bytes. Its JSON receipt
+identifies the provider release and the scenario groups actually passed. A failed
+or environment-blocked run is not a passing provider qualification.

@@ -84,10 +84,11 @@ restarts, and committed usage is released only after deletion is confirmed.
 Versioned S3 cleanup removes the exact managed version, rather than only adding
 a delete marker.
 
-Publish notifications use a fixed operator-configured HTTPS destination and
-credential. Durable event IDs, bounded retries and no redirects give at-least-once
-delivery. Receivers deduplicate by event ID. Exhausted events remain visible in
-durable state. No URL, storage credential or OAuth token enters an event payload.
+Publish notifications use a fixed operator-configured HTTPS destination with
+optional bearer authentication. Durable event IDs, bounded retries and no
+redirects give at-least-once delivery. Receivers deduplicate by event ID. Exhausted
+events remain visible in durable state. No URL, storage credential or OAuth token
+enters an event payload.
 
 ### On-premises deployment
 

@@ -182,10 +182,53 @@ def controlled_storage(module):
             self.published = threading.Event()
             self.release = threading.Event()
             self.block_delete_prefix = None
+            self.hold_head_key = None
+            self.head_started = threading.Event()
+            self.head_release = threading.Event()
+            self.head_timed_out = threading.Event()
+            self.concurrent_requests = False
+            self.backend_lock = threading.Lock()
+
+        def start(self, concurrent=False):
+            if not concurrent:
+                return super().start()
+            assert self.server is None, "S3 fixture is already running"
+            self.concurrent_requests = True
+            # The delayed request must not block unrelated fixture operations.
+            # Actual Moto dispatch remains serialized below, preserving its
+            # conditional-publication semantics even with threaded HTTP input.
+            self.server = module.make_server(self.host, self.port, self.dispatch, threaded=True,
+                                             request_handler=module.MotoRequestHandler)
+            self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.thread.start()
+
+        def dispatch_backend(self, environ, start_response):
+            if not self.concurrent_requests:
+                return super().dispatch(environ, start_response)
+            captured = {}
+
+            def intercept(status, headers, exc_info=None):
+                captured.update(status=status, headers=headers, exc_info=exc_info)
+
+            with self.backend_lock:
+                response = super().dispatch(environ, intercept)
+                try:
+                    chunks = list(response)
+                finally:
+                    if hasattr(response, "close"):
+                        response.close()
+            start_response(captured["status"], captured["headers"], captured["exc_info"])
+            return chunks
 
         def dispatch(self, environ, start_response):
             path = environ.get("PATH_INFO", "")
             method = environ["REQUEST_METHOD"]
+            if method == "HEAD" and self.hold_head_key and path.endswith("/" + self.hold_head_key):
+                self.head_started.set()
+                if not self.head_release.wait(timeout=45):
+                    self.head_timed_out.set()
+                start_response("503 Service Unavailable", [("Content-Length", "0")])
+                return [b""]
             if method == "DELETE" and self.block_delete_prefix and self.block_delete_prefix in path:
                 payload = b"<Error><Code>ServiceUnavailable</Code></Error>"
                 start_response("503 Service Unavailable", [("Content-Type", "application/xml"),
@@ -196,13 +239,13 @@ def controlled_storage(module):
                 method == "POST" and "uploadId" in query
             )
             if not (self.hold_key and path.endswith("/" + self.hold_key) and publication):
-                return super().dispatch(environ, start_response)
+                return self.dispatch_backend(environ, start_response)
             captured = {}
 
             def intercept(status, headers, exc_info=None):
                 captured.update(status=status, headers=headers, exc_info=exc_info)
 
-            response = super().dispatch(environ, intercept)
+            response = self.dispatch_backend(environ, intercept)
             try:
                 chunks = list(response)
             finally:
@@ -358,6 +401,7 @@ class Cluster:
 
     def close(self):
         self.storage.release.set()
+        self.storage.head_release.set()
         self.stop(tuple(self.services))
         self.webhook.close()
         self.fixture.close()
@@ -750,6 +794,145 @@ def killed_download(args, module, report):
             cluster.close()
 
 
+def maintenance_isolation(args, module, report):
+    with tempfile.TemporaryDirectory(prefix="infimount-shared-maintenance-") as temporary:
+        cluster = Cluster(args, Path(temporary), module)
+        try:
+            cluster.start()
+            content = b"intent"
+            conflict = cluster.upload("a", "race/conflict.bin", content)
+            cluster.put("b", conflict, content)
+            cluster.client.put_object(Bucket=cluster.bucket, Key="tenants/race/conflict.bin", Body=b"sentinel")
+            denied = cluster.tool("a", "complete_upload", {"id": conflict["upload_id"]}, error=True)
+            assert denied == {"error": "conflict"}
+            abandoned = cluster.tool("a", "create_upload", {
+                "path": TENANT_PATH + "general/expired-behind-conflict.bin", "size": 1,
+                "sha256": module.sha(b"x"), "mode": "proxy", "ttl_seconds": 2,
+            })
+            cluster.put("b", abandoned, b"x")
+            cluster.write("a", "retention/runs/isolation/artifact.bin", b"abc")
+            retained = cluster.objects("tenants/retention/runs/isolation/")[0]
+
+            def unrelated_cleanup_finished():
+                return (abandoned["upload_id"] not in cluster.manifest()["reservations"]
+                        and not (cluster.state / "staging" / abandoned["upload_id"]).exists()
+                        and not cluster.objects("tenants/retention/runs/isolation/")
+                        and cluster.version_absent(retained["path"], retained["version"]))
+
+            eventually(unrelated_cleanup_finished,
+                       "publication conflict blocked unrelated local cleanup or exact-version retention", timeout=10)
+            state = cluster.manifest()
+            pending = state["reservations"][conflict["upload_id"]]
+            assert pending["phase"] == "publishing" and pending["size_bytes"] == len(content)
+            assert pending["sha256"] == module.sha(content)
+            assert conflict["upload_id"] not in state["receipts"]
+            assert (cluster.state / "staging" / conflict["upload_id"]).exists()
+            assert cluster.read_backend("tenants/race/conflict.bin") == b"sentinel"
+            assert not cluster.events("tenants/race/conflict.bin")
+            denied = cluster.tool("b", "create_upload", {
+                "path": TENANT_PATH + "race/quota-probe.bin", "size": 1,
+                "sha256": module.sha(b"x"), "mode": "proxy",
+            }, error=True)
+            assert denied == {"error": "limit_exceeded"}, "uncertain publication released its quota"
+            eventually(lambda: cluster.endpoints["a"].request("GET", "/health/ready")[0] == 503,
+                       "unresolved maintenance failure was hidden from readiness", timeout=5)
+            report.append("conflicted publication retains quota and unhealthy readiness while unrelated expired stages and exact-version retention finish")
+        finally:
+            cluster.close()
+
+
+def stalled_maintenance(args, module, report):
+    with tempfile.TemporaryDirectory(prefix="infimount-shared-stalled-maintenance-") as temporary:
+        cluster = Cluster(args, Path(temporary), module, limits={"request_timeout_seconds": 9})
+        try:
+            def available_tool(replica, name, arguments, error=False):
+                def attempt():
+                    response = cluster.endpoints[replica].rpc(cluster.token, "tools/call", {
+                        "name": name, "arguments": arguments,
+                    })
+                    assert "error" not in response, "quota probe failed outside the tool contract"
+                    result = response["result"]
+                    value = result["structuredContent"]
+                    if result.get("isError", False) and value == {"error": "unavailable"}:
+                        return None
+                    assert result.get("isError", False) == error, \
+                        "quota probe returned an unexpected result after retention cleanup"
+                    return value
+
+                # Maintenance and HTTP requests share one bounded POSIX lock.
+                # A contending request may legitimately return unavailable.
+                return eventually(attempt, "quota probe remained unavailable under stalled maintenance", timeout=12)
+
+            cluster.storage.stop()
+            cluster.storage.start(concurrent=True)
+            # Keep the retained object charged until a recovery HEAD is
+            # observably stalled, even if setup crosses its expiry deadline.
+            cluster.storage.block_delete_prefix = "/tenants/retention/"
+            cluster.start()
+            retained_key = "tenants/retention/runs/stalled-maintenance/artifact.bin"
+            cluster.write("a", retained_key.removeprefix("tenants/"), b"12345")
+            retained = cluster.objects(retained_key)[0]
+            assert retained["version"] and retained["expires_at"]
+            replacement = {"path": TENANT_PATH + "retention/runs/after-stall/next.bin", "size": 5,
+                           "sha256": module.sha(b"67890"), "mode": "proxy"}
+            assert cluster.tool("b", "create_upload", replacement, error=True) == {"error": "limit_exceeded"}
+
+            content = b"intent"
+            conflict_key = "tenants/race/stalled-recovery.bin"
+            conflict = cluster.upload("a", conflict_key.removeprefix("tenants/"), content)
+            cluster.put("b", conflict, content)
+            cluster.client.put_object(Bucket=cluster.bucket, Key=conflict_key, Body=b"sentinel")
+            assert cluster.tool("a", "complete_upload", {"id": conflict["upload_id"]},
+                                error=True) == {"error": "conflict"}
+            cluster.storage.hold_head_key = conflict_key
+            assert cluster.storage.head_started.wait(timeout=5), "maintenance never issued the stalled reconciliation HEAD"
+            cluster.storage.block_delete_prefix = None
+
+            def unrelated_retention_finished():
+                return (not cluster.objects(retained_key)
+                        and cluster.version_absent(retained_key, retained["version"]))
+
+            eventually(unrelated_retention_finished,
+                       "stalled reconciliation starved unrelated exact-version retention and committed quota release",
+                       timeout=12)
+            assert not cluster.storage.head_release.is_set() and not cluster.storage.head_timed_out.is_set(), \
+                "fixture released its stalled provider response before maintenance made progress"
+            state = cluster.manifest()
+            pending = state["reservations"][conflict["upload_id"]]
+            assert pending["phase"] == "publishing" and pending["size_bytes"] == len(content)
+            assert pending["sha256"] == module.sha(content)
+            assert conflict["upload_id"] not in state["receipts"]
+            assert (cluster.state / "staging" / conflict["upload_id"]).exists()
+            assert cluster.read_backend(conflict_key) == b"sentinel"
+            assert not cluster.events(conflict_key)
+            eventually(lambda: cluster.endpoints["a"].request("GET", "/health/ready")[0] == 503,
+                       "timed-out maintenance did not make readiness unhealthy", timeout=5)
+            assert not cluster.storage.head_timed_out.is_set(), "fixture timeout masked maintenance isolation"
+
+            # The decisive cleanup/charging assertions above run while the
+            # provider is still stalled. Healthy request availability is not
+            # promised during an unhealthy, serialized maintenance workload.
+            # Release only the artificial latency before probing usable quota.
+            # The conflicting destination remains unchanged and unresolved.
+            cluster.storage.hold_head_key = None
+            cluster.storage.head_release.set()
+            recovered = available_tool("b", "create_upload", replacement)
+            assert recovered["upload_id"] in cluster.manifest()["reservations"], \
+                "unrelated retained prefix did not regain usable quota"
+            available_tool("a", "abort_upload", {"id": recovered["upload_id"]})
+            denied = available_tool("a", "create_upload", {
+                "path": TENANT_PATH + "race/stalled-quota-probe.bin", "size": 1,
+                "sha256": module.sha(b"x"), "mode": "proxy",
+            }, error=True)
+            assert denied == {"error": "limit_exceeded"}, "timed-out publication released uncertain quota"
+            eventually(lambda: cluster.endpoints["a"].request("GET", "/health/ready")[0] == 503,
+                       "unresolved publication conflict became healthy after provider latency cleared", timeout=5)
+            assert conflict["upload_id"] in cluster.manifest()["reservations"]
+            report.append("stalled reconciliation permits unrelated exact-version retention and quota release, preserves uncertain charging and unhealthy readiness, and recovered quota is reusable after provider latency clears")
+        finally:
+            cluster.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True)
@@ -786,6 +969,10 @@ def main():
     bootstrap(args, module, report)
     print("PASS " + report[-1], flush=True)
     killed_download(args, module, report)
+    print("PASS " + report[-1], flush=True)
+    maintenance_isolation(args, module, report)
+    print("PASS " + report[-1], flush=True)
+    stalled_maintenance(args, module, report)
     print("PASS " + report[-1], flush=True)
     evidence = {"target": "two production-binary processes", "passed": report,
                 "fixture_scope": "shared POSIX filesystem, localhost private-CA HTTPS gateway and webhook, versioned Moto S3; no presigned signature or distributed filesystem qualification"}
