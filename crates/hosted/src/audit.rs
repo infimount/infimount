@@ -72,14 +72,7 @@ impl AuditConfig {
             return Ok(None);
         };
         let value = value.as_str().ok_or(HostedError::InvalidRequest)?;
-        if value.is_empty()
-            || value.len() > MAX_ACTING_FOR_BYTES
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        {
-            return Err(HostedError::InvalidRequest);
-        }
+        let attribution = ActingFor::parse(value)?;
         if !self
             .acting_for_clients
             .iter()
@@ -87,7 +80,7 @@ impl AuditConfig {
         {
             return Err(HostedError::Forbidden);
         }
-        Ok(Some(ActingFor(value.to_owned())))
+        Ok(Some(attribution))
     }
 }
 
@@ -97,6 +90,24 @@ impl AuditConfig {
 pub(crate) struct ActingFor(String);
 
 impl ActingFor {
+    fn parse(value: &str) -> Result<Self> {
+        if value.is_empty()
+            || value.len() > MAX_ACTING_FOR_BYTES
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err(HostedError::InvalidRequest);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Restore accepted issuance metadata after proving the grant's owner.
+    /// Changes to the allowlist govern new assertions, not stored audit data.
+    pub(crate) fn from_stored(value: &str) -> Result<Self> {
+        Self::parse(value).map_err(|_| HostedError::Unavailable)
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }

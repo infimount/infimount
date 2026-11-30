@@ -67,7 +67,7 @@ class Keycloak:
         self.admin_password = secrets.token_urlsafe(32)
         self.user_password = secrets.token_urlsafe(32)
         self.client_secrets = {name: secrets.token_urlsafe(32) for name in (
-            "platform-gateway", "foreign-audience", "unlisted-client", "short-lived", "browser-client"
+            "platform-gateway", "foreign-audience", "unlisted-client", "short-lived"
         )}
         self.sensitive = [self.admin_password, self.user_password, *self.client_secrets.values()]
         self.log = directory / "keycloak.log"
@@ -143,7 +143,10 @@ class Keycloak:
             clients.append({
                 "clientId": name, "enabled": True, "protocol": "openid-connect",
                 "publicClient": False, "secret": secret, "serviceAccountsEnabled": True,
-                "standardFlowEnabled": False, "directAccessGrantsEnabled": name == "browser-client",
+                # Deliberately enable a user grant on the listed client in this
+                # disposable fixture. Client ID alone must not confer the
+                # service-account profile on that client's user or ID tokens.
+                "standardFlowEnabled": False, "directAccessGrantsEnabled": name == "platform-gateway",
                 "fullScopeAllowed": False,
                 "defaultClientScopes": ["basic"], "optionalClientScopes": scopes,
                 "attributes": {"access.token.lifespan": "4" if name == "short-lived" else "300"},
@@ -159,6 +162,14 @@ class Keycloak:
             "accessTokenLifespan": 300, "registrationAllowed": False,
             "clients": clients,
             "clientScopes": [{
+                "name": "basic", "protocol": "openid-connect",
+                "attributes": {"include.in.token.scope": "false"},
+                "protocolMappers": [{
+                    "name": "subject", "protocol": "openid-connect",
+                    "protocolMapper": "oidc-sub-mapper",
+                    "config": {"access.token.claim": "true", "introspection.token.claim": "true"},
+                }],
+            }] + [{
                 "name": scope, "protocol": "openid-connect",
                 "attributes": {"include.in.token.scope": "true"},
             } for scope in scopes],
@@ -262,11 +273,21 @@ def exercise(args):
 
             denied(provider.token("foreign-audience")["access_token"])
             denied(provider.token("unlisted-client")["access_token"])
-            oidc = provider.token("browser-client", user=True)
+            oidc = provider.token("platform-gateway", user=True)
             assert "id_token" in oidc, "controlled provider did not issue a real ID token"
+            for field in ("id_token", "access_token"):
+                user_claims = decode_claims(oidc[field])
+                assert user_claims["azp"] == "platform-gateway"
+                assert user_claims["sub"] != provider.subjects["platform-gateway"]
+                audience = user_claims["aud"]
+                assert config["auth"]["audience"] in (audience if isinstance(audience, list) else [audience])
+            user_access = decode_claims(oidc["access_token"])
+            assert user_access["typ"] == "Bearer"
+            assert set(helpers.SCOPES.split()).issubset(set(user_access["scope"].split()))
             denied(oidc["id_token"])
             denied(oidc["access_token"])
-            passed.append("real provider foreign audience, unlisted service, ID token and user token rejected")
+            passed.append("real provider foreign audience and unlisted service rejected")
+            passed.append("listed client's real ID and user tokens rejected despite matching client and resource audience")
 
             read_only = provider.token(scope="infimount:read")["access_token"]
             fixture.tool(read_only, "stat_path", {"path": path})

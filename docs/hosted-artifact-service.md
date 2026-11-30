@@ -13,12 +13,13 @@ boundary are specified by [ADR 0014](adr/0014-trusted-platform-attribution.md).
 The remaining trusted-platform slice is accepted by
 [ADR 0015](adr/0015-hosted-platform-completion.md).
 
-The default service supports one Linux replica with dedicated local storage or
-S3-compatible storage. Optional [shared state](hosted-shared-state.md) supports
-multiple replicas with S3, durable transfers, committed quotas, retention and
-publish events. [Presigned transfers](hosted-presigned-provider-profile.md) are
-separately operator-enabled. The existing authenticated proxy remains available.
-These changes do not enable the separate live-provider execution pilot.
+The supported deployment is one Linux replica with dedicated local storage or
+S3-compatible storage. Optional [shared state](hosted-shared-state.md) adds durable
+transfers, committed quotas, retention and publish events with S3. Its local
+multi-process tests do not qualify production multi-replica operation or NFS
+lock-loss recovery. [Presigned transfers](hosted-presigned-provider-profile.md)
+are separately operator-enabled. The existing authenticated proxy remains
+available. These changes do not enable the separate live-provider execution pilot.
 
 ## Trusted platform extensions
 
@@ -30,9 +31,9 @@ These changes do not enable the separate live-provider execution pilot.
 | H4, service tokens | Explicit RFC 9068 or Keycloak service profile, with real controlled Keycloak qualification |
 | H5, working files | Platform/runtime-owned mutable workspace and explicit artifact publication |
 | H6, accounting | Atomic tenant-prefix admission and exact-version retention |
-| H7, replicas | Private shared POSIX state and stages, portable encrypted cursors and recoverable publication intents |
+| H7, replicas | Durable POSIX state, portable cursors and recovery tested locally across processes. Production multi-replica support is deferred pending fencing and cross-node qualification |
 | H8, private deployment | Digest-pinned renderer, CA trust, restricted NetworkPolicy and OS-isolated process qualification |
-| H9, notifications | Durable event IDs, fixed HTTPS destination with optional bearer authentication and bounded at-least-once retries |
+| H9, notifications | Durable event IDs, fixed HTTPS destination with optional bearer authentication, bounded retries and 24-hour terminal-event retention |
 
 See [shared-state configuration](../deploy/hosted/example-shared-s3.json), the
 [provider contract](hosted-presigned-provider-profile.md) and the
@@ -193,7 +194,10 @@ stop startup. Configuration is immutable during a process lifetime. Apply policy
 changes by replacing trusted configuration and restarting. In default memory
 mode, restart invalidates cursors and transfer grants. Shared mode preserves
 them and requires a coordinated policy migration when its stored configuration
-fingerprint changes. See [shared state](hosted-shared-state.md).
+fingerprint changes. Audit-only allowlist changes are excluded. When upgrading
+existing shared state, start the new executable once with unchanged configuration
+to migrate its legacy fingerprint before changing `audit.acting_for_clients`.
+See [shared state](hosted-shared-state.md).
 
 ### Trusted platform attribution
 
@@ -310,6 +314,12 @@ from a disposable, private-CA Keycloak 26.8.2 server. Its harness is
 profile, not the configuration of every external identity tenant. There is no
 generic JWT compatibility fallback, and ID tokens remain invalid.
 
+For listed Keycloak service accounts, **disable legacy token exchange and its
+impersonation permissions**. The profile trusts the signed subject/client pair
+to identify the service account. It cannot distinguish a client-credentials
+token from an impersonation token carrying the same identity. Keep interactive
+user subjects separate from the listed service-account subjects.
+
 The default maximum token lifetime is one hour. Expiry has no grace period.
 Issue time allows at most 30 seconds of clock skew into the future. ID tokens,
 unsigned tokens, HMAC tokens, malformed registered claims, unrecognized critical
@@ -420,7 +430,10 @@ With operator-enabled presigned upload, `create_upload` returns a private S3 PUT
 URL and its required signed headers. The PUT does not use an Infimount token or
 publish an artifact. `complete_upload` imports and verifies its immutable bytes
 before publication. Explicit `mode: "proxy"` selects the authenticated path.
-See the [provider contract](hosted-presigned-provider-profile.md).
+Use proxy uploads until the deployed provider passes the negative controls in
+the [provider contract](hosted-presigned-provider-profile.md). The repository's
+pinned Silo qualification does not qualify older upstream MinIO or a live AWS
+deployment.
 
 ### Proxy download
 
@@ -563,13 +576,14 @@ Arbitrary collector text and URLs are never logged. Failures do not block artifa
 requests. A later cumulative snapshot carries the current totals. Shutdown can
 discard the final unsent interval.
 
-When `state` is omitted or disabled, keep one replica. In-memory cursors, transfer
-grants, budgets and replay state are not shared between replicas, and restart
-makes existing grants unusable. That deployment must preserve create-only
-destination behavior while the client obtains new grants. Multiple replicas
-require the opt-in [shared state contract](hosted-shared-state.md), including a
-qualified common POSIX volume. Anonymous sharing, dynamic administration and
-additional storage backends require separate work. Optional
+Keep one replica in both memory and shared-state modes. In-memory cursors,
+transfer grants, budgets and replay state do not survive restart, so clients
+must obtain new grants while preserving create-only destination behavior.
+The [shared state contract](hosted-shared-state.md) adds durable recovery but
+does not yet qualify distributed locking or fence stale writers. The private
+deployment renderer uses `Recreate` to avoid normal rollout overlap. Anonymous
+sharing, dynamic administration and additional storage backends require separate
+work. Optional
 [delegated links](delegated-links.md) preserve authenticated storage redemption.
 The separate [Python binding](python-bindings.md) embeds governed operations in a
 trusted Python process and does not share this service's grants or cursors.

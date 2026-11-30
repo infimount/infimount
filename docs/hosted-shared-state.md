@@ -8,26 +8,53 @@ and coordination, not the platform's mutable agent workspace.
 
 ## Deployment contract
 
+**The supported deployment is one replica**, including when shared state is
+enabled. Durable coordination supports restart recovery and the policies below.
+Multi-process behavior is tested locally, but cross-node filesystem locking and
+recovery from a lost network filesystem lock are not qualified. There is no
+fencing token to prevent a stale writer from replacing newer state. Production
+multi-replica support remains deferred until those guarantees are implemented
+and tested. The private deployment renderer enforces one replica and `Recreate`.
+
 `state.mode: "shared_filesystem"` requires a dedicated, existing, canonical
-absolute directory owned by the service UID, with mode 0700. Every replica must
-mount the same directory. Filesystem advisory locks, atomic rename and file and
-directory fsync must work coherently across those replicas. Independent volumes,
-object-store FUSE and an unqualified shared mount do not meet this contract.
+absolute directory owned by the service UID, with mode 0700. Filesystem advisory
+locks, atomic rename and file and directory fsync must work correctly. All
+processes in a qualification test must mount the same directory. Independent
+volumes, object-store FUSE and an unqualified shared mount do not meet this contract.
 Shared mode supports S3 artifact storage. Local artifact storage retains the
 existing single-process mode when state is omitted or disabled.
 
-The implementation serializes durable mutations and publication through one
-cross-process lock. It favors simple, reviewable recovery over write-throughput
-scaling. Contending operations can return `unavailable` after a bounded lock
-wait. HTTP request concurrency limits remain per replica. Transfer reservations
-and local staged-byte limits are shared across replicas.
+The global cross-process lock protects manifest transitions only. Each transfer
+holds its own stage inode lock during upload, hashing, download preparation and
+publication. Detached filesystem workers retain that transfer lock until their
+work actually ends, including after request cancellation. Slow transfer I/O
+therefore does not hold the global manifest lock. Contending metadata operations
+can still return `unavailable` after a bounded wait. HTTP request concurrency
+limits remain per process. Transfer reservations and staged-byte limits are
+shared through the manifest.
 
-The service fingerprints state-relevant storage, identity, grant, delivery,
-quota and event configuration. A replica with different policy fails startup.
-Changing those policies requires a coordinated, reviewed state migration and
-restart. Changing only the local listen address does not change authority.
+The service fingerprints state-relevant storage, identity, grants, limits,
+delivery, quota and event configuration. A process with different policy fails
+startup. Changing those policies requires a coordinated, reviewed state migration
+and restart. Audit-only `audit.acting_for_clients` is excluded from this
+fingerprint. Changing its allowlist affects new attribution requests while
+previously accepted transfers retain their original attribution.
+
+When upgrading an existing state directory from the earlier fingerprint format,
+first start the upgraded executable once with the **unchanged existing
+configuration**. It verifies and migrates the legacy fingerprint automatically.
+Only then change the audit allowlist and restart. Changing audit or other
+fingerprinted policy during that first upgrade fails closed because the legacy
+fingerprint no longer matches. Changing only the local listen address does not
+change authority.
 The cursor encryption key is random, private, persisted once and passed
 explicitly to the listing codec. Desktop callers retain their original codec.
+
+Keep host clocks synchronized. Event leases and persisted expiry deadlines use
+wall-clock time. Local concurrency tests do not establish correctness under
+cross-node clock skew. A replacement after node failure also requires confirming
+the old writer has stopped or fencing its access. `Recreate` alone cannot prove
+that a process on an unreachable node is dead.
 
 Before first initialization, every managed write prefix and quota prefix must
 be empty. Existing data requires an explicit inventory migration. Deleting or
@@ -96,7 +123,8 @@ retention and provider cleanup stop at 7T/8, measured from the pass's start.
 Each recovery or retention batch attempts at most 16 records. Size the transfer
 limit and request timeout so full verification and a publication retry fit that
 attempt budget on the actual backend. A slow or unavailable filesystem can
-still retain the coordination lock until its OS operation finishes.
+still retain the manifest lock during a metadata operation, or a transfer's
+stage lock during its I/O, until the OS operation finishes.
 
 Receipt, committed accounting and event creation are one manifest transaction.
 Successful `complete_upload` retries return the same receipt for the same owner
@@ -112,6 +140,33 @@ keeps its verified bytes. Abandoned claimed downloads are reclaimed when their
 stage inode lock is no longer held. Live response bodies and detached filesystem
 workers retain their locks and HTTP resource leases until work actually ends,
 including after request cancellation.
+
+## Fixed accounting limits
+
+These bounds are global to one state directory, in addition to configured
+tenant quotas and transfer limits. They are not configurable throughput targets.
+
+| Collection | Bound and release condition |
+| --- | --- |
+| Manifest | 32 MiB serialized state. This may be reached before the count limits |
+| Publication receipts and pending uploads | 4,096 slots. A completed receipt and its retained grant occupy one publication slot for 24 hours |
+| Committed objects and pending uploads | 32,768 slots. An object's slot is released only after confirmed retention deletion |
+| Publish outbox and pending uploads | 4,096 slots. Delivered or exhausted events expire 24 hours after their terminal outcome |
+| Active transfer grants and reservations | At most 4,096 each, also subject to the lower configured grant and staging limits. Retained completed grants use the separate publication slots above |
+| Cursors | At most 4,096 entries |
+
+The receipt limit permits at most about 4,096 completed publications in a rolling
+24-hour window, with fewer slots available while uploads are pending. Reaching
+a publication count limit rejects new uploads before staging. Downloads still
+use their own grant and staging budgets and do not consume publication slots.
+
+An artifact without a matching retention rule remains in committed accounting
+indefinitely. Continuous publication therefore needs suitable finite retention
+on managed run prefixes, with volume comfortably below both the daily receipt
+limit and the total object limit. There is no hosted administrative delete or
+outbox-management API. Do not delete S3 objects or edit the manifest to evade a
+limit. Preserve the state and follow coordinated operator recovery when needed.
+Higher throughput, dynamic limits and administration APIs are deferred work.
 
 ## Retention
 
@@ -165,14 +220,16 @@ and deduplicate by `event_id`. A lost acknowledgement can cause the same event
 to be delivered again. Leased attempts prevent two replicas sending one attempt
 concurrently, and attempt counts survive restart. Retry delay grows up to a
 five-minute cap. Maximum attempts is configurable from 1 to 16, default 8.
-Exhausted events remain in the private outbox for operator inspection. Delivered
-events and publication receipts expire after 24 hours.
+Exhausted events remain in the private outbox for 24 hours after failure for
+operator inspection, then expire. Delivered events likewise expire 24 hours
+after acknowledgement. Pending or retryable events are not dropped by age.
+Publication receipts have their own 24-hour lifetime from completion.
 
-The manifest is bounded to 32 MiB, 32,768 committed objects and 4,096 entries in
-each transient collection. Exhausted outbox entries count toward that bound.
-Admission fails closed when capacity is exhausted. This implementation requires
-an operational retention and outbox-management plan before a large deployment.
-It does not silently drop undelivered events to make room.
+Exhausted outbox entries count toward the fixed limit during that inspection
+window and can temporarily block new uploads. Notifications are optional. Enable
+them with receiver monitoring, and collect failure diagnostics before they age
+out. Bounded retries do not guarantee that a failing receiver will get every
+notification. The platform must be able to query the published artifact state.
 
 ## Reproducible acceptance
 
@@ -182,7 +239,10 @@ download ownership, partial-upload crash recovery, simultaneous completion,
 committed quotas, a killed publisher after S3 writes, retention during deletion
 outage and durable webhook retries. The S3 emulator in this test validates
 state-machine behavior. Actual signature constraints are separately exercised
-against the pinned provider by `scripts/qualify-hosted-presign.py`.
+against the pinned provider by `scripts/qualify-hosted-presign.py`. Both service
+processes use one host and a local temporary directory. This is regression
+evidence for state transitions and concurrency, not production NFS or multi-node
+qualification.
 
 The [private deployment guide](hosted-private-deployment.md) covers image
 digests, CA trust, shared volumes and egress isolation. A customer's CNI, CSI,

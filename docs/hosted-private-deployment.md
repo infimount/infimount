@@ -17,7 +17,7 @@ configuration with the production executable before writing them.
 | Registry access | An existing namespace image-pull Secret, and registry CA trust configured on cluster nodes |
 | Ingress | Namespace and pod labels for the gateway or TLS ingress that may reach port 8080 |
 | Egress | Exact dependency hostnames mapped to operator-verified RFC1918 or IPv6 ULA CIDRs |
-| Shared state | For multiple replicas, a qualified shared POSIX PVC and `state.root: "/data/state"` |
+| Durable state | For `shared_filesystem` mode, a persistent POSIX PVC and `state.root: "/data/state"`, used by one replica |
 
 Use the digest from the qualified mirrored artifact. Do not substitute a tag or
 invent a digest. Kubernetes image digests identify fixed image content, while
@@ -73,22 +73,30 @@ kubectl -n "${HOSTED_NAMESPACE:?target namespace required}" \
   rollout status deployment/infimount-hosted --timeout=180s
 ```
 
-This renderer supports S3 storage and one to four replicas. For shared state,
-add `--replicas 2 --state-pvc "$HOSTED_STATE_PVC"` using an actual provisioned
-PVC. Both replicas must run the same state-relevant configuration. Config and
-CA content hashes are recorded on the pod template to trigger a rollout when
-either input changes. State policy changes require the coordinated migration
-described by the shared-state contract, not mixed configuration replicas.
+This renderer supports S3 storage and **one replica**. For durable state, add
+`--state-pvc "$HOSTED_STATE_PVC"` using an actual provisioned PVC. The renderer
+rejects any other replica count and uses `Recreate`, including in shared-state
+mode, so a normal rollout stops the old pod before starting its replacement.
+Updates therefore have a service interruption. Config and CA content hashes
+trigger a rollout when either input changes. State policy changes still require
+the coordinated migration described by the shared-state contract.
 
 ## Shared volume and replica behavior
 
-The PVC must provide coherent advisory locks, atomic rename and durable file and
-directory `fsync` across all replicas. Object-store FUSE mounts and independent
-per-pod volumes do not establish those guarantees. Multi-node placement requires
-an appropriate shared access mode and a filesystem whose locking semantics have
-been qualified on those nodes. The shared-state implementation serializes its
-publication transactions, so additional replicas improve request availability
-without promising linear write-throughput scaling.
+The PVC must provide working advisory locks, atomic rename and durable file and
+directory `fsync`. Object-store FUSE mounts do not establish those guarantees.
+Shared state provides restart recovery, quotas and retention on the supported
+single replica. It does not establish production high availability. The current
+implementation has no fencing against a writer that loses a network filesystem
+lock, and its two-process tests use a local directory on one host. Cross-node
+locking, lock-loss recovery and fencing remain unqualified.
+
+Do not scale this deployment, enable an HPA or force a replacement while the old
+process might still be writing. Confirm that the old process has stopped, or
+fence its node and storage access, before recovering from an uncertain node
+failure. `Recreate` prevents ordinary rollout overlap but is not a fencing
+mechanism. Keep the service host's clock synchronized for token, retention and
+event-lease deadlines.
 
 The PVC root must be accessible to service group 65532. A non-root init
 container from the exact same image creates its private `infimount` child at
@@ -125,6 +133,11 @@ become browser-reachable merely by signing it. Use authenticated proxy delivery
 through the platform gateway when browser routing or trust is unavailable.
 Programmatic signed-header delivery also requires the client to send every
 returned signed header. It cannot be implemented by a plain browser redirect.
+
+Keep sandbox uploads on the authenticated proxy unless the exact deployed
+provider passes the [presigned-upload qualification](hosted-presigned-provider-profile.md).
+The repository qualifies a pinned Silo build. Older upstream MinIO is not
+qualified, and AWS S3 still needs deployment-specific conformance evidence.
 
 ## Qualification with external egress blocked
 
