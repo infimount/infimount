@@ -149,6 +149,13 @@ Trusted platform audit attribution is approved under
 remain platform-owned. This extension preserves create-only artifact publication
 and does not introduce a distributed workspace or expand service authority.
 
+The remaining trusted-platform artifact slice is approved under
+[ADR 0015](docs/adr/0015-hosted-platform-completion.md): optional presigned S3
+transfers, explicit service-token profiles, shared durable coordination,
+committed quotas, versioned retention, private deployment qualification and
+publish events. These are hosted-only extensions. The implementation remains
+subject to independent review and exact-source release qualification.
+
 No v0.9 release is planned for roughly the next year.
 
 ## Brand personality

@@ -32,6 +32,7 @@ struct Inner {
     issuer: Option<DelegatedIssuer>,
     entries: Mutex<HashMap<String, Arc<GrantEntry>>>,
     budget: Arc<Mutex<Budget>>,
+    shared: Option<crate::shared_transfers::SharedTransfers>,
 }
 
 #[derive(Default)]
@@ -178,12 +179,16 @@ impl TransferManager {
     }
 
     pub fn with_issuer(storage: Arc<StoragePlane>, issuer: Option<DelegatedIssuer>) -> Self {
+        let shared = storage.shared().cloned().map(|state| {
+            crate::shared_transfers::SharedTransfers::new(storage.clone(), state, issuer.clone())
+        });
         let manager = Self {
             inner: Arc::new(Inner {
                 storage,
                 issuer,
                 entries: Mutex::new(HashMap::new()),
                 budget: Arc::new(Mutex::new(Budget::default())),
+                shared,
             }),
         };
         let weak = Arc::downgrade(&manager.inner);
@@ -198,6 +203,15 @@ impl TransferManager {
                     if let Ok(mut entries) = inner.entries.lock() {
                         entries.retain(|_, entry| entry.active());
                     };
+                    if let Some(shared) = &inner.shared {
+                        let timeout = Duration::from_secs(
+                            inner.storage.config().limits.request_timeout_seconds,
+                        );
+                        let result = tokio::time::timeout(timeout, shared.maintenance()).await;
+                        inner
+                            .storage
+                            .set_shared_health(matches!(result, Ok(Ok(()))));
+                    }
                 }
             });
         }
@@ -213,6 +227,31 @@ impl TransferManager {
         encoding: &str,
         content_type: Option<&str>,
     ) -> Result<Value> {
+        self.write_file_attributed(
+            AuditContext::new(principal, None),
+            path,
+            content,
+            encoding,
+            content_type,
+        )
+        .await
+    }
+
+    pub(crate) async fn write_file_attributed(
+        &self,
+        context: AuditContext<'_>,
+        path: &str,
+        content: &str,
+        encoding: &str,
+        content_type: Option<&str>,
+    ) -> Result<Value> {
+        let principal = context.principal;
+        if let Some(shared) = &self.inner.shared {
+            let (_, expires) = self.expiry(principal, None)?;
+            return shared
+                .write_file(context, path, content, encoding, content_type, expires)
+                .await;
+        }
         let cap = self.inner.storage.config().limits.inline_bytes;
         let size = match encoding {
             "utf-8" => content.len(),
@@ -390,6 +429,72 @@ impl TransferManager {
         content_type: Option<&str>,
         ttl_seconds: Option<u64>,
     ) -> Result<Value> {
+        self.create_upload_mode(context, path, size, sha256, content_type, ttl_seconds, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_upload_mode(
+        &self,
+        context: AuditContext<'_>,
+        path: &str,
+        size: u64,
+        sha256: &str,
+        content_type: Option<&str>,
+        ttl_seconds: Option<u64>,
+        mode: Option<&str>,
+    ) -> Result<Value> {
+        if mode.is_some_and(|m| !matches!(m, "proxy" | "presigned")) {
+            return Err(HostedError::InvalidRequest);
+        }
+        let options = match &self.inner.storage.config().delivery {
+            crate::delegation::DeliveryConfig::Presigned { options } => Some(options),
+            _ => None,
+        };
+        let presigned =
+            mode == Some("presigned") || (mode.is_none() && options.is_some_and(|o| o.uploads));
+        if presigned && options.is_none_or(|o| !o.uploads) {
+            return Err(HostedError::Unsupported);
+        }
+        let ttl = if presigned {
+            let max = options
+                .ok_or(HostedError::Unsupported)?
+                .max_ttl_seconds
+                .min(self.inner.storage.config().limits.grant_ttl_seconds);
+            if ttl_seconds.is_some_and(|t| t > max) {
+                return Err(HostedError::InvalidRequest);
+            }
+            Some(ttl_seconds.unwrap_or(max))
+        } else {
+            ttl_seconds
+        };
+        let (_, expires) = self.expiry(context.principal, ttl)?;
+        if let Some(shared) = &self.inner.shared {
+            return shared
+                .create_upload(
+                    context,
+                    path,
+                    size,
+                    sha256,
+                    content_type,
+                    expires,
+                    presigned,
+                )
+                .await;
+        }
+        self.create_upload_proxy(context, path, size, sha256, content_type, ttl)
+            .await
+    }
+
+    async fn create_upload_proxy(
+        &self,
+        context: AuditContext<'_>,
+        path: &str,
+        size: u64,
+        sha256: &str,
+        content_type: Option<&str>,
+        ttl_seconds: Option<u64>,
+    ) -> Result<Value> {
         let principal = context.principal;
         validate_content_type(content_type)?;
         if sha256.len() != 64
@@ -432,6 +537,9 @@ impl TransferManager {
     }
 
     pub async fn upload(&self, principal: &Principal, id: &str, body: Body) -> Result<Value> {
+        if let Some(shared) = &self.inner.shared {
+            return shared.upload(principal, id, body).await;
+        }
         let entry = self.lookup(principal, id)?;
         let mut audit = TransferAudit::new(principal, &entry, "artifact_upload");
         let result = self.upload_entry(principal, id, body, entry.clone()).await;
@@ -588,7 +696,25 @@ impl TransferManager {
         Ok(())
     }
 
+    pub(crate) async fn resolve_attribution(
+        &self,
+        principal: &Principal,
+        id: &str,
+        requested: Option<&ActingFor>,
+        acting_for: &mut Option<ActingFor>,
+    ) -> Result<()> {
+        if let Some(shared) = &self.inner.shared {
+            return shared
+                .resolve_attribution(principal, id, requested, acting_for)
+                .await;
+        }
+        self.resolve_upload_attribution(principal, id, requested, acting_for)
+    }
+
     pub async fn complete_upload(&self, principal: &Principal, id: &str) -> Result<Value> {
+        if let Some(shared) = &self.inner.shared {
+            return shared.complete(principal, id).await;
+        }
         let entry = self.lookup(principal, id)?;
         let mut audit = TransferAudit::new(principal, &entry, "artifact_commit");
         let result = self
@@ -673,6 +799,9 @@ impl TransferManager {
     }
 
     pub async fn abort_upload(&self, principal: &Principal, id: &str) -> Result<Value> {
+        if let Some(shared) = &self.inner.shared {
+            return shared.abort(principal, id).await;
+        }
         let entry = self.lookup(principal, id)?;
         let mut audit = TransferAudit::new(principal, &entry, "artifact_abort");
         let result = self.abort_upload_entry(principal, id, entry.clone()).await;
@@ -719,6 +848,107 @@ impl TransferManager {
         context: AuditContext<'_>,
         path: &str,
         ttl_seconds: Option<u64>,
+    ) -> Result<Value> {
+        self.create_download_mode(context, path, ttl_seconds, None)
+            .await
+    }
+
+    pub(crate) async fn create_download_mode(
+        &self,
+        context: AuditContext<'_>,
+        path: &str,
+        ttl_seconds: Option<u64>,
+        mode: Option<&str>,
+    ) -> Result<Value> {
+        if mode.is_some_and(|m| !matches!(m, "proxy" | "presigned" | "presigned_headers")) {
+            return Err(HostedError::InvalidRequest);
+        }
+        let options = match &self.inner.storage.config().delivery {
+            crate::delegation::DeliveryConfig::Presigned { options } => Some(options),
+            _ => None,
+        };
+        let requested = matches!(mode, Some("presigned" | "presigned_headers"))
+            || (mode.is_none() && options.is_some());
+        if requested {
+            let options = options.ok_or(HostedError::Unsupported)?;
+            let max = options
+                .max_ttl_seconds
+                .min(self.inner.storage.config().limits.grant_ttl_seconds);
+            if ttl_seconds.is_some_and(|t| t > max) {
+                return Err(HostedError::InvalidRequest);
+            }
+            let (_, mut expires) =
+                self.expiry(context.principal, Some(ttl_seconds.unwrap_or(max)))?;
+            let source = self
+                .inner
+                .storage
+                .prepare_read(context.principal, path, true)
+                .await?;
+            if source.identity.size > self.inner.storage.config().limits.transfer_bytes as u64 {
+                return Err(HostedError::Limit);
+            }
+            if let Some(deadline) = self
+                .inner
+                .storage
+                .ensure_live_object(&source.object)
+                .await?
+            {
+                expires = expires.min(deadline);
+            }
+            let ttl = expires.saturating_sub(crate::now_epoch_seconds());
+            if ttl == 0 {
+                return Err(HostedError::NotFound);
+            }
+            match source
+                .presign_download(ttl, mode == Some("presigned_headers"))
+                .await
+            {
+                Ok(signed) => {
+                    signed.ensure_expires_by(expires)?;
+                    context.principal.ensure_live()?;
+                    self.inner
+                        .storage
+                        .check_identity(context.principal, &source.object, &source.identity, true)
+                        .await?;
+                    self.inner
+                        .storage
+                        .ensure_live_object(&source.object)
+                        .await?;
+                    let actual_expires = signed.expires_at_epoch()?;
+                    let actual_ttl = actual_expires.saturating_sub(crate::now_epoch_seconds());
+                    if actual_ttl == 0 {
+                        return Err(HostedError::NotFound);
+                    }
+                    context.record_issuance(
+                        "presign_download",
+                        path,
+                        source.identity.size,
+                        actual_ttl,
+                    );
+                    return Ok(
+                        json!({"url":signed.url,"method":signed.method,"headers":signed.headers,"delivery":"presigned","binding":signed.binding,"requires_authorization":false,"single_use":false,"expires_seconds":actual_ttl,"expires_at_unix_seconds":actual_expires,"size_bytes":source.identity.size,"content_type":"application/octet-stream","content_disposition":"attachment"}),
+                    );
+                }
+                Err(HostedError::Unsupported) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(shared) = &self.inner.shared {
+            let (_, expires) = self.expiry(context.principal, ttl_seconds)?;
+            return shared
+                .create_download(context, path, expires, mode == Some("proxy"))
+                .await;
+        }
+        self.create_download_proxy(context, path, ttl_seconds, mode == Some("proxy"))
+            .await
+    }
+
+    async fn create_download_proxy(
+        &self,
+        context: AuditContext<'_>,
+        path: &str,
+        ttl_seconds: Option<u64>,
+        force_proxy: bool,
     ) -> Result<Value> {
         let principal = context.principal;
         let (expires, expires_epoch) = self.expiry(principal, ttl_seconds)?;
@@ -775,35 +1005,36 @@ impl TransferManager {
         stage.set_resource_retention(Some(reservation.clone()));
         let id = Uuid::new_v4().to_string();
         let redeem_url = format!("{}/downloads/{id}", self.inner.storage.config().public_url);
-        let (url, delivery) = if let Some(issuer) = &self.inner.issuer {
-            // All state remains local to this future until validation ends.
-            // A failed/cancelled request drops its snapshot and quota without
-            // ever publishing a redeemable ID, even if the issuer saw the ID.
-            let mut audit = DelegationAudit {
-                context,
-                path,
-                completed: false,
-            };
-            let result = async {
-                let url = issuer
-                    .issue(&id, &redeem_url, expires_epoch, expires)
-                    .await?;
-                self.inner
-                    .storage
-                    .check_identity(principal, &source.object, &source.identity, true)
-                    .await?;
-                principal.ensure_live()?;
-                if Instant::now() >= expires || crate::now_epoch_seconds() >= expires_epoch {
-                    return Err(HostedError::NotFound);
+        let (url, delivery) =
+            if let Some(issuer) = self.inner.issuer.as_ref().filter(|_| !force_proxy) {
+                // All state remains local to this future until validation ends.
+                // A failed/cancelled request drops its snapshot and quota without
+                // ever publishing a redeemable ID, even if the issuer saw the ID.
+                let mut audit = DelegationAudit {
+                    context,
+                    path,
+                    completed: false,
+                };
+                let result = async {
+                    let url = issuer
+                        .issue(&id, &redeem_url, expires_epoch, expires)
+                        .await?;
+                    self.inner
+                        .storage
+                        .check_identity(principal, &source.object, &source.identity, true)
+                        .await?;
+                    principal.ensure_live()?;
+                    if Instant::now() >= expires || crate::now_epoch_seconds() >= expires_epoch {
+                        return Err(HostedError::NotFound);
+                    }
+                    Ok(url)
                 }
-                Ok(url)
-            }
-            .await;
-            audit.finish(result.as_ref().map(|_| ()).map_err(|error| *error));
-            (result?, "delegated")
-        } else {
-            (redeem_url.clone(), "proxy")
-        };
+                .await;
+                audit.finish(result.as_ref().map(|_| ()).map_err(|error| *error));
+                (result?, "delegated")
+            } else {
+                (redeem_url.clone(), "proxy")
+            };
         self.insert_with_id(
             id.clone(),
             GrantEntry {
@@ -823,7 +1054,7 @@ impl TransferManager {
             "requires_authorization":true,"single_use":true,
             "expires_seconds":expires_epoch.saturating_sub(crate::now_epoch_seconds()),
             "expires_at_unix_seconds":expires_epoch,"size_bytes":size,"sha256":sha256,"content_type":"application/octet-stream"});
-        if self.inner.issuer.is_some() {
+        if delivery == "delegated" {
             result["redeem_url"] = json!(redeem_url);
             result["authorization_audience"] = json!(self.inner.storage.config().auth.audience);
         }
@@ -836,6 +1067,9 @@ impl TransferManager {
         id: &str,
         range: Option<&str>,
     ) -> Result<Response> {
+        if let Some(shared) = &self.inner.shared {
+            return shared.download(principal, id, range).await;
+        }
         let entry = self.lookup(principal, id)?;
         let mut audit = TransferAudit::new(principal, &entry, "artifact_download");
         let result = self
@@ -1029,7 +1263,7 @@ fn public_io_error(error: HostedError) -> io::Error {
     io::Error::other(error.code())
 }
 
-fn parse_range(range: Option<&str>, size: u64) -> Result<(u64, u64, bool)> {
+pub(crate) fn parse_range(range: Option<&str>, size: u64) -> Result<(u64, u64, bool)> {
     let Some(range) = range else {
         return Ok((0, size, false));
     };
@@ -1156,6 +1390,7 @@ mod tests {
                 max_token_lifetime_seconds: 3600,
                 jwks_cache_seconds: 300,
                 jwks_refresh_min_seconds: 30,
+                service_clients: Vec::new(),
             },
             storages: vec![StorageConfig {
                 record,
@@ -1167,6 +1402,8 @@ mod tests {
             delivery: Default::default(),
             telemetry: Default::default(),
             audit: Default::default(),
+            state: Default::default(),
+            events: Default::default(),
         });
         let storage = Arc::new(StoragePlane::new(config).unwrap());
         let manager = TransferManager::new(storage.clone());

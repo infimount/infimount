@@ -441,6 +441,13 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 fn encode_page_cursor(cursor: &PageCursor) -> Result<String> {
+    encode_page_cursor_with_cipher(cursor, page_cursor_cipher())
+}
+
+fn encode_page_cursor_with_cipher(
+    cursor: &PageCursor,
+    cipher: &XChaCha20Poly1305,
+) -> Result<String> {
     // The last examined position may be a policy-hidden child. A signature
     // protects integrity but leaves that name readable in the encoded payload.
     // Seal it and authenticate the complete query as associated data instead.
@@ -451,7 +458,7 @@ fn encode_page_cursor(cursor: &PageCursor) -> Result<String> {
     })?;
     let aad = page_cursor_aad(&cursor.path, cursor.recursive, cursor.revision)?;
     let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let encrypted = page_cursor_cipher()
+    let encrypted = cipher
         .encrypt(
             &nonce,
             Payload {
@@ -495,6 +502,24 @@ fn decode_page_cursor(
     revision: u64,
     max_scanned: usize,
 ) -> Result<PageCursor> {
+    decode_page_cursor_with_cipher(
+        encoded,
+        path,
+        recursive,
+        revision,
+        max_scanned,
+        page_cursor_cipher(),
+    )
+}
+
+fn decode_page_cursor_with_cipher(
+    encoded: &str,
+    path: &str,
+    recursive: bool,
+    revision: u64,
+    max_scanned: usize,
+    cipher: &XChaCha20Poly1305,
+) -> Result<PageCursor> {
     if encoded.len() > MAX_LIST_CURSOR_BYTES {
         return Err(crate::models::CoreError::Config(
             "invalid list cursor".to_string(),
@@ -514,7 +539,7 @@ fn decode_page_cursor(
     }
     let (nonce, encrypted) = sealed.split_at(24);
     let aad = page_cursor_aad(path, recursive, revision)?;
-    let bytes = page_cursor_cipher()
+    let bytes = cipher
         .decrypt(
             XNonce::from_slice(nonce),
             Payload {
@@ -563,15 +588,20 @@ fn next_page_cursor(
     revision: u64,
     scanned: usize,
     position: Option<String>,
+    cipher: Option<&XChaCha20Poly1305>,
 ) -> Result<String> {
-    encode_page_cursor(&PageCursor {
+    let cursor = PageCursor {
         version: LIST_CURSOR_VERSION,
         path: normalize_list_path(path),
         recursive,
         revision,
         scanned,
         position,
-    })
+    };
+    match cipher {
+        Some(cipher) => encode_page_cursor_with_cipher(&cursor, cipher),
+        None => encode_page_cursor(&cursor),
+    }
 }
 
 async fn page_lister(
@@ -659,6 +689,68 @@ pub async fn list_entries_page_with_filter<F>(
 where
     F: Fn(&str) -> Result<bool>,
 {
+    list_entries_page_with_filter_inner(
+        op,
+        path,
+        limit,
+        encoded_cursor,
+        recursive,
+        revision,
+        filter,
+        None,
+    )
+    .await
+}
+
+/// List with an explicit private encryption key shared by a caller's replicas.
+///
+/// This is opt-in. The ordinary listing APIs keep their existing process-local
+/// random key. Callers must persist this key privately, generate it randomly,
+/// and separately bind access to the principal and storage namespace. Paths,
+/// recursion and storage revisions remain authenticated associated data, and
+/// filtered backend positions remain encrypted in the continuation token.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_entries_page_with_filter_and_key<F>(
+    op: &Operator,
+    path: &str,
+    limit: u32,
+    encoded_cursor: Option<String>,
+    recursive: bool,
+    revision: u64,
+    cursor_key: &[u8; 32],
+    filter: F,
+) -> Result<ListEntriesPage>
+where
+    F: Fn(&str) -> Result<bool>,
+{
+    let cipher = XChaCha20Poly1305::new(cursor_key.into());
+    list_entries_page_with_filter_inner(
+        op,
+        path,
+        limit,
+        encoded_cursor,
+        recursive,
+        revision,
+        filter,
+        Some(&cipher),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn list_entries_page_with_filter_inner<F>(
+    op: &Operator,
+    path: &str,
+    limit: u32,
+    encoded_cursor: Option<String>,
+    recursive: bool,
+    revision: u64,
+    filter: F,
+    cipher: Option<&XChaCha20Poly1305>,
+) -> Result<ListEntriesPage>
+where
+    F: Fn(&str) -> Result<bool>,
+{
     if limit == 0 || limit > MAX_LIST_LIMIT {
         return Err(crate::models::CoreError::Config(format!(
             "list limit must be between 1 and {MAX_LIST_LIMIT}"
@@ -672,7 +764,17 @@ where
         MAX_PAGE_NON_RECURSIVE_SCANNED
     };
     let cursor = match encoded_cursor.as_deref() {
-        Some(cursor) => decode_page_cursor(cursor, path, recursive, revision, max_scanned)?,
+        Some(cursor) => match cipher {
+            Some(cipher) => decode_page_cursor_with_cipher(
+                cursor,
+                path,
+                recursive,
+                revision,
+                max_scanned,
+                cipher,
+            )?,
+            None => decode_page_cursor(cursor, path, recursive, revision, max_scanned)?,
+        },
         None => PageCursor {
             version: LIST_CURSOR_VERSION,
             path: normalize_list_path(path),
@@ -773,7 +875,7 @@ where
     Ok(ListEntriesPage {
         entries,
         next_cursor: has_more
-            .then(|| next_page_cursor(path, recursive, revision, scanned, position))
+            .then(|| next_page_cursor(path, recursive, revision, scanned, position, cipher))
             .transpose()?,
         truncated: capped,
     })
@@ -3718,6 +3820,93 @@ mod tests {
             usize::MAX,
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_cursor_key_is_portable_private_and_query_bound() {
+        let op = create_test_operator().await;
+        let hidden = "folder/b-confidential-child.txt";
+        for name in ["folder/a-allowed.txt", hidden, "folder/c-allowed.txt"] {
+            op.write(name, b"fixture".as_slice()).await.unwrap();
+        }
+        let key = [0x6d; 32];
+        let first = list_entries_page_with_filter_and_key(
+            &op,
+            "folder",
+            1,
+            None,
+            false,
+            82,
+            &key,
+            |path| Ok(path != hidden),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.entries[0].path, "folder/a-allowed.txt");
+        let cursor = first.next_cursor.unwrap();
+        assert_cursor_hides_name(&cursor, hidden);
+
+        // A separately constructed cipher with the same private key can read
+        // the continuation without changing the default process-local cipher.
+        let replica_cipher = XChaCha20Poly1305::new((&key).into());
+        let state = decode_page_cursor_with_cipher(
+            &cursor,
+            "folder/",
+            false,
+            82,
+            usize::MAX,
+            &replica_cipher,
+        )
+        .unwrap();
+        assert_eq!(state.position.as_deref(), Some(hidden));
+        let reencoded = encode_page_cursor_with_cipher(&state, &replica_cipher).unwrap();
+        assert_ne!(
+            cursor, reencoded,
+            "explicit keys still require fresh nonces"
+        );
+        assert_cursor_hides_name(&reencoded, hidden);
+
+        let replica_key = key;
+        let second = list_entries_page_with_filter_and_key(
+            &op,
+            "folder/",
+            1,
+            Some(cursor.clone()),
+            false,
+            82,
+            &replica_key,
+            |path| Ok(path != hidden),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.entries.len(), 1);
+        assert_eq!(second.entries[0].path, "folder/c-allowed.txt");
+        assert!(second.next_cursor.is_none());
+
+        for (path, recursive, revision, other_key) in [
+            ("folder/", false, 82, [0x9a; 32]),
+            ("other/", false, 82, key),
+            ("folder/", true, 82, key),
+            ("folder/", false, 83, key),
+        ] {
+            assert!(list_entries_page_with_filter_and_key(
+                &op,
+                path,
+                1,
+                Some(cursor.clone()),
+                recursive,
+                revision,
+                &other_key,
+                |_| Ok(true),
+            )
+            .await
+            .is_err());
+        }
+        assert!(
+            list_entries_page(&op, "folder/", 1, Some(cursor), false, 82)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

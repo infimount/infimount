@@ -15,6 +15,11 @@ The [implementation review](platform-owned-authorization-review.md) records that
 increment and the remaining contract corrections. It does not approve this whole
 shared-workspace proposal.
 
+[ADR 0015](../adr/0015-hosted-platform-completion.md) subsequently accepts the
+remaining corrected trusted-platform slice from issue #266. It adds hosted
+artifact delivery and operational guarantees, while leaving the broader dynamic
+sharing, end-user grants and mutable-workspace alternatives in this proposal.
+
 Baseline evaluated: `8a752c8f93f79602a291c3fcf3fac1bb3deced75`, the unpublished
 v0.8.2-rc.1 source candidate after PRs #257, #260, #261, #262 and #263. See
 [acceptance evidence](../artifact-acceptance-review.md). Synthetic qualification

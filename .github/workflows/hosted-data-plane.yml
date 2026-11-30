@@ -19,9 +19,17 @@ on:
       - "deploy/hosted/**"
       - "scripts/qualify-hosted-data-plane.py"
       - "scripts/qualify-hosted-process.py"
+      - "scripts/qualify-hosted-keycloak.py"
+      - "scripts/qualify-hosted-presign.py"
+      - "scripts/qualify-hosted-shared.py"
+      - "scripts/render-hosted-private-deployment.py"
+      - "scripts/test-render-hosted-private-deployment.py"
       - "scripts/publish-hosted-images.sh"
       - "scripts/test-publish-hosted-images.py"
       - "docs/hosted-artifact-service.md"
+      - "docs/hosted-private-deployment.md"
+      - "docs/hosted-presigned-provider-profile.md"
+      - "docs/hosted-shared-state.md"
   push:
     branches: ["main"]
     paths:
@@ -34,9 +42,17 @@ on:
       - "deploy/hosted/**"
       - "scripts/qualify-hosted-data-plane.py"
       - "scripts/qualify-hosted-process.py"
+      - "scripts/qualify-hosted-keycloak.py"
+      - "scripts/qualify-hosted-presign.py"
+      - "scripts/qualify-hosted-shared.py"
+      - "scripts/render-hosted-private-deployment.py"
+      - "scripts/test-render-hosted-private-deployment.py"
       - "scripts/publish-hosted-images.sh"
       - "scripts/test-publish-hosted-images.py"
       - "docs/hosted-artifact-service.md"
+      - "docs/hosted-private-deployment.md"
+      - "docs/hosted-presigned-provider-profile.md"
+      - "docs/hosted-shared-state.md"
   workflow_dispatch:
 
 permissions:
@@ -57,7 +73,7 @@ jobs:
   qualify:
     name: Identity, confined filesystem and synthetic S3
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - name: Install pinned Rust and Clippy
@@ -68,7 +84,7 @@ jobs:
         with:
           key: hosted-data-plane-msrv
       - name: Install build dependencies
-        run: bash scripts/ci-apt-install.sh pkg-config libssl-dev
+        run: bash scripts/ci-apt-install.sh pkg-config libssl-dev openjdk-21-jre-headless
       - name: Check formatting
         run: cargo +1.94.0 fmt --all -- --check
       - name: Verify container publication refuses unsafe mutations
@@ -90,15 +106,45 @@ jobs:
         run: |
           cargo +1.94.0 build -p infimount_hosted --locked
           python scripts/qualify-hosted-process.py --binary target/debug/infimount-hosted --report hosted-process-acceptance.json
+      - name: Qualify durable two-replica transfers, retention, quotas and events
+        run: |
+          python scripts/qualify-hosted-shared.py --binary target/debug/infimount-hosted --report hosted-shared-acceptance.json
+      - name: Qualify real Keycloak client-credentials tokens
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --max-time 180 \
+            https://github.com/keycloak/keycloak/releases/download/26.8.2/keycloak-26.8.2.tar.gz \
+            --output "$RUNNER_TEMP/keycloak-26.8.2.tar.gz"
+          python scripts/qualify-hosted-keycloak.py --binary target/debug/infimount-hosted \
+            --keycloak-archive "$RUNNER_TEMP/keycloak-26.8.2.tar.gz" --report hosted-keycloak-acceptance.json
+      - name: Qualify signed transfers against the pinned Silo provider
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --max-time 180 \
+            https://github.com/pgsty/silo/releases/download/RELEASE.2026-11-12T00-00-00Z/silo_20261112000000.0.0_linux_amd64.tar.gz \
+            --output "$RUNNER_TEMP/silo-provider.tar.gz"
+          test "$(sha256sum "$RUNNER_TEMP/silo-provider.tar.gz" | cut -d ' ' -f 1)" = \
+            378adce81515d31d48d8ac9b79effc62980e964c470fb06cc3ee8984786c2f4d
+          mkdir -p "$RUNNER_TEMP/silo-provider"
+          tar --extract --gzip --file "$RUNNER_TEMP/silo-provider.tar.gz" \
+            --directory "$RUNNER_TEMP/silo-provider" --no-same-owner --no-same-permissions silo
+          test "$(sha256sum "$RUNNER_TEMP/silo-provider/silo" | cut -d ' ' -f 1)" = \
+            6d1a049d7d0ba547d9ab9901718e3d3adb6013268a03b39337a70b03e99d9714
+          chmod 755 "$RUNNER_TEMP/silo-provider/silo"
+          python scripts/qualify-hosted-presign.py --binary target/debug/infimount-hosted \
+            --provider-binary "$RUNNER_TEMP/silo-provider/silo" --report hosted-presign-acceptance.json
+      - name: Verify private deployment generation
+        run: python scripts/test-render-hosted-private-deployment.py
       - uses: actions/upload-artifact@v6
         with:
           name: hosted-process-acceptance
-          path: hosted-process-acceptance.json
+          path: hosted-*-acceptance.json
           if-no-files-found: error
       - name: Check example configurations without starting a listener
         run: |
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-local.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-s3.json
+          cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-shared-s3.json
 
   container:
     name: Native container (${{ matrix.arch }})
@@ -111,7 +157,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
       - name: Apply release version to locked manifests
@@ -154,6 +200,30 @@ jobs:
         with:
           name: hosted-process-${{ matrix.arch }}
           path: hosted-process-${{ matrix.arch }}.json
+          if-no-files-found: error
+      - name: Qualify private issuer and S3 with external egress blocked
+        env:
+          IMAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker build --target qualification -f deploy/hosted/Dockerfile \
+            -t "infimount-hosted:isolated-$IMAGE_ARCH" .
+          production_sha="$(docker run --rm --network=none --read-only --cap-drop=ALL \
+            --entrypoint sha256sum "infimount-hosted:qualification-$IMAGE_ARCH" /usr/local/bin/infimount-hosted | cut -d ' ' -f 1)"
+          isolated_sha="$(docker run --rm --network=none --read-only --cap-drop=ALL \
+            --entrypoint sha256sum "infimount-hosted:isolated-$IMAGE_ARCH" /usr/local/bin/infimount-hosted | cut -d ' ' -f 1)"
+          test "$production_sha" = "$isolated_sha"
+          mkdir -p isolated-evidence
+          chmod 777 isolated-evidence
+          docker run --rm --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+            --mount type=bind,src="$PWD/isolated-evidence",dst=/evidence \
+            "infimount-hosted:isolated-$IMAGE_ARCH" --binary /usr/local/bin/infimount-hosted \
+            --private-s3-tls --require-no-egress --report /evidence/acceptance.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hosted-isolated-${{ matrix.arch }}
+          path: isolated-evidence/acceptance.json
           if-no-files-found: error
       - name: Preserve the exact qualified release image
         if: inputs.release_tag != ''

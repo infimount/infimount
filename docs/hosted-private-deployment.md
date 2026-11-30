@@ -1,0 +1,175 @@
+# Hosted service in a private or disconnected environment
+
+This guide deploys the optional hosted service using an operator-owned S3
+endpoint, private OAuth issuer/JWKS and private certificate authorities. It
+does not change the desktop browser. The deployment renderer produces complete
+Kubernetes resources from actual deployment values and validates the exact
+configuration with the production executable before writing them.
+
+## Deployment inputs and boundaries
+
+| Input | Required value |
+| --- | --- |
+| Image | A qualified image mirrored into the private registry, referenced by its actual `@sha256:` digest |
+| Configuration | Valid hosted JSON with `listen: "0.0.0.0:8080"`, explicit non-loopback opt-in, private issuer/JWKS and S3 HTTPS endpoints |
+| Trust | A PEM bundle containing the CA certificates for every configured private TLS dependency |
+| Credentials | An existing namespace Secret holding only the file or environment keys explicitly referenced by the configuration |
+| Registry access | An existing namespace image-pull Secret, and registry CA trust configured on cluster nodes |
+| Ingress | Namespace and pod labels for the gateway or TLS ingress that may reach port 8080 |
+| Egress | Exact dependency hostnames mapped to operator-verified RFC1918 or IPv6 ULA CIDRs |
+| Shared state | For multiple replicas, a qualified shared POSIX PVC and `state.root: "/data/state"` |
+
+Use the digest from the qualified mirrored artifact. Do not substitute a tag or
+invent a digest. Kubernetes image digests identify fixed image content, while
+tags can move. The renderer rejects floating references and obvious placeholder
+digests. It does not contact a registry or publish an image. See
+[Kubernetes image identities](https://kubernetes.io/docs/concepts/containers/images/).
+
+The executable, libraries and CA-loading support are in the production image.
+There is no runtime package installation, module download, discovery request to
+a public issuer, or cloud instance-metadata credential lookup. The pod's
+`SSL_CERT_FILE` points to the mounted CA bundle. TLS hostname verification stays
+enabled. Cluster nodes need their own private-registry trust because image
+pulling occurs outside the application container.
+
+The credentials volume is mounted at `/run/secrets/infimount`. A file reference
+must name a direct key under that directory. An environment reference maps the
+same variable name to a key in the Secret. The renderer never reads credentials
+and never places their values in the output ConfigMap.
+
+## Render and inspect the deployment
+
+The environment variables below are required installation inputs, not example
+credentials or guessed infrastructure addresses. `HOSTED_ISSUER_DEPENDENCY` and
+`HOSTED_S3_DEPENDENCY` each contain `hostname=private-CIDR`. Repeat `--dependency`
+for separate JWKS, webhook, delegated-link issuer or OTLP hosts, and for each
+allowed CIDR of a host. Missing or unused mappings fail generation.
+
+```bash
+python3 scripts/render-hosted-private-deployment.py \
+  --binary "${HOSTED_BINARY:?qualified production executable required}" \
+  --config "${HOSTED_CONFIG:?validated deployment JSON required}" \
+  --image "${HOSTED_IMAGE:?private registry image digest required}" \
+  --ca-bundle "${HOSTED_CA_BUNDLE:?private CA PEM bundle required}" \
+  --namespace "${HOSTED_NAMESPACE:?target namespace required}" \
+  --secret-name "${HOSTED_SECRET:?existing storage/service Secret required}" \
+  --image-pull-secret "${HOSTED_REGISTRY_SECRET:?existing registry Secret required}" \
+  --ingress-namespace "${HOSTED_INGRESS_NAMESPACE:?gateway namespace required}" \
+  --ingress-label "${HOSTED_INGRESS_LABEL:?gateway key=value label required}" \
+  --dependency "${HOSTED_ISSUER_DEPENDENCY:?issuer hostname=private-CIDR required}" \
+  --dependency "${HOSTED_S3_DEPENDENCY:?S3 hostname=private-CIDR required}" \
+  --output hosted-private-deployment.json
+
+kubectl apply --dry-run=server -f hosted-private-deployment.json
+kubectl diff -f hosted-private-deployment.json
+```
+
+After the rendered resources and external dependencies have been reviewed, the
+deployment command is:
+
+```bash
+kubectl apply -f hosted-private-deployment.json
+kubectl -n "${HOSTED_NAMESPACE:?target namespace required}" \
+  rollout status deployment/infimount-hosted --timeout=180s
+```
+
+This renderer supports S3 storage and one to four replicas. For shared state,
+add `--replicas 2 --state-pvc "$HOSTED_STATE_PVC"` using an actual provisioned
+PVC. Both replicas must run the same state-relevant configuration. Config and
+CA content hashes are recorded on the pod template to trigger a rollout when
+either input changes. State policy changes require the coordinated migration
+described by the shared-state contract, not mixed configuration replicas.
+
+## Shared volume and replica behavior
+
+The PVC must provide coherent advisory locks, atomic rename and durable file and
+directory `fsync` across all replicas. Object-store FUSE mounts and independent
+per-pod volumes do not establish those guarantees. Multi-node placement requires
+an appropriate shared access mode and a filesystem whose locking semantics have
+been qualified on those nodes. The shared-state implementation serializes its
+publication transactions, so additional replicas improve request availability
+without promising linear write-throughput scaling.
+
+The PVC root must be accessible to service group 65532. A non-root init
+container from the exact same image creates its private `infimount` child at
+mode 0700, mounted by the service as `/data/state`. Manifest and stage files
+remain private to UID 65532. `fsGroupChangePolicy: OnRootMismatch` avoids widening
+existing private child permissions on later mounts when the PVC root already
+has the expected ownership and permissions. Qualify the actual CSI driver:
+drivers handling mount groups can apply their own ownership behavior. See
+[Kubernetes volume ownership](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/).
+
+Initialize new quota-managed namespaces while they are empty. The service fails
+closed when initialization finds pre-existing objects instead of silently
+excluding them from committed usage. Do not discard the manifest or split its
+volume across replicas to reset usage. Back up shared state and the corresponding
+object data consistently.
+
+## Network boundary and browser delivery
+
+The rendered policy allows port 8080 only from the selected gateway pods. It
+allows DNS to the selected cluster DNS pods and TCP only to the supplied private
+dependency CIDRs on ports derived from the configured HTTPS URLs. There is no
+`0.0.0.0/0` or `::/0` egress rule. The renderer uses the same policy name as the
+baseline deployment so applying it replaces that baseline rule set.
+
+The cluster network plugin must enforce NetworkPolicy. Kubernetes policies are
+additive, so another matching policy that allows general egress would widen this
+boundary. Verify DNS endpoints and service-to-backend address translation with
+the selected CNI. See
+[Kubernetes NetworkPolicy semantics](https://kubernetes.io/docs/concepts/services-networking/network-policies/).
+
+Presigned downloads require that the browser can reach the configured S3
+endpoint and trust its certificate. A service-only internal endpoint cannot
+become browser-reachable merely by signing it. Use authenticated proxy delivery
+through the platform gateway when browser routing or trust is unavailable.
+Programmatic signed-header delivery also requires the client to send every
+returned signed header. It cannot be implemented by a plain browser redirect.
+
+## Qualification with external egress blocked
+
+The Dockerfile provides a `qualification` target extending the exact production
+runtime. Python and pinned Moto fixtures are installed when that image is built.
+The default final `production` target remains the minimal runtime image. The
+qualification target is a test artifact and is not published as the service.
+
+```bash
+docker build -f deploy/hosted/Dockerfile --target production \
+  -t infimount-hosted:runtime .
+docker build -f deploy/hosted/Dockerfile --target qualification \
+  -t infimount-hosted:isolated .
+
+docker run --rm --network=none --entrypoint /usr/bin/sha256sum \
+  infimount-hosted:runtime /usr/local/bin/infimount-hosted
+docker run --rm --network=none --entrypoint /usr/bin/sha256sum \
+  infimount-hosted:isolated /usr/local/bin/infimount-hosted
+
+mkdir -p isolated-evidence
+chmod 0777 isolated-evidence
+docker run --rm --network=none --read-only --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+  --mount "type=bind,src=$PWD/isolated-evidence,dst=/evidence" \
+  infimount-hosted:isolated \
+  --binary /usr/local/bin/infimount-hosted \
+  --private-s3-tls --require-no-egress \
+  --report /evidence/acceptance.json
+```
+
+The executable hashes must match. The harness runs real TLS, OAuth and artifact
+operations against the issuer and S3 fixtures, both using a newly generated
+private CA. An untrusted-CA negative control must fail. It preserves the existing
+filesystem and S3 scenario suite, including concurrent create-only publication,
+checksums, disconnects, expiry, quota recovery, JWKS rotation and audit redaction.
+
+Before and after those operations, the harness requires only a loopback network
+interface, no network administration/raw-socket capabilities, and actual outbound
+socket failures. Docker's `none` network creates only a loopback interface, so
+the fixture dependencies remain reachable while external services do not. See
+[Docker network isolation](https://docs.docker.com/engine/network/drivers/none/).
+
+This evidence qualifies the production executable with private-CA dependencies
+under an OS-enforced egress restriction. The emulator is not a qualification of
+a particular commercial S3 provider, Kubernetes CNI, CSI driver, private registry
+or customer's identity tenant. Those deployment-specific systems must pass the
+same acceptance scenarios before that deployment is promoted.

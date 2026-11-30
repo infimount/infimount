@@ -200,6 +200,15 @@ pub async fn router(config: Arc<HostedConfig>) -> Result<Router> {
     config.validate()?;
     let auth = Authenticator::new(&config.auth).await?;
     let storage = Arc::new(StoragePlane::new(config.clone())?);
+    storage.qualify_retention_backends().await?;
+    storage.initialize_shared().await?;
+    if let Some(shared) = storage.shared() {
+        if let Some(dispatcher) =
+            crate::events::EventDispatcher::from_config(&config.events, shared.clone())?
+        {
+            dispatcher.spawn();
+        }
+    }
     let issuer = crate::delegation::DelegatedIssuer::from_config(&config.delivery)?;
     let transfers = Arc::new(TransferManager::with_issuer(storage.clone(), issuer));
     build_router(config, auth, storage, transfers)
@@ -909,6 +918,8 @@ mod tests {
             delivery: Default::default(),
             telemetry: Default::default(),
             audit,
+            state: Default::default(),
+            events: Default::default(),
         });
         config.validate().unwrap();
         let storage = Arc::new(StoragePlane::new(config.clone()).unwrap());

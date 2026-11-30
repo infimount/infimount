@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Exercise the deployment renderer's authority and isolation boundaries."""
+import copy
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import ssl
+import unittest
+
+
+ROOT = Path(__file__).resolve().parent.parent
+SPEC = importlib.util.spec_from_file_location("private_deployment", ROOT / "scripts/render-hosted-private-deployment.py")
+MODULE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MODULE)
+
+
+class DeploymentBoundaryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # This fixture tests PEM parsing only. Private-CA end-to-end behavior is
+        # qualified by the production process harness, using newly minted CAs.
+        roots = Path(ssl.get_default_verify_paths().cafile).read_text()
+        cls.ca = roots[:roots.index("-----END CERTIFICATE-----") + len("-----END CERTIFICATE-----")] + "\n"
+
+    def setUp(self):
+        self.config = json.loads((ROOT / "deploy/hosted/example-s3.json").read_text())
+        self.config["auth"].update(issuer="https://issuer.internal/realm", jwks_url="https://issuer.internal/keys")
+        self.config["storages"][0]["record"]["config"]["endpoint"] = "https://s3.internal:9443"
+        self.arguments = {
+            "image": "registry.internal/infimount/hosted@sha256:" + hashlib.sha256(b"test-only image identity").hexdigest(),
+            "namespace": "infimount-hosted", "secret_name": "storage-credentials", "image_pull_secret": "registry-credentials",
+            "ingress_namespace": "gateway", "ingress_labels": [("app", "gateway")],
+            "dependency_cidrs": ["issuer.internal=10.12.0.4/32", "s3.internal=10.13.0.0/24"],
+        }
+
+    def render(self, **changes):
+        return MODULE.render(self.config, self.ca, **{**self.arguments, **changes})
+
+    def test_pins_image_and_only_allows_explicit_dependency_ports(self):
+        result = self.render()
+        deployment = next(item for item in result["items"] if item["kind"] == "Deployment")
+        policy = next(item for item in result["items"] if item["kind"] == "NetworkPolicy")
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertEqual(pod["containers"][0]["image"], self.arguments["image"])
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["containers"][0]["securityContext"]["capabilities"]["drop"], ["ALL"])
+        cidrs = {peer["ipBlock"]["cidr"] for rule in policy["spec"]["egress"] for peer in rule["to"] if "ipBlock" in peer}
+        self.assertEqual(cidrs, {"10.12.0.4/32", "10.13.0.0/24"})
+        s3 = next(rule for rule in policy["spec"]["egress"] if rule["to"] == [{"ipBlock": {"cidr": "10.13.0.0/24"}}])
+        self.assertEqual(s3["ports"], [{"protocol": "TCP", "port": 9443}])
+        self.assertEqual(policy["metadata"]["name"], "infimount-hosted-boundary")
+        self.assertFalse(any(item["kind"] == "Secret" for item in result["items"]))
+
+    def test_refuses_floating_or_placeholder_images(self):
+        for image in ("registry.internal/infimount:latest", "infimount:local", "registry.internal/infimount@sha256:" + "0" * 64):
+            with self.subTest(image=image), self.assertRaises(ValueError):
+                self.render(image=image)
+
+    def test_refuses_public_egress_and_missing_or_unused_dependencies(self):
+        mappings = self.arguments["dependency_cidrs"]
+        for extra in ("s3.internal=0.0.0.0/0", "s3.internal=::/0", "s3.internal=1.1.1.1/32"):
+            with self.subTest(mapping=extra), self.assertRaises(ValueError):
+                self.render(dependency_cidrs=[mappings[0], extra])
+        for values in (mappings[:1], mappings + ["unused.internal=10.1.1.1/32"]):
+            with self.assertRaises(ValueError):
+                self.render(dependency_cidrs=values)
+
+    def test_additional_webhook_requires_explicit_egress(self):
+        self.config["events"] = {"mode": "webhook", "endpoint": "https://events.internal/publish"}
+        with self.assertRaises(ValueError):
+            self.render()
+        self.render(dependency_cidrs=self.arguments["dependency_cidrs"] + ["events.internal=10.14.0.5/32"])
+
+    def test_multiple_replicas_require_private_shared_state(self):
+        with self.assertRaises(ValueError):
+            self.render(replicas=2)
+        self.config["state"] = {"mode": "shared_filesystem", "root": "/data/state", "quotas": [], "retention": []}
+        with self.assertRaises(ValueError):
+            self.render(replicas=2)
+        result = self.render(replicas=2, state_pvc="hosted-state")
+        deployment = next(item for item in result["items"] if item["kind"] == "Deployment")
+        self.assertEqual(deployment["spec"]["strategy"]["type"], "RollingUpdate")
+        pod = deployment["spec"]["template"]["spec"]
+        state = next(mount for mount in pod["containers"][0]["volumeMounts"] if mount["name"] == "state")
+        self.assertEqual(state["subPath"], "infimount")
+        self.assertEqual(pod["initContainers"][0]["image"], self.arguments["image"])
+        self.assertIn("chmod 0700", pod["initContainers"][0]["command"][-1])
+
+    def test_credentials_cannot_escape_secret_mount_or_override_ca(self):
+        for reference in ({"kind": "file", "path": "/etc/passwd"},
+                          {"kind": "file", "path": "/run/secrets/infimount/../token"},
+                          {"kind": "env", "name": "SSL_CERT_FILE"},
+                          {"kind": "plaintext", "value": "not-a-reference"}):
+            with self.subTest(reference=reference), self.assertRaises(ValueError):
+                config = copy.deepcopy(self.config)
+                config["storages"][0]["credentials"]["accessKeyId"] = reference
+                MODULE.render(config, self.ca, **self.arguments)
+
+    def test_rejects_leaf_private_keys_and_http_dependencies(self):
+        with self.assertRaises(ValueError):
+            MODULE.render(self.config, self.ca + "\n-----BEGIN PRIVATE KEY-----", **self.arguments)
+        self.config["storages"][0]["record"]["config"]["endpoint"] = "http://s3.internal"
+        with self.assertRaises(ValueError):
+            self.render()
+
+
+if __name__ == "__main__":
+    unittest.main()
