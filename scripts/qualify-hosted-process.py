@@ -22,6 +22,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
 import struct
@@ -52,6 +53,9 @@ BOB = "/Artifacts/tenants/beta/users/bob"
 ISSUER_SECRET = "synthetic-issuer-credential-never-log"
 OTLP_SECRET = "synthetic-collector-credential-never-log"
 S3_SECRET = "synthetic-s3-credential-never-log"
+ATTRIBUTIONS = {name: "qualified-platform-" + name for name in (
+    "first", "second", "upload", "abort", "download", "delegated", "disconnected-upload", "disconnected-download")}
+REJECTED_ATTRIBUTION = "rejected-attribution-never-log"
 HOP_HEADERS = {"connection", "transfer-encoding", "content-length", "server", "date"}
 
 
@@ -107,7 +111,7 @@ def receive_headers(connection):
     return int(status), {name.lower(): value.strip() for name, value in headers.items()}, prefix
 
 
-def prove_staging_quota_recovered(fixture, token, timeout=10, grant_expiry=None):
+def prove_staging_quota_recovered(fixture, token, timeout=10, grant_expiry=None, attributions=None):
     # All 24 MiB must be simultaneously available again, before the 30-second
     # grant deadline could hide a dropped-connection cleanup leak. Abort every
     # partial attempt so probing itself cannot exhaust staging capacity.
@@ -118,9 +122,11 @@ def prove_staging_quota_recovered(fixture, token, timeout=10, grant_expiry=None)
         reservations = []
         available = True
         try:
-            for size in (16 * 1024 * 1024, 8 * 1024 * 1024):
-                response = fixture.rpc(token, "tools/call", {"name": "create_upload", "arguments": {
-                    "path": ALICE + "/quota-probe-" + uuid.uuid4().hex, "size": size, "sha256": sha(b"x")}})
+            for index, size in enumerate((16 * 1024 * 1024, 8 * 1024 * 1024)):
+                arguments = {"path": ALICE + "/quota-probe-" + uuid.uuid4().hex, "size": size, "sha256": sha(b"x")}
+                if attributions is not None:
+                    arguments["acting_for"] = attributions[index]
+                response = fixture.rpc(token, "tools/call", {"name": "create_upload", "arguments": arguments})
                 assert "error" not in response, "quota probe returned an unexpected JSON-RPC error"
                 result = response["result"]
                 if result.get("isError", False):
@@ -129,8 +135,10 @@ def prove_staging_quota_recovered(fixture, token, timeout=10, grant_expiry=None)
                     break
                 reservations.append(result["structuredContent"])
             if available:
-                denied = fixture.tool(token, "create_upload", {
-                    "path": ALICE + "/quota-probe-overflow", "size": 1, "sha256": sha(b"x")}, error=True)
+                arguments = {"path": ALICE + "/quota-probe-overflow", "size": 1, "sha256": sha(b"x")}
+                if attributions is not None:
+                    arguments["acting_for"] = attributions[2]
+                denied = fixture.tool(token, "create_upload", arguments, error=True)
                 assert denied == {"error": "limit_exceeded"}, "24 MiB did not exhaust the principal staging quota"
                 assert time.monotonic() < deadline, "staging quota recovered after its cancellation deadline"
                 assert grant_expiry is None or time.time() < grant_expiry, "grant expiry masked disconnect cleanup"
@@ -552,6 +560,212 @@ def artifacts():
     yield "large.zip", "application/zip", stream.getvalue()
 
 
+def expect_attribution(evidence, operation, path, acting_for, decision="allowed", error_code=None, **fields):
+    evidence["expected"].append({"operation": operation, "subject": "alice",
+                                 "path_sha256": sha(path.encode()) if path is not None else None,
+                                 "acting_for": acting_for, "decision": decision,
+                                 "error_code": error_code, **fields})
+
+
+def qualify_attribution(fixture, service, alice, bob, tools):
+    """Prove attribution through real requests, without changing storage authority."""
+    evidence = {"expected": [], "isolated_writes": {}, "rejected": []}
+
+    def expect(*arguments, **fields):
+        expect_attribution(evidence, *arguments, **fields)
+
+    for tool in tools:
+        schema = tool["inputSchema"]
+        attribution = schema["properties"].get("acting_for")
+        assert attribution and attribution["type"] == "string", "tool omitted attribution schema"
+        assert attribution.get("minLength") == 1 and attribution.get("maxLength") == 128
+        assert "acting_for" not in schema.get("required", []), "attribution became mandatory"
+        pattern = re.compile(attribution["pattern"])
+        # JSON Schema pattern uses regex search, not implicit whole-string
+        # matching. In particular, '$' alone can match before a final newline.
+        assert pattern.search("Az_19-") and all(not pattern.search(value) for value in ("a/b", "a\n", " a", "a ")), \
+            "attribution schema accepts a noncanonical value"
+
+    default_path = ALICE + "/attribution-default-denied"
+    denied = fixture.tool(alice, "write_file", {"path": default_path, "content": "x",
+                           "acting_for": REJECTED_ATTRIBUTION}, error=True)
+    assert denied == {"error": "forbidden"}, "default configuration accepted attribution"
+    fixture.tool(alice, "stat_path", {"path": default_path}, error=True)
+    expect("write_file", default_path, None, "denied", "forbidden")
+
+    # Give another subject the same ordinary storage grant, tenant and OAuth
+    # client. Its attributed request must fail solely on the full-tuple allowlist.
+    service.stop()
+    grant = next(grant for grant in service.config["grants"] if grant["subject"] == "alice")
+    service.config["grants"].append({**grant, "subject": "alice-peer"})
+    service.config["audit"] = {"acting_for_clients": [{"issuer": grant["issuer"], "subject": "alice",
+                                "tenant": grant["tenant"], "client_id": grant["client_id"]}]}
+    service.start()
+    peer = fixture.token("alice-peer", tenant_id="alpha")
+    chart_path = ALICE + "/chart.png"
+    fixture.tool(peer, "stat_path", {"path": chart_path})
+    denied = fixture.tool(peer, "stat_path", {"path": chart_path,
+                           "acting_for": REJECTED_ATTRIBUTION}, error=True)
+    assert denied == {"error": "forbidden"}, "matching client/tenant bypassed the subject allowlist"
+
+    malformed = [None, True, 7, [], {}, "", "x" * 129] + [
+        REJECTED_ATTRIBUTION + suffix for suffix in ("/x", "\\x", "%2Fx", ".x", "\n", "\u00e9", " ")]
+    for index, value in enumerate(malformed):
+        path = ALICE + f"/attribution-malformed-{index}"
+        denied = fixture.tool(alice, "write_file", {"path": path, "content": "x", "acting_for": value}, error=True)
+        assert denied == {"error": "invalid_request"}, "malformed attribution returned the wrong error"
+        expect("write_file", path, None, "denied", "invalid_request")
+        if isinstance(value, str) and value:
+            evidence["rejected"].append(value)
+    boundary_ref = "a" * 128
+    fixture.tool(alice, "stat_path", {"path": chart_path, "acting_for": boundary_ref})
+    expect("stat_path", chart_path, boundary_ref)
+    evidence["refs"] = [*ATTRIBUTIONS.values(), boundary_ref]
+    now = int(time.time())
+    expired = fixture.token(iat=now - 60, nbf=now - 60, exp=now - 1)
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "stat_path",
+               "arguments": {"path": chart_path, "acting_for": REJECTED_ATTRIBUTION}}}
+    assert fixture.request("POST", "/mcp", expired, compact(request), {"Content-Type": "application/json"})[0] == 401
+
+    # A label cannot add scope or authorize another user's prefix. Compare the
+    # error directly with the same request made without attribution, preserving
+    # the existing not_found concealment for paths outside the caller's grant.
+    for token, operation, arguments, error_code in (
+        (fixture.token(scope="infimount:read"), "write_file", {"path": ALICE + "/attribution-scope-denied", "content": "x"}, "forbidden"),
+        (alice, "write_file", {"path": BOB + "/attribution-path-denied", "content": "x"}, "not_found"),
+    ):
+        ordinary = fixture.tool(token, operation, arguments, error=True)
+        attributed = fixture.tool(token, operation, {**arguments, "acting_for": ATTRIBUTIONS["first"]}, error=True)
+        assert ordinary == attributed == {"error": error_code}, "attribution changed authorization"
+        expect(operation, arguments["path"], ATTRIBUTIONS["first"], "denied", error_code)
+
+    barrier = threading.Barrier(2, timeout=5)
+
+    def write(index):
+        reference = ATTRIBUTIONS["first" if index == 0 else "second"]
+        path = ALICE + f"/attribution-concurrent-{index}"
+        barrier.wait()
+        fixture.tool(alice, "write_file", {"path": path, "content": str(index), "acting_for": reference})
+        return path, reference
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        for path, reference in executor.map(write, range(2)):
+            evidence["isolated_writes"][sha(path.encode())] = reference
+            expect("write_file", path, reference)
+    fixture.tool(alice, "read_file", {"path": ALICE + "/attribution-concurrent-0", "acting_for": ATTRIBUTIONS["first"]})
+    expect("read_file", ALICE + "/attribution-concurrent-0", ATTRIBUTIONS["first"])
+    page = fixture.tool(alice, "list_dir", {"path": ALICE, "limit": 1, "acting_for": ATTRIBUTIONS["second"]})
+    expect("list_dir", ALICE, ATTRIBUTIONS["second"])
+    assert page["next_cursor"], "attribution fixture did not exercise pagination"
+    fixture.tool(alice, "list_dir", {"path": ALICE, "limit": 1, "cursor": page["next_cursor"],
+                 "acting_for": ATTRIBUTIONS["first"]})
+    expect("list_dir", ALICE, ATTRIBUTIONS["first"])
+
+    # Different attribution must not split a single service principal's quota.
+    prove_staging_quota_recovered(fixture, alice, attributions=tuple(
+        ATTRIBUTIONS[name] for name in ("first", "second", "upload")))
+
+    payload = bytes(range(256)) + b"attributed-binary-output"
+    for suffix, reference, explicit in (("inherited", ATTRIBUTIONS["upload"], False),
+                                        ("repeated", ATTRIBUTIONS["upload"], True),
+                                        ("unattributed", None, False)):
+        path = ALICE + "/attribution-upload-" + suffix
+        arguments = {"path": path, "size": len(payload), "sha256": sha(payload)}
+        if reference is not None:
+            arguments["acting_for"] = reference
+        upload = fixture.tool(alice, "create_upload", arguments)
+        expect("create_upload", path, reference)
+        assert fixture.request("PUT", upload["url"], bob, payload)[0] == 404
+        assert fixture.request("PUT", upload["url"], alice, payload)[0] == 200
+        if suffix == "inherited":
+            read_only = fixture.token(scope="infimount:read")
+            for operation in ("complete_upload", "abort_upload"):
+                denied = fixture.tool(read_only, operation, {"id": upload["upload_id"],
+                                      "acting_for": REJECTED_ATTRIBUTION}, error=True)
+                assert denied == {"error": "forbidden"}
+                expect(operation, None, None, "denied", "forbidden")
+                denied = fixture.tool(alice, operation, {"id": 7, "acting_for": REJECTED_ATTRIBUTION}, error=True)
+                assert denied == {"error": "invalid_request"}
+                expect(operation, None, None, "denied", "invalid_request")
+        assert fixture.tool(bob, "complete_upload", {"id": upload["upload_id"]}, error=True) == {"error": "not_found"}
+        denied = fixture.tool(alice, "complete_upload", {"id": upload["upload_id"],
+                              "acting_for": REJECTED_ATTRIBUTION}, error=True)
+        assert denied == {"error": "invalid_request"}, "completion relabeled a grant"
+        expect("complete_upload", None, reference, "denied", "invalid_request")
+        completion = {"id": upload["upload_id"]}
+        if explicit:
+            completion["acting_for"] = reference
+        fixture.tool(alice, "complete_upload", completion)
+        expect("complete_upload", None, reference)
+        expect("artifact_upload", path, reference, bytes=len(payload))
+        expect("artifact_commit", path, reference, bytes=len(payload))
+        downloaded = fixture.tool(alice, "read_file", {"path": path})
+        expect("read_file", path, None)
+        assert base64.b64decode(downloaded["content"], validate=True) == payload
+
+    for explicit in (False, True):
+        path = ALICE + "/attribution-abort-" + str(explicit)
+        upload = fixture.tool(alice, "create_upload", {"path": path, "size": 1, "sha256": sha(b"x"),
+                              "acting_for": ATTRIBUTIONS["abort"]})
+        expect("create_upload", path, ATTRIBUTIONS["abort"])
+        assert fixture.tool(bob, "abort_upload", {"id": upload["upload_id"]}, error=True) == {"error": "not_found"}
+        denied = fixture.tool(alice, "abort_upload", {"id": upload["upload_id"],
+                              "acting_for": REJECTED_ATTRIBUTION}, error=True)
+        assert denied == {"error": "invalid_request"}, "abort relabeled or consumed a grant"
+        expect("abort_upload", None, ATTRIBUTIONS["abort"], "denied", "invalid_request")
+        assert fixture.request("PUT", upload["url"], alice, b"x")[0] == 200
+        arguments = {"id": upload["upload_id"]}
+        if explicit:
+            arguments["acting_for"] = ATTRIBUTIONS["abort"]
+        fixture.tool(alice, "abort_upload", arguments)
+        expect("abort_upload", None, ATTRIBUTIONS["abort"])
+        assert fixture.request("PUT", upload["url"], alice, b"x")[0] == 404
+        fixture.tool(alice, "stat_path", {"path": path}, error=True)
+        expect("artifact_abort", path, ATTRIBUTIONS["abort"])
+
+    path = ALICE + "/attribution-upload-inherited"
+    link = fixture.tool(alice, "create_download", {"path": path, "acting_for": ATTRIBUTIONS["download"]})
+    expect("create_download", path, ATTRIBUTIONS["download"])
+    assert fixture.request("GET", link["url"], bob)[0] == 404
+    assert fixture.request("GET", link["url"], peer)[0] == 404
+    status, _, downloaded = fixture.request("GET", link["url"], alice)
+    assert status == 200 and downloaded == payload
+    assert fixture.request("GET", link["url"], alice)[0] == 404
+    expect("artifact_download", path, ATTRIBUTIONS["download"], bytes=len(payload))
+    return evidence
+
+
+def verify_attribution_audit(audit, evidence, issuer):
+    remaining = set(range(len(audit)))
+    for expected in evidence["expected"]:
+        match = next((index for index in sorted(remaining)
+                      if all(audit[index].get(key) == value for key, value in expected.items())), None)
+        assert match is not None, \
+            f"production audit missed the expected {expected['operation']} attribution outcome"
+        remaining.remove(match)
+    rows = [row for row in audit if row["operation"] == "artifact_upload"
+            and row["path_sha256"] == evidence["disconnected_upload_path"]]
+    assert len(rows) == 1, "disconnected PUT must produce exactly one owned transfer audit event"
+    expected = {"issuer": issuer, "subject": "alice", "tenant": "alpha", "client_id": "artifact-agent",
+                "acting_for": ATTRIBUTIONS["disconnected-upload"], "decision": "denied", "bytes": 0}
+    assert all(rows[0][key] == value for key, value in expected.items()), "disconnected PUT lost its original attribution"
+    # TCP close may surface as an incoming-body error (invalid_request), or
+    # cancel the request future and trigger the transfer guard (unavailable).
+    # Both must preserve one denied, zero-byte event with the owned attribution.
+    assert rows[0]["error_code"] in {"invalid_request", "unavailable"}, "disconnected PUT failed for another reason"
+    for path_hash, reference in evidence["isolated_writes"].items():
+        rows = [row for row in audit if row["operation"] == "write_file" and row["path_sha256"] == path_hash]
+        assert len(rows) == 1 and rows[0]["acting_for"] == reference, "simultaneous request attribution leaked"
+    for row in audit:
+        reference = row["acting_for"]
+        if reference is not None:
+            assert (row["issuer"], row["subject"], row["tenant"], row["client_id"]) == \
+                (issuer, "alice", "alpha", "artifact-agent"), "an unlisted identity acquired attribution"
+            assert reference in evidence["refs"], "rejected attribution entered audit output"
+        if row["operation"] == "http_authentication":
+            assert reference is None, "authentication failure inherited unrelated attribution"
+
+
 def exercise(args, backend, report):
     with tempfile.TemporaryDirectory(prefix="infimount-process-") as temporary:
         directory = Path(temporary)
@@ -655,6 +869,9 @@ def exercise(args, backend, report):
                 assert headers["cache-control"] == "private, no-store" and headers["content-disposition"].startswith("attachment;")
                 assert "location" not in headers and fixture.request("GET", link["url"], alice)[0] == 404
             report.append(f"{backend}: PNG, SVG, CSV, PDF, XLSX and 9 MiB ZIP save/read/download, MIME and replay")
+
+            attribution = qualify_attribution(fixture, service, alice, bob, tools)
+            report.append(f"{backend}: default-disabled/full-principal attribution, all tool schemas, canonical input, concurrent isolation, unchanged policy/quota and immutable transfer attribution")
 
             fixture.tool(bob, "write_file", {"path": BOB + "/own.bin", "content": "bob-only"})
             for actor, path in ((bob, ALICE + "/chart.png"), (alice, BOB + "/own.bin"),
@@ -780,7 +997,9 @@ def exercise(args, backend, report):
             authority = urllib.parse.urlsplit(fixture.origin).netloc
             partial_path = ALICE + "/disconnected-upload.bin"
             upload = fixture.tool(alice, "create_upload", {
-                "path": partial_path, "size": len(winner), "sha256": sha(winner)})
+                "path": partial_path, "size": len(winner), "sha256": sha(winner),
+                "acting_for": ATTRIBUTIONS["disconnected-upload"]})
+            expect_attribution(attribution, "create_upload", partial_path, ATTRIBUTIONS["disconnected-upload"])
             with socket.create_connection(("127.0.0.1", fixture.backend_port), timeout=5) as connection:
                 request = (f"PUT {urllib.parse.urlsplit(upload['url']).path} HTTP/1.1\r\n"
                            f"Host: {authority}\r\nAuthorization: Bearer {alice}\r\n"
@@ -799,8 +1018,11 @@ def exercise(args, backend, report):
             fixture.tool(alice, "complete_upload", {"id": upload["upload_id"]}, error=True)
             assert fixture.request("PUT", upload["url"], alice, b"x")[0] == 404
             assert time.time() < upload["expires_at_unix_seconds"], "expiry masked the disconnected PUT replay denial"
+            attribution["disconnected_upload_path"] = sha(partial_path.encode())
 
-            link = fixture.tool(alice, "create_download", {"path": large_path})
+            link = fixture.tool(alice, "create_download", {
+                "path": large_path, "acting_for": ATTRIBUTIONS["disconnected-download"]})
+            expect_attribution(attribution, "create_download", large_path, ATTRIBUTIONS["disconnected-download"])
             with socket.socket() as connection:
                 # Keep the receive window small enough that the full >9 MiB
                 # response cannot drain into kernel buffers before we close it.
@@ -824,6 +1046,8 @@ def exercise(args, backend, report):
             prove_staging_quota_recovered(fixture, alice, grant_expiry=link["expires_at_unix_seconds"])
             assert fixture.request("GET", link["url"], alice)[0] == 404
             assert time.time() < link["expires_at_unix_seconds"], "expiry masked the disconnected GET replay denial"
+            expect_attribution(attribution, "artifact_download", large_path, ATTRIBUTIONS["disconnected-download"],
+                               "denied", "unavailable")
             report.append(f"{backend}: direct-listener partial PUT/GET disconnects, full quota recovery, no partial destination or grant replay")
 
             if backend == "s3":
@@ -879,7 +1103,8 @@ def exercise(args, backend, report):
                     time.sleep(0.1)
                 payload = json.dumps(fixture.metrics)
                 assert "infimount.hosted" in payload
-                for secret in (alice, bob, ISSUER_SECRET, OTLP_SECRET, S3_SECRET, "chart.png", "tenants/alpha"):
+                for secret in (alice, bob, ISSUER_SECRET, OTLP_SECRET, S3_SECRET, "chart.png", "tenants/alpha",
+                               "acting_for", *attribution["refs"]):
                     assert secret not in payload, "OTLP included unauthorized high-cardinality data"
             else:
                 assert fixture.metrics == [], "disabled telemetry followed ambient OTEL configuration"
@@ -906,11 +1131,18 @@ def exercise(args, backend, report):
             service.start()
             for mode in ("failure", "wrong_origin"):
                 fixture.issuer_mode = mode
-                fixture.tool(alice, "create_download", {"path": ALICE + "/chart.png"}, error=True)
+                fixture.tool(alice, "create_download", {"path": ALICE + "/chart.png",
+                             "acting_for": ATTRIBUTIONS["delegated"]}, error=True)
+                for operation in ("create_download", "delegate_download"):
+                    expect_attribution(attribution, operation, ALICE + "/chart.png", ATTRIBUTIONS["delegated"],
+                                       "denied", "unavailable")
                 last = fixture.issuer_requests[-1]
                 assert fixture.request("GET", last["redeem_url"], alice)[0] == 404, "failed issuer published a live grant"
             fixture.issuer_mode = "ok"
-            delegated = fixture.tool(alice, "create_download", {"path": ALICE + "/chart.png"})
+            delegated = fixture.tool(alice, "create_download", {"path": ALICE + "/chart.png",
+                                     "acting_for": ATTRIBUTIONS["delegated"]})
+            for operation in ("create_download", "delegate_download"):
+                expect_attribution(attribution, operation, ALICE + "/chart.png", ATTRIBUTIONS["delegated"])
             assert delegated["delivery"] == "delegated" and "/platform/" in delegated["url"]
             assert fixture.request("GET", delegated["redeem_url"])[0] == 401
             assert fixture.request("GET", delegated["redeem_url"], bob)[0] == 404
@@ -918,18 +1150,25 @@ def exercise(args, backend, report):
             assert fixture.request("GET", delegated["url"], headers={"Cookie": "platform_session=bob"})[0] == 404
             status, _, downloaded = fixture.request("GET", delegated["url"], headers={"Cookie": "platform_session=alice"})
             assert status == 200 and downloaded == next(artifacts())[2]
+            expect_attribution(attribution, "artifact_download", ALICE + "/chart.png", ATTRIBUTIONS["delegated"],
+                               bytes=len(downloaded))
             assert fixture.request("GET", delegated["redeem_url"], alice)[0] == 404
             assert not fixture.errors, "; ".join(fixture.errors)
+            issuer_requests = json.dumps(fixture.issuer_requests)
+            assert "acting_for" not in issuer_requests and all(reference not in issuer_requests for reference in attribution["refs"]), \
+                "delegation disclosed platform attribution outside the local audit contract"
             service.stop()
             logs = service.log.read_text(errors="replace")
-            for secret in (*fixture.tokens, ISSUER_SECRET, OTLP_SECRET, S3_SECRET, "chart.png", "tenants/alpha", "bob-only"):
+            for secret in (*fixture.tokens, ISSUER_SECRET, OTLP_SECRET, S3_SECRET, "chart.png", "tenants/alpha", "bob-only",
+                           REJECTED_ATTRIBUTION, *attribution["rejected"]):
                 assert secret not in logs, "service log disclosed a token, credential, raw path or artifact content"
             audit = [json.loads(row["fields"]["event"]) for line in logs.splitlines()
                      if (row := json.loads(line)).get("target") == "infimount_hosted::audit"]
             assert audit and {row["decision"] for row in audit} == {"allowed", "denied"}
             assert all(set(row) == {"event_id", "timestamp_unix_seconds", "operation", "issuer", "subject",
-                                    "tenant", "client_id", "decision", "error_code", "path_sha256", "bytes"}
+                                    "tenant", "client_id", "acting_for", "decision", "error_code", "path_sha256", "bytes"}
                        for row in audit), "production audit schema contained unexpected data"
+            verify_attribution_audit(audit, attribution, config["auth"]["issuer"])
             report.append(f"{backend}: delegated issuer contract, failure cleanup, owner-only redemption and audit redaction")
         except BaseException:
             if service:

@@ -8,6 +8,13 @@ service. Each extension needs acceptance in an ADR (or an amendment to
 [ADR 0013](../adr/0013-artifact-integrations-and-distribution.md)) before
 implementation PRs start. Merging this proposal does not record that acceptance.
 
+Subsequent bounded decision: [ADR 0014](../adr/0014-trusted-platform-attribution.md)
+accepts trusted service-client audit attribution and runtime-owned mutable working
+files from the follow-up [issue #266](https://github.com/infimount/infimount/issues/266).
+The [implementation review](platform-owned-authorization-review.md) records that
+increment and the remaining contract corrections. It does not approve this whole
+shared-workspace proposal.
+
 Baseline evaluated: `8a752c8f93f79602a291c3fcf3fac1bb3deced75`, the unpublished
 v0.8.2-rc.1 source candidate after PRs #257, #260, #261, #262 and #263. See
 [acceptance evidence](../artifact-acceptance-review.md). Synthetic qualification

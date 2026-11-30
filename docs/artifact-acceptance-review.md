@@ -16,6 +16,12 @@ additional tests accompanying this report require their own exact-source
 qualification. No candidate tag, release, image publication, deployment or
 paid-provider pilot is performed by this review.
 
+The subsequent [issue #266 review](proposals/platform-owned-authorization-review.md)
+and [ADR 0014](adr/0014-trusted-platform-attribution.md) add a bounded trusted
+service-attribution increment. Its Rust and production-process scenarios extend
+the matrix below. They do not establish the issue's separate presigned delivery,
+mutable hosted workspace, live-provider or multi-replica requirements.
+
 The principal acceptance scenario is concrete: an agent creates a binary
 artifact, its authorized user retrieves the same bytes, and a different user
 or tenant cannot access the artifact through another entry point.
@@ -43,6 +49,7 @@ or tenant cannot access the artifact through another entry point.
 | --- | --- | --- | --- |
 | Binary MCP I/O, #249 | Exact bytes, base64 validation, configured limits, collisions, MIME, approval and audit in ordinary and Agent Task dispatch | `crates/mcp/src/server.rs`, `agent_task_server.rs`, typed filesystem tests, native desktop and release-pilot gates | Existing hard ceilings remain. Unsupported MIME capabilities fail before creating a file. |
 | Request-local identity, #250 | Forged/expired/wrong issuer/wrong audience tokens, tenant/client substitutions, missing scope, JWKS rotation and stale-cache failure | `auth.rs` and `transport.rs` regressions, plus real signed OAuth tokens and a TLS JWKS endpoint in the process harness | Static server-owned grants intersect token scopes and policy. No claim-to-path interpolation, arbitrary delegation headers or ambient sessions. |
+| Trusted service attribution, #266 H3 | Default-disabled full-identity allowlist, canonical references, unchanged authorization and shared quotas, concurrent requests, transfer inheritance, relabeling refusal, disconnects and redaction | `audit.rs`, `transport.rs` and `transfers.rs` tests plus actual HTTP/OAuth operations and distinct expected audit events in the production-process harness | `acting_for` is a platform assertion, not authenticated end-user authority. It never enters ownership, policy, quota or metric identity. Mutable working files remain platform-owned under H5(b). |
 | Every entry point preserves isolation | Read, list, stat, create, upload PUT, complete, abort, download, cursors and replay | Process harness covers two principals and two tenants on both local and S3 storage. Unit tests cover malformed headers, unpolled unauthenticated bodies and SDK bypass attempts. | Hosted destructive/admin operations are absent. Their absence is asserted, not treated as missing functionality. |
 | Headless service, #251 | Explicit configuration, independent process, real startup, health/readiness, secret references and non-root packaging | Production binary harness, native amd64/arm64 image harness, strict config tests and Kubernetes examples. The process harness stops and restores its S3 endpoint, requiring bounded readiness failure/recovery, unchanged liveness and preserved files in the same running service. | One Linux replica. Ingress and external identity-provider provisioning remain deployment responsibilities. |
 | Telemetry, #251 | Disabled mode ignores ambient OTEL configuration, enabled mode reaches a configured TLS collector, bounded fields and redaction | `telemetry.rs` and `metrics.rs` unit fixtures plus process-level OTLP collection and production audit-schema assertions | Fixed-cardinality metrics only. Audit identities are intentional audit fields and are not metric labels. |
@@ -60,7 +67,7 @@ access tokens, starts the actual `serve --config` executable, and routes MCP and
 artifact traffic through a local TLS ingress fixture. It does not use a
 test-only authenticator or disable certificate validation.
 
-Each backend exercises eight scenario groups:
+Each backend exercises nine scenario groups:
 
 1. Startup, health, metadata, exact tool allowlist and OAuth rejection cases.
 2. PNG, SVG, CSV, PDF and XLSX bytes plus a ZIP larger than the inline limit.
@@ -85,11 +92,15 @@ Each backend exercises eight scenario groups:
    restart, preserved committed files and a restarted policy revocation.
 8. Delegated issuer failure and wrong-origin cleanup, a working platform login
    relay, single-use redemption, exact bytes and production audit redaction.
+9. Trusted service-client attribution across all tools, full-identity matching,
+   invalid inputs, unchanged scope/path results and shared staging quota,
+   simultaneous references, immutable transfer attribution, failed relabeling,
+   cancellation and exclusion from external issuer payloads and metrics.
 
-The S3 backend adds a ninth group: stop the dependency, observe readiness change
+The S3 backend adds a tenth group: stop the dependency, observe readiness change
 from 200 to 503 within a bound while liveness remains 200, restore the same
 endpoint and verify readiness and stored bytes recover without restarting the
-service. Together these are 17 process scenario groups.
+service. Together these are 19 process scenario groups.
 
 Image mode uses the existing image's non-root user, read-only root, dropped
 capabilities and no-new-privileges. Host networking connects only to disposable

@@ -14,6 +14,7 @@ use infimount_mcp::McpOperation;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::audit::{ActingFor, Context as AuditContext};
 use crate::auth::Principal;
 use crate::delegation::DelegatedIssuer;
 use crate::error::{HostedError, Result};
@@ -64,6 +65,7 @@ impl Drop for Reservation {
 
 struct GrantEntry {
     owner: String,
+    acting_for: Option<ActingFor>,
     expires: Instant,
     expires_epoch: u64,
     object: AuthorizedObject,
@@ -78,7 +80,7 @@ impl GrantEntry {
 }
 
 struct DelegationAudit<'a> {
-    principal: &'a Principal,
+    context: AuditContext<'a>,
     path: &'a str,
     completed: bool,
 }
@@ -86,13 +88,42 @@ struct DelegationAudit<'a> {
 impl DelegationAudit<'_> {
     fn finish(&mut self, result: Result<()>) {
         self.completed = true;
-        crate::audit::record(
-            Some(self.principal),
-            "delegate_download",
-            result,
-            Some(self.path),
-            0,
-        );
+        self.context
+            .record("delegate_download", result, Some(self.path), 0);
+    }
+}
+
+/// Keeps failures and cancellation after an owned lookup attributed even when
+/// the transfer exits before its ordinary completion audit point.
+struct TransferAudit<'a> {
+    context: AuditContext<'a>,
+    operation: &'static str,
+    path: &'a str,
+    completed: bool,
+}
+
+impl<'a> TransferAudit<'a> {
+    fn new(principal: &'a Principal, entry: &'a GrantEntry, operation: &'static str) -> Self {
+        Self {
+            context: AuditContext::new(principal, entry.acting_for.as_ref()),
+            operation,
+            path: &entry.object.canonical,
+            completed: false,
+        }
+    }
+
+    fn finish(&mut self, result: Result<()>, bytes: u64) {
+        self.completed = true;
+        self.context
+            .record(self.operation, result, Some(self.path), bytes);
+    }
+}
+
+impl Drop for TransferAudit<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.finish(Err(HostedError::Unavailable), 0);
+        }
     }
 }
 
@@ -339,6 +370,27 @@ impl TransferManager {
         content_type: Option<&str>,
         ttl_seconds: Option<u64>,
     ) -> Result<Value> {
+        self.create_upload_attributed(
+            AuditContext::new(principal, None),
+            path,
+            size,
+            sha256,
+            content_type,
+            ttl_seconds,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_upload_attributed(
+        &self,
+        context: AuditContext<'_>,
+        path: &str,
+        size: u64,
+        sha256: &str,
+        content_type: Option<&str>,
+        ttl_seconds: Option<u64>,
+    ) -> Result<Value> {
+        let principal = context.principal;
         validate_content_type(content_type)?;
         if sha256.len() != 64
             || !sha256
@@ -359,6 +411,7 @@ impl TransferManager {
         stage.set_resource_retention(Some(reservation.clone()));
         let id = self.insert(GrantEntry {
             owner: principal.owner_key(),
+            acting_for: context.acting_for.cloned(),
             expires,
             expires_epoch,
             object,
@@ -380,6 +433,26 @@ impl TransferManager {
 
     pub async fn upload(&self, principal: &Principal, id: &str, body: Body) -> Result<Value> {
         let entry = self.lookup(principal, id)?;
+        let mut audit = TransferAudit::new(principal, &entry, "artifact_upload");
+        let result = self.upload_entry(principal, id, body, entry.clone()).await;
+        audit.finish(
+            result.as_ref().map(|_| ()).map_err(|error| *error),
+            result
+                .as_ref()
+                .ok()
+                .and_then(|value| value["received_bytes"].as_u64())
+                .unwrap_or(0),
+        );
+        result
+    }
+
+    async fn upload_entry(
+        &self,
+        principal: &Principal,
+        id: &str,
+        body: Body,
+        entry: Arc<GrantEntry>,
+    ) -> Result<Value> {
         self.inner
             .storage
             .authorize(principal, &entry.object.canonical, McpOperation::Write)?;
@@ -418,7 +491,7 @@ impl TransferManager {
                 claim.entry._reservation.clone(),
                 crate::transport::current_resource_lease(),
             ))));
-        let result = async {
+        async {
             let mut stream = body.into_data_stream();
             let deadline = claim.entry.expires.min(
                 Instant::now()
@@ -493,23 +566,51 @@ impl TransferManager {
             claim.retained = true;
             Ok(json!({"upload_id":id,"state":"ready","received_bytes":bytes,"sha256":sha256}))
         }
-        .await;
-        crate::audit::record(
-            Some(principal),
-            "artifact_upload",
+        .await
+    }
+
+    /// Restore immutable issuance attribution only after ownership is proven.
+    /// A replacement is discarded even on mismatch, so the outer MCP audit
+    /// cannot report a rejected assertion. No grant state is consumed here.
+    pub(crate) fn resolve_upload_attribution(
+        &self,
+        principal: &Principal,
+        id: &str,
+        requested: Option<&ActingFor>,
+        acting_for: &mut Option<ActingFor>,
+    ) -> Result<()> {
+        *acting_for = None;
+        let entry = self.lookup(principal, id)?;
+        *acting_for = entry.acting_for.clone();
+        if requested.is_some() && requested != entry.acting_for.as_ref() {
+            return Err(HostedError::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    pub async fn complete_upload(&self, principal: &Principal, id: &str) -> Result<Value> {
+        let entry = self.lookup(principal, id)?;
+        let mut audit = TransferAudit::new(principal, &entry, "artifact_commit");
+        let result = self
+            .complete_upload_entry(principal, id, entry.clone())
+            .await;
+        audit.finish(
             result.as_ref().map(|_| ()).map_err(|error| *error),
-            Some(&claim.entry.object.canonical),
             result
                 .as_ref()
                 .ok()
-                .and_then(|value| value["received_bytes"].as_u64())
+                .and_then(|value| value["written_bytes"].as_u64())
                 .unwrap_or(0),
         );
         result
     }
 
-    pub async fn complete_upload(&self, principal: &Principal, id: &str) -> Result<Value> {
-        let entry = self.lookup(principal, id)?;
+    async fn complete_upload_entry(
+        &self,
+        principal: &Principal,
+        id: &str,
+        entry: Arc<GrantEntry>,
+    ) -> Result<Value> {
         self.inner
             .storage
             .authorize(principal, &entry.object.canonical, McpOperation::Write)?;
@@ -565,13 +666,6 @@ impl TransferManager {
                 ))),
             )
             .await;
-        crate::audit::record(
-            Some(principal),
-            "artifact_commit",
-            result,
-            Some(&claim.entry.object.canonical),
-            if result.is_ok() { bytes } else { 0 },
-        );
         result?;
         Ok(
             json!({"upload_id":id,"state":"committed","path":claim.entry.object.canonical,"written_bytes":bytes,"sha256":sha256,"content_type":content_type,"overwrite":false}),
@@ -580,6 +674,18 @@ impl TransferManager {
 
     pub async fn abort_upload(&self, principal: &Principal, id: &str) -> Result<Value> {
         let entry = self.lookup(principal, id)?;
+        let mut audit = TransferAudit::new(principal, &entry, "artifact_abort");
+        let result = self.abort_upload_entry(principal, id, entry.clone()).await;
+        audit.finish(result.as_ref().map(|_| ()).map_err(|error| *error), 0);
+        result
+    }
+
+    async fn abort_upload_entry(
+        &self,
+        principal: &Principal,
+        id: &str,
+        entry: Arc<GrantEntry>,
+    ) -> Result<Value> {
         self.inner
             .storage
             .authorize(principal, &entry.object.canonical, McpOperation::Write)?;
@@ -595,13 +701,6 @@ impl TransferManager {
             .lock()
             .map_err(|_| HostedError::Internal)?
             .remove(id);
-        crate::audit::record(
-            Some(principal),
-            "artifact_abort",
-            Ok(()),
-            Some(&entry.object.canonical),
-            0,
-        );
         Ok(json!({"upload_id":id,"state":"aborted"}))
     }
 
@@ -611,6 +710,17 @@ impl TransferManager {
         path: &str,
         ttl_seconds: Option<u64>,
     ) -> Result<Value> {
+        self.create_download_attributed(AuditContext::new(principal, None), path, ttl_seconds)
+            .await
+    }
+
+    pub(crate) async fn create_download_attributed(
+        &self,
+        context: AuditContext<'_>,
+        path: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<Value> {
+        let principal = context.principal;
         let (expires, expires_epoch) = self.expiry(principal, ttl_seconds)?;
         let source = self
             .inner
@@ -670,7 +780,7 @@ impl TransferManager {
             // A failed/cancelled request drops its snapshot and quota without
             // ever publishing a redeemable ID, even if the issuer saw the ID.
             let mut audit = DelegationAudit {
-                principal,
+                context,
                 path,
                 completed: false,
             };
@@ -698,6 +808,7 @@ impl TransferManager {
             id.clone(),
             GrantEntry {
                 owner: principal.owner_key(),
+                acting_for: context.acting_for.cloned(),
                 expires,
                 expires_epoch,
                 object: source.object,
@@ -726,6 +837,26 @@ impl TransferManager {
         range: Option<&str>,
     ) -> Result<Response> {
         let entry = self.lookup(principal, id)?;
+        let mut audit = TransferAudit::new(principal, &entry, "artifact_download");
+        let result = self
+            .download_entry(principal, id, range, entry.clone())
+            .await;
+        if let Err(error) = &result {
+            audit.finish(Err(*error), 0);
+        } else {
+            // The returned body owns the completion/drop audit from this point.
+            audit.completed = true;
+        }
+        result
+    }
+
+    async fn download_entry(
+        &self,
+        principal: &Principal,
+        id: &str,
+        range: Option<&str>,
+        entry: Arc<GrantEntry>,
+    ) -> Result<Response> {
         let (identity, size) = {
             let state = entry.state.lock().map_err(|_| HostedError::Internal)?;
             match &*state {
@@ -762,6 +893,31 @@ impl TransferManager {
         let reader = stage
             .reader_with_retention(start, end, crate::transport::current_resource_lease())
             .map_err(map_core)?;
+        let mut builder = Response::builder()
+            .status(if partial {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            })
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"artifact.bin\"",
+            )
+            .header(header::CACHE_CONTROL, "private, no-store")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Referrer-Policy", "no-referrer")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, (end - start).to_string());
+        if partial {
+            builder = builder.header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{}/{size}", end - 1),
+            );
+        }
+        let mut response = builder
+            .body(Body::empty())
+            .map_err(|_| HostedError::Internal)?;
         let state = DownloadState {
             reader,
             _stage: stage,
@@ -778,8 +934,7 @@ impl TransferManager {
             if state.remaining == 0 {
                 if !state.finished {
                     state.finished = true;
-                    crate::audit::record(
-                        Some(&state.principal),
+                    AuditContext::new(&state.principal, state.entry.acting_for.as_ref()).record(
                         "artifact_download",
                         Ok(()),
                         Some(&state.entry.object.canonical),
@@ -827,8 +982,7 @@ impl TransferManager {
             state.sent += count as u64;
             if state.remaining == 0 {
                 state.finished = true;
-                crate::audit::record(
-                    Some(&state.principal),
+                AuditContext::new(&state.principal, state.entry.acting_for.as_ref()).record(
                     "artifact_download",
                     Ok(()),
                     Some(&state.entry.object.canonical),
@@ -837,31 +991,8 @@ impl TransferManager {
             }
             Ok(Some((Bytes::from(buffer), state)))
         });
-        let mut builder = Response::builder()
-            .status(if partial {
-                StatusCode::PARTIAL_CONTENT
-            } else {
-                StatusCode::OK
-            })
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header(
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"artifact.bin\"",
-            )
-            .header(header::CACHE_CONTROL, "private, no-store")
-            .header("X-Content-Type-Options", "nosniff")
-            .header("Referrer-Policy", "no-referrer")
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, (end - start).to_string());
-        if partial {
-            builder = builder.header(
-                header::CONTENT_RANGE,
-                format!("bytes {start}-{}/{size}", end - 1),
-            );
-        }
-        builder
-            .body(Body::from_stream(stream))
-            .map_err(|_| HostedError::Internal)
+        *response.body_mut() = Body::from_stream(stream);
+        Ok(response)
     }
 }
 
@@ -880,8 +1011,7 @@ struct DownloadState {
 impl Drop for DownloadState {
     fn drop(&mut self) {
         if !self.finished {
-            crate::audit::record(
-                Some(&self.principal),
+            AuditContext::new(&self.principal, self.entry.acting_for.as_ref()).record(
                 "artifact_download",
                 if self.remaining == 0 {
                     Ok(())
@@ -1036,6 +1166,7 @@ mod tests {
             limits,
             delivery: Default::default(),
             telemetry: Default::default(),
+            audit: Default::default(),
         });
         let storage = Arc::new(StoragePlane::new(config).unwrap());
         let manager = TransferManager::new(storage.clone());
@@ -1079,6 +1210,206 @@ mod tests {
     }
     fn id(value: &Value, key: &str) -> String {
         value[key].as_str().unwrap().to_owned()
+    }
+
+    fn attribution(principal: &Principal, value: &str) -> ActingFor {
+        crate::audit::AuditConfig {
+            acting_for_clients: vec![crate::audit::ServiceClient {
+                issuer: principal.issuer.clone(),
+                subject: principal.subject.clone(),
+                tenant: principal.tenant.clone(),
+                client_id: principal.client_id.clone(),
+            }],
+        }
+        .extract(
+            principal,
+            &mut json!({"acting_for":value}).as_object().unwrap().clone(),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn transfer_attribution_is_immutable_and_owner_checked_before_inheritance() {
+        let (root, _, manager, alice, bob) = fixture();
+        let origin = attribution(&alice, "origin-user");
+        let replacement = attribution(&alice, "rejected-replacement");
+        let created = manager
+            .create_upload_attributed(
+                AuditContext::new(&alice, Some(&origin)),
+                "/artifacts/users/alice/attributed.bin",
+                4,
+                &sha(b"data"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let upload_id = id(&created, "upload_id");
+        let mut wrong_owner = Some(replacement.clone());
+        assert_eq!(
+            manager.resolve_upload_attribution(
+                &bob,
+                &upload_id,
+                wrong_owner.take().as_ref(),
+                &mut wrong_owner
+            ),
+            Err(HostedError::NotFound)
+        );
+        assert_eq!(wrong_owner, None);
+        let mut changed = Some(replacement);
+        assert_eq!(
+            manager.resolve_upload_attribution(
+                &alice,
+                &upload_id,
+                changed.take().as_ref(),
+                &mut changed
+            ),
+            Err(HostedError::InvalidRequest)
+        );
+        // The outer audit receives only the immutable origin, never the rejected replacement.
+        assert_eq!(changed.as_ref(), Some(&origin));
+        let entry = manager.lookup(&alice, &upload_id).unwrap();
+        assert_eq!(entry.acting_for.as_ref(), Some(&origin));
+        assert!(matches!(
+            *entry.state.lock().unwrap(),
+            GrantState::Upload { ready: false, .. }
+        ));
+        let mut repeated = Some(origin.clone());
+        manager
+            .resolve_upload_attribution(&alice, &upload_id, repeated.take().as_ref(), &mut repeated)
+            .unwrap();
+        manager
+            .upload(&alice, &upload_id, Body::from("data"))
+            .await
+            .unwrap();
+        let mut inherited = None;
+        manager
+            .resolve_upload_attribution(
+                &alice,
+                &upload_id,
+                inherited.take().as_ref(),
+                &mut inherited,
+            )
+            .unwrap();
+        assert_eq!(inherited, Some(origin));
+        manager.complete_upload(&alice, &upload_id).await.unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("users/alice/attributed.bin")).unwrap(),
+            b"data"
+        );
+    }
+
+    #[tokio::test]
+    async fn unattributed_grants_cannot_be_relabeled_and_rejected_metadata_preserves_abort() {
+        let (_root, _, manager, alice, _) = fixture();
+        let created = manager
+            .create_upload(
+                &alice,
+                "/artifacts/users/alice/plain.bin",
+                4,
+                &sha(b"data"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let upload_id = id(&created, "upload_id");
+        let mut attempted = Some(attribution(&alice, "new-label"));
+        assert_eq!(
+            manager.resolve_upload_attribution(
+                &alice,
+                &upload_id,
+                attempted.take().as_ref(),
+                &mut attempted
+            ),
+            Err(HostedError::InvalidRequest)
+        );
+        assert_eq!(attempted, None);
+        assert!(manager.lookup(&alice, &upload_id).is_ok());
+        manager
+            .resolve_upload_attribution(&alice, &upload_id, None, &mut None)
+            .unwrap();
+        manager.abort_upload(&alice, &upload_id).await.unwrap();
+        assert!(matches!(
+            manager.lookup(&alice, &upload_id),
+            Err(HostedError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_attributions_share_existing_owner_quota_and_remain_request_local() {
+        let limits = Limits {
+            max_grants_per_principal: 2,
+            ..Limits::default()
+        };
+        let (_root, _, manager, alice, _) = fixture_with(limits, false);
+        let first = attribution(&alice, "user-one");
+        let second = attribution(&alice, "user-two");
+        let checksum = sha(b"data");
+        let (one, two) = tokio::join!(
+            manager.create_upload_attributed(
+                AuditContext::new(&alice, Some(&first)),
+                "/artifacts/users/alice/one.bin",
+                4,
+                &checksum,
+                None,
+                None
+            ),
+            manager.create_upload_attributed(
+                AuditContext::new(&alice, Some(&second)),
+                "/artifacts/users/alice/two.bin",
+                4,
+                &checksum,
+                None,
+                None
+            ),
+        );
+        let one = id(&one.unwrap(), "upload_id");
+        let two = id(&two.unwrap(), "upload_id");
+        assert_eq!(
+            manager.lookup(&alice, &one).unwrap().acting_for.as_ref(),
+            Some(&first)
+        );
+        assert_eq!(
+            manager.lookup(&alice, &two).unwrap().acting_for.as_ref(),
+            Some(&second)
+        );
+        {
+            let budget = manager.inner.budget.lock().unwrap();
+            assert_eq!(budget.owners.len(), 1);
+            assert_eq!(budget.owners[&alice.owner_key()], (8, 2));
+        }
+        assert_eq!(
+            manager
+                .create_upload_attributed(
+                    AuditContext::new(&alice, Some(&first)),
+                    "/artifacts/users/alice/three.bin",
+                    4,
+                    &checksum,
+                    None,
+                    None
+                )
+                .await
+                .unwrap_err(),
+            HostedError::Limit
+        );
+        assert_eq!(
+            manager
+                .create_upload(
+                    &alice,
+                    "/artifacts/users/alice/three.bin",
+                    4,
+                    &checksum,
+                    None,
+                    None
+                )
+                .await
+                .unwrap_err(),
+            HostedError::Limit
+        );
+        manager.abort_upload(&alice, &one).await.unwrap();
+        manager.abort_upload(&alice, &two).await.unwrap();
     }
 
     #[tokio::test]

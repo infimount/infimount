@@ -8,6 +8,8 @@ data plane for agent platforms. It runs independently of the desktop browser and
 its loopback MCP sidecar. The accepted scope is recorded in
 [ADR 0012](adr/0012-hosted-artifact-data-plane.md) and the integration extension in
 [ADR 0013](adr/0013-artifact-integrations-and-distribution.md).
+Trusted service-client audit attribution and the platform-owned working-file
+boundary are specified by [ADR 0014](adr/0014-trusted-platform-attribution.md).
 
 The initial service supports **one Linux replica**, dedicated local storage and
 S3-compatible storage. It provides scoped browsing, binary reads, create-only
@@ -166,6 +168,83 @@ identities, duplicate grants, unsupported backends and invalid policy versions
 stop startup. Configuration is immutable during a process lifetime. Apply policy
 changes by replacing trusted configuration and restarting the single replica.
 Restart invalidates all cursors and transfer grants.
+
+### Trusted platform attribution
+
+A platform that authorizes its own users may call the service with one verified
+service identity. To correlate its operations with an opaque platform user or
+run reference, add the following section to a complete trusted configuration:
+
+```json
+{
+  "audit": {
+    "acting_for_clients": [
+      {
+        "issuer": "https://identity.example.com",
+        "subject": "platform-service",
+        "tenant": "platform",
+        "client_id": "platform-gateway"
+      }
+    ]
+  }
+}
+```
+
+All four fields must match the verified token identity exactly. The issuer must
+also match `auth.issuer`. This list does not add a storage grant or accept a
+different token profile. Omitted `audit`, or an empty `acting_for_clients` list,
+disables attribution. Duplicate entries, invalid identities and more than 1,024
+entries fail configuration validation. The 1 MiB total configuration bound still
+applies. Configuration changes take effect on process restart.
+
+Every hosted tool accepts optional `acting_for`, for example:
+
+```json
+{
+  "name": "write_file",
+  "arguments": {
+    "path": "/Artifacts/tenants/t1/users/u1/agents/a1/runs/r1/report.md",
+    "content": "Completed report",
+    "acting_for": "user_7fc822"
+  }
+}
+```
+
+The value must contain 1–128 ASCII letters, digits, underscores or hyphens. It is
+case-sensitive and is not trimmed or decoded. Use opaque references, never email
+addresses, names, credentials or URLs. Explicit `null`, wrong JSON types,
+whitespace, separators, percent escapes and overlong strings return
+`invalid_request`. A valid value from an unlisted identity returns `forbidden`.
+Rejected values are not echoed into errors or audit records.
+
+`acting_for` is a trusted platform assertion for audit correlation. It is not an
+independently authenticated end user and never affects scopes, configured grants,
+path policy, transfer ownership, cursors or resource budgets. A service account
+that can reach several tenants retains that authority regardless of this field.
+The platform must build roots from verified identity and enforce ownership and
+sharing on every access. All of its users still share that service principal's
+concurrency and staging budgets.
+
+Upload and download grants retain the attribution recorded when they were issued.
+Their authenticated PUT/GET and deferred streaming audit events recover it only
+after ownership verification. `complete_upload` and `abort_upload` may omit
+`acting_for` to inherit it, or repeat the same value. A different supplied value
+returns `invalid_request` without consuming the grant. A grant created without
+attribution cannot be relabeled at completion. Stored attribution is never
+exposed to another principal or returned as part of transfer responses.
+
+Structured operation audit events include `acting_for` beside the verified
+principal fields. It is `null` when absent or when authentication, transport or
+argument validation fails before trusted attribution is available. It is not
+forwarded to a delegated issuer and never becomes a metrics label. Deployments
+must protect and retain the audit stream as identity-bearing operational data.
+
+The platform/runtime continues to own mutable working files. If later runs need
+to resume editing them, the platform must provide durable scratch storage or
+checkpoints. Publish finished outputs explicitly through create-only writes or
+verified staged uploads. The hosted service does not implement mutable Deep
+Agents workspace methods. See the [issue #266 review](proposals/platform-owned-authorization-review.md)
+for the selected boundary and outstanding presigned-delivery and HA contracts.
 
 ## OAuth access-token contract
 

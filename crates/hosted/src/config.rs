@@ -39,6 +39,8 @@ pub struct HostedConfig {
     pub delivery: crate::delegation::DeliveryConfig,
     #[serde(default)]
     pub telemetry: crate::telemetry::TelemetryConfig,
+    #[serde(default)]
+    pub audit: crate::audit::AuditConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +170,7 @@ impl HostedConfig {
         self.limits.validate()?;
         self.delivery.validate()?;
         self.telemetry.validate()?;
+        self.audit.validate(&self.auth.issuer)?;
         if self.storages.is_empty() || self.storages.len() > MAX_CONFIG_STORAGES {
             return Err(HostedError::Config(
                 "storage count is outside the supported range",
@@ -665,6 +668,7 @@ mod tests {
             limits: Limits::default(),
             delivery: Default::default(),
             telemetry: Default::default(),
+            audit: Default::default(),
         }
     }
 
@@ -682,6 +686,11 @@ mod tests {
             None
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let mut old_configuration = serde_json::to_value(config).unwrap();
+        old_configuration.as_object_mut().unwrap().remove("audit");
+        let old: HostedConfig = serde_json::from_value(old_configuration).unwrap();
+        assert!(old.audit.acting_for_clients.is_empty());
+        old.validate().unwrap();
     }
 
     #[test]
@@ -750,6 +759,7 @@ mod tests {
             "",
             "/auth",
             "/limits",
+            "/audit",
             "/storages/0",
             "/storages/0/record",
             "/storages/0/record/mcp_policy",

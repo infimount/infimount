@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::audit::{ActingFor, Context as AuditContext, MAX_ACTING_FOR_BYTES};
 use crate::auth::Principal;
 use crate::error::{HostedError, Result};
 use crate::storage::StoragePlane;
@@ -40,6 +41,8 @@ impl HostedMcpServer {
         principal: &Principal,
         name: &str,
         arguments: Option<Map<String, Value>>,
+        requested_attribution: Option<&ActingFor>,
+        acting_for: &mut Option<ActingFor>,
     ) -> Result<Value> {
         principal.ensure_live()?;
         if !allowed(principal, name) {
@@ -85,14 +88,18 @@ impl HostedMcpServer {
             "create_download" => {
                 let input: DownloadInput = decode(input)?;
                 self.transfers
-                    .create_download(principal, &input.path, input.ttl_seconds)
+                    .create_download_attributed(
+                        AuditContext::new(principal, acting_for.as_ref()),
+                        &input.path,
+                        input.ttl_seconds,
+                    )
                     .await
             }
             "create_upload" => {
                 let input: UploadInput = decode(input)?;
                 self.transfers
-                    .create_upload(
-                        principal,
+                    .create_upload_attributed(
+                        AuditContext::new(principal, acting_for.as_ref()),
                         &input.path,
                         input.size,
                         &input.sha256,
@@ -103,10 +110,22 @@ impl HostedMcpServer {
             }
             "complete_upload" => {
                 let input: TransferInput = decode(input)?;
+                self.transfers.resolve_upload_attribution(
+                    principal,
+                    &input.id,
+                    requested_attribution,
+                    acting_for,
+                )?;
                 self.transfers.complete_upload(principal, &input.id).await
             }
             "abort_upload" => {
                 let input: TransferInput = decode(input)?;
+                self.transfers.resolve_upload_attribution(
+                    principal,
+                    &input.id,
+                    requested_attribution,
+                    acting_for,
+                )?;
                 self.transfers.abort_upload(principal, &input.id).await
             }
             _ => Err(HostedError::Unsupported),
@@ -270,11 +289,35 @@ impl ServerHandler for HostedMcpServer {
             .and_then(Value::as_str)
             .filter(|path| path.len() <= 4096)
             .map(str::to_owned);
-        let result = lifetime
-            .run(self.dispatch(&principal, &request.name, request.arguments))
-            .await;
-        crate::audit::record(
-            Some(&principal),
+        let mut arguments = request.arguments.unwrap_or_default();
+        let mut acting_for = None;
+        let result = match self
+            .storage
+            .config()
+            .audit
+            .extract(&principal, &mut arguments)
+        {
+            Ok(attribution) => {
+                // Grant-bound calls may carry a replacement assertion. Do not
+                // emit it even if scope, argument decoding or request lifetime
+                // fails before lookup. Only an owned grant supplies their audit
+                // attribution, including an invalid replacement attempt.
+                if !matches!(request.name.as_ref(), "complete_upload" | "abort_upload") {
+                    acting_for = attribution.clone();
+                }
+                lifetime
+                    .run(self.dispatch(
+                        &principal,
+                        &request.name,
+                        Some(arguments),
+                        attribution.as_ref(),
+                        &mut acting_for,
+                    ))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        AuditContext::new(&principal, acting_for.as_ref()).record(
             operation,
             result.as_ref().map(|_| ()).map_err(|error| *error),
             path.as_deref(),
@@ -347,10 +390,15 @@ fn allowed(principal: &Principal, name: &str) -> bool {
 fn tool(
     name: &'static str,
     description: &'static str,
-    properties: Value,
+    mut properties: Value,
     required: &[&str],
     read_only: bool,
 ) -> Tool {
+    properties["acting_for"] = json!({
+        "type":"string", "minLength":1, "maxLength":MAX_ACTING_FOR_BYTES,
+        "pattern":"^[A-Za-z0-9_-]+(?![\\s\\S])",
+        "description":"Opaque audit attribution from an operator-listed service identity. It never changes authorization."
+    });
     let mut schema = Map::new();
     schema.insert("type".into(), json!("object"));
     schema.insert("properties".into(), properties);
