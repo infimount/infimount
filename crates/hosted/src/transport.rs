@@ -831,6 +831,15 @@ mod tests {
         owner_limit: usize,
         inline_bytes: usize,
     ) -> Fixture {
+        fixture_with_audit(global_limit, owner_limit, inline_bytes, Default::default())
+    }
+
+    fn fixture_with_audit(
+        global_limit: usize,
+        owner_limit: usize,
+        inline_bytes: usize,
+        audit: crate::audit::AuditConfig,
+    ) -> Fixture {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("alice")).unwrap();
         std::fs::create_dir(temp.path().join("bob")).unwrap();
@@ -899,6 +908,7 @@ mod tests {
             },
             delivery: Default::default(),
             telemetry: Default::default(),
+            audit,
         });
         config.validate().unwrap();
         let storage = Arc::new(StoragePlane::new(config.clone()).unwrap());
@@ -950,6 +960,204 @@ mod tests {
     async fn json_response(response: Response) -> Value {
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn attribution_fixture() -> Fixture {
+        fixture_with_audit(
+            16,
+            4,
+            256,
+            crate::audit::AuditConfig {
+                acting_for_clients: vec![crate::audit::ServiceClient {
+                    issuer: test_support::config().issuer,
+                    subject: "alice".into(),
+                    tenant: "tenant-a".into(),
+                    client_id: "agent".into(),
+                }],
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn hosted_tool_attribution_is_optional_strict_and_does_not_change_authorization() {
+        let default = fixture(16, 4);
+        let rejected = json_response(
+            default
+                .app
+                .clone()
+                .oneshot(call(
+                    "alice",
+                    "stat_path",
+                    json!({"path":"/files/alice/private.bin","acting_for":"user-one"}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            rejected["result"]["structuredContent"]["error"],
+            "forbidden"
+        );
+        let fixture = attribution_fixture();
+        let listed = json_response(
+            fixture
+                .app
+                .clone()
+                .oneshot(request(
+                    "alice",
+                    json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 8);
+        for tool in tools {
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["properties"]["acting_for"]["type"], "string");
+            assert_eq!(schema["properties"]["acting_for"]["maxLength"], 128);
+            assert_eq!(schema["additionalProperties"], false);
+            assert!(!schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("acting_for")));
+        }
+        for actor in [None, Some("user-one")] {
+            for (path, allowed) in [
+                ("/files/alice/private.bin", true),
+                ("/files/bob/private.bin", false),
+            ] {
+                let mut args = json!({"path":path});
+                if let Some(actor) = actor {
+                    args["acting_for"] = json!(actor);
+                }
+                let value = json_response(
+                    fixture
+                        .app
+                        .clone()
+                        .oneshot(call("alice", "stat_path", args))
+                        .await
+                        .unwrap(),
+                )
+                .await;
+                if allowed {
+                    assert_ne!(value["result"]["isError"], true);
+                    assert!(value["result"]["structuredContent"]["error"].is_null());
+                } else {
+                    assert_eq!(value["result"]["structuredContent"]["error"], "not_found");
+                }
+            }
+            let mut args = json!({"path":"/files/alice/scoped.bin","content":"never-publish"});
+            if let Some(actor) = actor {
+                args["acting_for"] = json!(actor);
+            }
+            let mut scoped = call("alice", "write_file", args);
+            scoped.headers_mut().insert(
+                AUTHORIZATION,
+                format!(
+                    "Bearer {}",
+                    test_support::token("alice", "tenant-a", "agent", READ_SCOPE)
+                )
+                .parse()
+                .unwrap(),
+            );
+            let value = json_response(fixture.app.clone().oneshot(scoped).await.unwrap()).await;
+            assert_eq!(value["result"]["structuredContent"]["error"], "forbidden");
+        }
+        let foreign = json_response(
+            fixture
+                .app
+                .clone()
+                .oneshot(call(
+                    "bob",
+                    "stat_path",
+                    json!({"path":"/files/bob/private.bin","acting_for":"user-one"}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(foreign["result"]["structuredContent"]["error"], "forbidden");
+        for args in [
+            json!({"path":"/files/alice/private.bin","acting_for":null}),
+            json!({"path":"/files/alice/private.bin","acting_for":"user-one","subject":"bob"}),
+        ] {
+            let value = json_response(
+                fixture
+                    .app
+                    .clone()
+                    .oneshot(call("alice", "stat_path", args))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                value["result"]["structuredContent"]["error"],
+                "invalid_request"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_completion_and_abort_inherit_origin_and_reject_relabeling_without_consumption() {
+        use sha2::{Digest, Sha256};
+        let fixture = attribution_fixture();
+        let alice = test_support::authenticator()
+            .verify(&token("alice"))
+            .await
+            .unwrap();
+        for operation in ["complete_upload", "abort_upload"] {
+            let created = json_response(fixture.app.clone().oneshot(call("alice", "create_upload", json!({
+                "path":format!("/files/alice/{operation}.bin"), "size":4,
+                "sha256":format!("{:x}", Sha256::digest(b"data")), "acting_for":"original-user"
+            }))).await.unwrap()).await;
+            let id = created["result"]["structuredContent"]["upload_id"]
+                .as_str()
+                .unwrap();
+            if operation == "complete_upload" {
+                fixture
+                    .transfers
+                    .upload(&alice, id, Body::from("data"))
+                    .await
+                    .unwrap();
+            }
+            let mismatch = json_response(
+                fixture
+                    .app
+                    .clone()
+                    .oneshot(call(
+                        "alice",
+                        operation,
+                        json!({"id":id,"acting_for":"rejected-replacement"}),
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                mismatch["result"]["structuredContent"]["error"],
+                "invalid_request"
+            );
+            let inherited = json_response(
+                fixture
+                    .app
+                    .clone()
+                    .oneshot(call("alice", operation, json!({"id":id})))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_ne!(inherited["result"]["isError"], true);
+            assert_eq!(
+                inherited["result"]["structuredContent"]["state"],
+                if operation == "complete_upload" {
+                    "committed"
+                } else {
+                    "aborted"
+                }
+            );
+        }
     }
 
     #[tokio::test]

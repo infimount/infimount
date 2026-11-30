@@ -144,6 +144,11 @@ Completion of artifact metadata/limits, telemetry and distribution, delegated
 links and governed Python bindings is approved under
 [ADR 0013](docs/adr/0013-artifact-integrations-and-distribution.md).
 
+Trusted platform audit attribution is approved under
+[ADR 0014](docs/adr/0014-trusted-platform-attribution.md). Mutable working files
+remain platform-owned. This extension preserves create-only artifact publication
+and does not introduce a distributed workspace or expand service authority.
+
 No v0.9 release is planned for roughly the next year.
 
 ## Brand personality
