@@ -20,7 +20,7 @@ The implementation serializes durable mutations and publication through one
 cross-process lock. It favors simple, reviewable recovery over write-throughput
 scaling. Contending operations can return `unavailable` after a bounded lock
 wait. HTTP request concurrency limits remain per replica. Transfer reservations
-and staged-byte limits are shared across replicas.
+and local staged-byte limits are shared across replicas.
 
 The service fingerprints state-relevant storage, identity, grant, delivery,
 quota and event configuration. A replica with different policy fails startup.
@@ -64,6 +64,15 @@ per-principal staging budgets. This accounts for its durable shared stage and
 the private immutable working copy used for verification or streaming. Download
 snapshots use those staging and grant budgets but consume no committed-object
 quota. Zero-byte transfers still consume a grant slot.
+
+These staging budgets do not bound temporary S3 storage. A presigned upload's
+remote stage remains sealed until capability expiry and eventual cleanup, even
+after abort or completion releases its local staging reservation. Repeated
+upload-and-abort cycles can therefore accumulate remote bytes beyond
+`staging_bytes` and `principal_staging_bytes`. Committed tenant quotas still
+apply. Operators must separately provision and monitor provider staging
+capacity, configure private-prefix lifecycle recovery, and bound upload issuance
+in the trusted gateway. A hard provider-stage byte limit is not implemented.
 
 The publication intent is fsynced only after current authority and staged size
 and SHA-256 are verified. Atomic create-only publication cannot overwrite an

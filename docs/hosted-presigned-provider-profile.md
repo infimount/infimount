@@ -133,6 +133,12 @@ expiry but completed after an earlier cleanup pass. Such late bytes cannot
 publish because their grant is expired. Physical cleanup is eventual and
 depends on provider availability.
 
+Local staging reservations are released after abort or completion, while the
+remote stage can remain. The configured staging-byte budgets therefore do not
+cap total temporary S3 usage. Provision and monitor that capacity separately,
+bound capability issuance in the trusted gateway, and configure private-prefix
+lifecycle cleanup as recovery. See the [shared-state capacity contract](hosted-shared-state.md).
+
 ## Retention and deployment requirements
 
 Service-managed physical retention requires bucket versioning. Before accepting
