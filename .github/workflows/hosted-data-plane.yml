@@ -135,7 +135,7 @@ jobs:
             --provider-binary "$RUNNER_TEMP/silo-provider/silo" --report hosted-presign-acceptance.json
       - name: Verify private deployment generation
         run: python scripts/test-render-hosted-private-deployment.py
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: hosted-process-acceptance
           path: hosted-*-acceptance.json
@@ -196,7 +196,7 @@ jobs:
         run: |
           python scripts/qualify-hosted-process.py --image "infimount-hosted:qualification-$IMAGE_ARCH" \
             --report "hosted-process-$IMAGE_ARCH.json"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: hosted-process-${{ matrix.arch }}
           path: hosted-process-${{ matrix.arch }}.json
@@ -220,7 +220,7 @@ jobs:
             --mount type=bind,src="$PWD/isolated-evidence",dst=/evidence \
             "infimount-hosted:isolated-$IMAGE_ARCH" --binary /usr/local/bin/infimount-hosted \
             --private-s3-tls --require-no-egress --report /evidence/acceptance.json
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: hosted-isolated-${{ matrix.arch }}
           path: isolated-evidence/acceptance.json
@@ -234,7 +234,7 @@ jobs:
           mkdir -p hosted-image
           docker save "infimount-hosted:qualification-$IMAGE_ARCH" | gzip -n > "hosted-image/$IMAGE_ARCH.tar.gz"
           docker image inspect "infimount-hosted:qualification-$IMAGE_ARCH" > "hosted-image/$IMAGE_ARCH.inspect.json"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         if: inputs.release_tag != ''
         with:
           name: hosted-image-${{ matrix.arch }}
