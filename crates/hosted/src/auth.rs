@@ -1,7 +1,8 @@
 //! Request-local OAuth access-token verification for the hosted data plane.
 //!
-//! This verifier accepts the RFC 9068 RS256 `at+jwt` profile only. Identity and
-//! tenant claims are matched against server-owned grants, never used as paths.
+//! RFC 9068 RS256 `at+jwt` remains the default. Explicit operator-listed service
+//! identities may use a pinned tenant and a qualified Keycloak access-token
+//! profile. Identity claims are matched against grants, never used as paths.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,11 +11,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use futures::StreamExt;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::config::{valid_identity, AuthConfig};
+use crate::config::{valid_identity, AuthConfig, ServiceTokenProfile};
 use crate::error::{HostedError, Result};
 
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
@@ -80,13 +81,76 @@ struct AccessClaims {
     iat: u64,
     #[serde(default)]
     nbf: Option<u64>,
-    tenant_id: String,
-    client_id: String,
+    #[serde(default, deserialize_with = "present_string")]
+    tenant_id: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    client_id: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    azp: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    typ: Option<String>,
     jti: String,
     scope: String,
     // Explicitly typed as well as independently checked by jsonwebtoken. This
     // rejects wrong-shaped registered claims instead of coercing them.
     aud: Audience,
+}
+
+// An absent optional provider claim differs from an explicitly null or
+// wrong-shaped claim. In particular, null must not activate tenant pinning.
+fn present_string<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+impl AccessClaims {
+    fn service_identity(
+        &self,
+        config: &AuthConfig,
+        profile: ServiceTokenProfile,
+    ) -> Result<(String, String)> {
+        let client_id = match profile {
+            ServiceTokenProfile::Rfc9068 => self.client_id.as_deref(),
+            ServiceTokenProfile::Keycloak => {
+                if self.typ.as_deref() != Some("Bearer")
+                    || self
+                        .client_id
+                        .as_deref()
+                        .is_some_and(|value| Some(value) != self.azp.as_deref())
+                {
+                    return Err(HostedError::Unauthorized);
+                }
+                self.azp.as_deref()
+            }
+        }
+        .filter(|value| valid_identity(value))
+        .ok_or(HostedError::Unauthorized)?;
+        let entry = config
+            .service_clients
+            .iter()
+            .find(|entry| entry.subject == self.sub && entry.client_id == client_id);
+        let tenant = match entry {
+            Some(entry) => {
+                if entry.profile != profile
+                    || self
+                        .tenant_id
+                        .as_deref()
+                        .is_some_and(|value| value != entry.tenant)
+                {
+                    return Err(HostedError::Unauthorized);
+                }
+                entry.tenant.as_str()
+            }
+            None if profile == ServiceTokenProfile::Rfc9068 => self
+                .tenant_id
+                .as_deref()
+                .filter(|value| valid_identity(value))
+                .ok_or(HostedError::Unauthorized)?,
+            None => return Err(HostedError::Unauthorized),
+        };
+        Ok((client_id.to_string(), tenant.to_string()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -181,11 +245,27 @@ impl Authenticator {
             return Err(HostedError::Unauthorized);
         }
         let header = decode_header(token).map_err(|_| HostedError::Unauthorized)?;
+        let profile = match header.typ.as_deref() {
+            Some(value)
+                if value.eq_ignore_ascii_case("at+jwt")
+                    || value.eq_ignore_ascii_case("application/at+jwt") =>
+            {
+                ServiceTokenProfile::Rfc9068
+            }
+            Some(value)
+                if value.eq_ignore_ascii_case("JWT")
+                    && self
+                        .inner
+                        .config
+                        .service_clients
+                        .iter()
+                        .any(|entry| entry.profile == ServiceTokenProfile::Keycloak) =>
+            {
+                ServiceTokenProfile::Keycloak
+            }
+            _ => return Err(HostedError::Unauthorized),
+        };
         if header.alg != Algorithm::RS256
-            || !header.typ.as_deref().is_some_and(|value| {
-                value.eq_ignore_ascii_case("at+jwt")
-                    || value.eq_ignore_ascii_case("application/at+jwt")
-            })
             || header.crit.is_some()
             || header.jku.is_some()
             || header.jwk.is_some()
@@ -217,8 +297,6 @@ impl Authenticator {
         if claims.iss != config.issuer
             || !claims.aud.contains(&config.audience)
             || !valid_identity(&claims.sub)
-            || !valid_identity(&claims.tenant_id)
-            || !valid_identity(&claims.client_id)
             || !valid_identity(&claims.jti)
             || claims.exp <= now
             || claims.iat > now.saturating_add(30)
@@ -229,6 +307,9 @@ impl Authenticator {
         {
             return Err(HostedError::Unauthorized);
         }
+        // Interpret provider-specific identity claims only after verification.
+        // A pin is never selected from a caller-controlled tenant or path.
+        let (client_id, tenant) = claims.service_identity(config, profile)?;
         let scopes = claims
             .scope
             .split(' ')
@@ -249,8 +330,8 @@ impl Authenticator {
         Ok(Principal {
             issuer: claims.iss,
             subject: claims.sub,
-            tenant: claims.tenant_id,
-            client_id: claims.client_id,
+            tenant,
+            client_id,
             scopes,
             expires_at: claims.exp,
         })
@@ -337,20 +418,26 @@ fn parse_jwks(body: &[u8]) -> Result<BTreeMap<String, DecodingKey>> {
         return Err(HostedError::Unavailable);
     }
     let mut keys = BTreeMap::new();
+    let mut seen_ids = BTreeSet::new();
     for key in set.keys {
         let kid = key
             .get("kid")
             .and_then(serde_json::Value::as_str)
             .filter(|kid| valid_key_id(kid))
             .ok_or(HostedError::Unavailable)?;
-        if key["kty"] != "RSA"
-            || key["alg"] != "RS256"
-            || key["use"] != "sig"
+        if !seen_ids.insert(kid.to_string())
             || ["d", "p", "q", "dp", "dq", "qi", "oth", "k"]
                 .iter()
                 .any(|field| key.get(field).is_some())
         {
             return Err(HostedError::Unavailable);
+        }
+        // A real issuer's JWKS also contains encryption keys and may advertise
+        // other signing algorithms. They cannot verify this RS256 profile and
+        // must never be selected. Still reject duplicate IDs and private key
+        // material across the whole bounded set to avoid ambiguous selection.
+        if key["kty"] != "RSA" || key["alg"] != "RS256" || key["use"] != "sig" {
+            continue;
         }
         if let Some(ops) = key.get("key_ops") {
             let ops = ops.as_array().ok_or(HostedError::Unavailable)?;
@@ -393,6 +480,9 @@ fn parse_jwks(body: &[u8]) -> Result<BTreeMap<String, DecodingKey>> {
             return Err(HostedError::Unavailable);
         }
     }
+    if keys.is_empty() {
+        return Err(HostedError::Unavailable);
+    }
     Ok(keys)
 }
 
@@ -429,6 +519,7 @@ pub(crate) mod test_support {
             max_token_lifetime_seconds: 3600,
             jwks_cache_seconds: 300,
             jwks_refresh_min_seconds: 30,
+            service_clients: Vec::new(),
         }
     }
 
@@ -437,10 +528,15 @@ pub(crate) mod test_support {
     }
 
     pub fn authenticator() -> Authenticator {
+        authenticator_with_config(config())
+    }
+
+    pub fn authenticator_with_config(config: AuthConfig) -> Authenticator {
+        config.validate().unwrap();
         let now = Instant::now();
         Authenticator {
             inner: Arc::new(AuthState {
-                config: config(),
+                config,
                 client: jwks_client().unwrap(),
                 cache: Mutex::new(JwksCache {
                     keys: parse_jwks(&serde_json::to_vec(&jwks()).unwrap()).unwrap(),
@@ -479,10 +575,177 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ServiceClientProfile;
     use jsonwebtoken::{EncodingKey, Header};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use test_support::{authenticator, claims, config, jwks, signed, token};
+    use test_support::{
+        authenticator, authenticator_with_config, claims, config, jwks, signed, token,
+    };
+
+    fn service_config(profile: ServiceTokenProfile) -> AuthConfig {
+        let mut config = config();
+        config.service_clients.push(ServiceClientProfile {
+            profile,
+            subject: "service-account-subject".into(),
+            client_id: "platform-gateway".into(),
+            tenant: "platform".into(),
+        });
+        config
+    }
+
+    fn service_claims(profile: ServiceTokenProfile) -> (Value, Option<Header>) {
+        let mut body = claims(
+            "service-account-subject",
+            "platform",
+            "platform-gateway",
+            "infimount:read infimount:create",
+        );
+        body.as_object_mut().unwrap().remove("tenant_id");
+        let header = if profile == ServiceTokenProfile::Keycloak {
+            body.as_object_mut().unwrap().remove("client_id");
+            body["azp"] = json!("platform-gateway");
+            body["typ"] = json!("Bearer");
+            let mut header = Header::new(Algorithm::RS256);
+            header.typ = Some("JWT".into());
+            header.kid = Some("test-key".into());
+            Some(header)
+        } else {
+            None
+        };
+        (body, header)
+    }
+
+    #[tokio::test]
+    async fn explicit_service_profiles_pin_missing_tenant_without_granting_scopes() {
+        for profile in [ServiceTokenProfile::Rfc9068, ServiceTokenProfile::Keycloak] {
+            let auth = authenticator_with_config(service_config(profile));
+            let (mut body, header) = service_claims(profile);
+            let token = signed(&body, header.clone());
+            assert!(authenticator().verify(&token).await.is_err());
+            let principal = auth.verify(&token).await.unwrap();
+            assert_eq!(principal.issuer, config().issuer);
+            assert_eq!(principal.subject, "service-account-subject");
+            assert_eq!(principal.client_id, "platform-gateway");
+            assert_eq!(principal.tenant, "platform");
+            assert!(principal.has_scope("infimount:create"));
+            assert!(!principal.has_scope("infimount:download"));
+            body["tenant_id"] = json!("platform");
+            let explicit = auth.verify(&signed(&body, header)).await.unwrap();
+            assert_eq!(explicit, principal);
+        }
+    }
+
+    #[tokio::test]
+    async fn service_profiles_reject_conflicting_claims_and_preserve_issuer_time_scope_checks() {
+        let now = now_seconds().unwrap();
+        for profile in [ServiceTokenProfile::Rfc9068, ServiceTokenProfile::Keycloak] {
+            let auth = authenticator_with_config(service_config(profile));
+            let (body, header) = service_claims(profile);
+            let client_claim = if profile == ServiceTokenProfile::Keycloak {
+                "azp"
+            } else {
+                "client_id"
+            };
+            for (field, value) in [
+                ("sub", json!("different-subject")),
+                (client_claim, json!("different-client")),
+                (client_claim, Value::Null),
+                ("tenant_id", json!("different-tenant")),
+                ("tenant_id", Value::Null),
+                ("tenant_id", json!(["platform"])),
+                ("iss", json!("https://foreign.example.test")),
+                ("aud", json!("https://foreign.example.test/mcp")),
+                ("aud", json!("platform-gateway")),
+                ("jti", json!("")),
+                ("exp", json!(now)),
+                ("exp", json!(now + 7200)),
+                ("iat", json!(now + 120)),
+                ("nbf", json!(now + 120)),
+                ("scope", json!("infimount:read\ninfimount:create")),
+            ] {
+                let mut changed = body.clone();
+                changed[field] = value;
+                assert!(
+                    matches!(
+                        auth.verify(&signed(&changed, header.clone())).await,
+                        Err(HostedError::Unauthorized)
+                    ),
+                    "accepted invalid {field} for {profile:?}"
+                );
+            }
+            for field in [client_claim, "sub", "jti", "scope", "iat", "exp"] {
+                let mut changed = body.clone();
+                changed.as_object_mut().unwrap().remove(field);
+                assert!(auth
+                    .verify(&signed(&changed, header.clone()))
+                    .await
+                    .is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn keycloak_profile_rejects_id_tokens_profile_downgrades_and_client_ambiguity() {
+        let auth = authenticator_with_config(service_config(ServiceTokenProfile::Keycloak));
+        let (body, header) = service_claims(ServiceTokenProfile::Keycloak);
+        for value in [json!("ID"), json!("Refresh"), json!("bearer"), Value::Null] {
+            let mut changed = body.clone();
+            changed["typ"] = value;
+            assert!(auth
+                .verify(&signed(&changed, header.clone()))
+                .await
+                .is_err());
+        }
+        let mut changed = body.clone();
+        changed.as_object_mut().unwrap().remove("typ");
+        assert!(auth
+            .verify(&signed(&changed, header.clone()))
+            .await
+            .is_err());
+        changed = body.clone();
+        changed["client_id"] = json!("different-client");
+        assert!(auth
+            .verify(&signed(&changed, header.clone()))
+            .await
+            .is_err());
+        changed["client_id"] = json!("platform-gateway");
+        assert!(auth.verify(&signed(&changed, header.clone())).await.is_ok());
+        changed["tenant_id"] = json!("platform");
+        // A provider entry selects one complete profile. Merely switching the
+        // JWT header does not reinterpret a listed service's identity contract.
+        assert!(auth.verify(&signed(&changed, None)).await.is_err());
+        let strict = authenticator_with_config(service_config(ServiceTokenProfile::Rfc9068));
+        assert!(strict.verify(&signed(&body, header)).await.is_err());
+        // The strict default remains available to unrelated RFC 9068 users.
+        assert!(auth
+            .verify(&token("alice", "tenant-a", "agent", "infimount:read"))
+            .await
+            .is_ok());
+    }
+
+    #[test]
+    fn service_profile_configuration_rejects_ambiguous_or_unbounded_identity_pins() {
+        let mut settings = service_config(ServiceTokenProfile::Keycloak);
+        settings.validate().unwrap();
+        let mut duplicate = settings.service_clients[0].clone();
+        duplicate.profile = ServiceTokenProfile::Rfc9068;
+        duplicate.tenant = "other-tenant".into();
+        settings.service_clients.push(duplicate);
+        assert!(settings.validate().is_err());
+        settings.service_clients.pop();
+        for value in ["", " padded", "newline\n", &"x".repeat(513)] {
+            settings.service_clients[0].tenant = value.into();
+            assert!(settings.validate().is_err());
+        }
+        settings = service_config(ServiceTokenProfile::Keycloak);
+        settings.service_clients = vec![settings.service_clients[0].clone(); 1025];
+        assert!(settings.validate().is_err());
+        let mut encoded =
+            serde_json::to_value(service_config(ServiceTokenProfile::Keycloak)).unwrap();
+        encoded["service_clients"][0]["profile"] = json!("generic_jwt");
+        assert!(serde_json::from_value::<AuthConfig>(encoded).is_err());
+    }
 
     #[tokio::test]
     async fn verified_principal_binds_issuer_user_tenant_client_and_scopes() {
@@ -646,6 +909,32 @@ mod tests {
         )
         .is_err());
         assert!(parse_jwks(&vec![b' '; MAX_JWKS_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn mixed_provider_jwks_selects_only_rs256_signing_keys_without_ambiguous_ids() {
+        let signing = jwks()["keys"][0].clone();
+        let mut encryption = signing.clone();
+        encryption["kid"] = json!("provider-encryption-key");
+        encryption["alg"] = json!("RSA-OAEP");
+        encryption["use"] = json!("enc");
+        encryption.as_object_mut().unwrap().remove("key_ops");
+        let mixed = json!({"keys":[signing.clone(), encryption.clone()]});
+        let selected = parse_jwks(&serde_json::to_vec(&mixed).unwrap()).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains_key("test-key"));
+        assert!(!selected.contains_key("provider-encryption-key"));
+        encryption["kid"] = signing["kid"].clone();
+        assert!(parse_jwks(
+            &serde_json::to_vec(&json!({"keys":[signing.clone(), encryption.clone()]})).unwrap()
+        )
+        .is_err());
+        encryption["kid"] = json!("provider-encryption-key");
+        encryption["d"] = json!("private-key-material");
+        assert!(
+            parse_jwks(&serde_json::to_vec(&json!({"keys":[signing, encryption]})).unwrap())
+                .is_err()
+        );
     }
 
     #[tokio::test]

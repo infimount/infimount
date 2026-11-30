@@ -1,5 +1,17 @@
 # Platform-owned authorization: issue #266 implementation review
 
+## Follow-up disposition
+
+After the first increment merged, the maintainer instructed completion of the
+remaining slice before independent review. [ADR 0015](../adr/0015-hosted-platform-completion.md)
+accepts corrected H1/H2/H4/H6–H9 contracts. Their implementation, qualification
+entry points and boundaries are summarized in the
+[hosted service guide](../hosted-artifact-service.md#trusted-platform-extensions).
+The original findings below remain the rationale for those corrections. They
+are not a claim that the later implementation is absent or already released.
+
+## Original first-increment review
+
 Reviewed on 2026-11-30 against main
 `a99ec74f91ac5528f32b78f281c4ad44deb62cd4` and
 [issue #266](https://github.com/infimount/infimount/issues/266), updated at

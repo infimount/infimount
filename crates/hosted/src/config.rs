@@ -41,6 +41,10 @@ pub struct HostedConfig {
     pub telemetry: crate::telemetry::TelemetryConfig,
     #[serde(default)]
     pub audit: crate::audit::AuditConfig,
+    #[serde(default)]
+    pub state: crate::state::StateConfig,
+    #[serde(default)]
+    pub events: crate::events::EventsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +59,26 @@ pub struct AuthConfig {
     pub jwks_cache_seconds: u64,
     #[serde(default = "default_jwks_refresh")]
     pub jwks_refresh_min_seconds: u64,
+    /// Explicit service identities whose provider profile and tenant are pinned
+    /// by the operator. Other tokens retain the strict RFC 9068 contract.
+    #[serde(default)]
+    pub service_clients: Vec<ServiceClientProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceClientProfile {
+    pub profile: ServiceTokenProfile,
+    pub subject: String,
+    pub client_id: String,
+    pub tenant: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceTokenProfile {
+    Rfc9068,
+    Keycloak,
 }
 
 fn default_token_lifetime() -> u64 {
@@ -171,6 +195,30 @@ impl HostedConfig {
         self.delivery.validate()?;
         self.telemetry.validate()?;
         self.audit.validate(&self.auth.issuer)?;
+        self.state.validate()?;
+        self.events.validate()?;
+        if self.events.enabled() && !self.state.enabled() {
+            return Err(HostedError::Config(
+                "publish events require shared durable state",
+            ));
+        }
+        if let crate::delegation::DeliveryConfig::Presigned { options } = &self.delivery {
+            if options.uploads && !self.state.enabled() {
+                return Err(HostedError::Config(
+                    "presigned uploads require shared durable state",
+                ));
+            }
+        }
+        if self.state.enabled()
+            && self
+                .storages
+                .iter()
+                .any(|storage| storage.record.backend != "s3")
+        {
+            return Err(HostedError::Config(
+                "shared state requires S3 artifact storages",
+            ));
+        }
         if self.storages.is_empty() || self.storages.len() > MAX_CONFIG_STORAGES {
             return Err(HostedError::Config(
                 "storage count is outside the supported range",
@@ -210,6 +258,21 @@ impl HostedConfig {
                 return Err(HostedError::Config("duplicate principal grant"));
             }
         }
+        if self
+            .state
+            .quotas()
+            .iter()
+            .any(|rule| !ids.contains(rule.storage_id.as_str()))
+            || self
+                .state
+                .retention()
+                .iter()
+                .any(|rule| !ids.contains(rule.storage_id.as_str()))
+        {
+            return Err(HostedError::Config(
+                "shared state policy references unknown storage",
+            ));
+        }
         Ok(())
     }
 }
@@ -227,6 +290,21 @@ impl AuthConfig {
             return Err(HostedError::Config(
                 "authentication limits are outside the supported range",
             ));
+        }
+        if self.service_clients.len() > MAX_CONFIG_GRANTS {
+            return Err(HostedError::Config("too many service token profiles"));
+        }
+        let mut identities = HashSet::new();
+        for client in &self.service_clients {
+            if !valid_identity(&client.subject)
+                || !valid_identity(&client.client_id)
+                || !valid_identity(&client.tenant)
+                || !identities.insert((&client.subject, &client.client_id))
+            {
+                return Err(HostedError::Config(
+                    "service token identities must be valid and unique",
+                ));
+            }
         }
         Ok(())
     }
@@ -669,6 +747,8 @@ mod tests {
             delivery: Default::default(),
             telemetry: Default::default(),
             audit: Default::default(),
+            state: Default::default(),
+            events: Default::default(),
         }
     }
 

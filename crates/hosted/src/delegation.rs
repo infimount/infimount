@@ -21,6 +21,10 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DeliveryConfig {
     Proxy {},
+    Presigned {
+        #[serde(flatten)]
+        options: crate::presign::PresignConfig,
+    },
     Delegated {
         issuer_url: String,
         issuer_token: SecretRef,
@@ -44,6 +48,7 @@ impl DeliveryConfig {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Proxy {} => Ok(()),
+            Self::Presigned { options } => options.validate(),
             Self::Delegated {
                 issuer_url,
                 issuer_token,

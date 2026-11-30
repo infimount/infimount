@@ -96,6 +96,12 @@ impl AuditConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActingFor(String);
 
+impl ActingFor {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Context<'a> {
     pub principal: &'a Principal,
@@ -123,6 +129,19 @@ impl<'a> Context<'a> {
             result,
         );
     }
+
+    pub(crate) fn record_issuance(
+        self,
+        operation: &'static str,
+        path: &str,
+        bytes: u64,
+        ttl_seconds: u64,
+    ) {
+        let mut event = AuditEvent::new(Some(self.principal), operation, Ok(()), Some(path), bytes)
+            .with_attribution(self.acting_for);
+        event.ttl_seconds = Some(ttl_seconds);
+        emit(event, Ok(()));
+    }
 }
 
 #[derive(Serialize)]
@@ -139,6 +158,8 @@ pub struct AuditEvent<'a> {
     pub error_code: Option<&'static str>,
     pub path_sha256: Option<String>,
     pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
 }
 
 impl<'a> AuditEvent<'a> {
@@ -162,6 +183,7 @@ impl<'a> AuditEvent<'a> {
             error_code: result.err().map(|error| error.code()),
             path_sha256: path.map(|path| format!("{:x}", Sha256::digest(path.as_bytes()))),
             bytes,
+            ttl_seconds: None,
         }
     }
 

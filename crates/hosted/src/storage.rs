@@ -1,17 +1,18 @@
 //! One authority boundary shared by hosted MCP and artifact transfer routes.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use futures::io::AsyncReadExt;
+use futures::{io::AsyncReadExt, TryStreamExt};
 use infimount_core::hosted_io::{
     validate_relative_path, ConfinedRoot, FileIdentity, PinnedFile, StagedFile,
 };
 use infimount_core::{CoreError, Source, SourceKind};
 use infimount_mcp::{evaluate_storage_policy, McpOperation, PolicyDecision, StorageRecord};
 use opendal::Operator;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -24,6 +25,9 @@ pub struct StoragePlane {
     storages: HashMap<String, Arc<HostedStorage>>,
     cursors: Mutex<HashMap<String, Cursor>>,
     readiness_busy: Arc<AtomicBool>,
+    shared: Option<crate::state::SharedState>,
+    shared_healthy: AtomicBool,
+    shared_cursor_key: OnceLock<[u8; 32]>,
 }
 
 struct ReadinessProbe(Arc<AtomicBool>);
@@ -37,6 +41,7 @@ impl Drop for ReadinessProbe {
 pub(crate) struct HostedStorage {
     pub record: StorageRecord,
     backend: Backend,
+    presigner: Option<crate::presign::S3Presigner>,
     cleanup_failed: Arc<AtomicBool>,
 }
 
@@ -52,11 +57,12 @@ pub(crate) struct AuthorizedObject {
     pub canonical: String,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ObjectIdentity {
     pub size: u64,
-    version: Option<String>,
-    etag: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) etag: Option<String>,
+    #[serde(skip)]
     local: Option<FileIdentity>,
 }
 
@@ -69,6 +75,86 @@ pub(crate) struct PreparedRead {
 }
 
 impl PreparedRead {
+    pub(crate) async fn presign_download(
+        &self,
+        ttl_seconds: u64,
+        allow_required_headers: bool,
+    ) -> Result<crate::presign::SignedTransfer> {
+        if !(1..=900).contains(&ttl_seconds)
+            || self.identity.local.is_some()
+            || self.object.storage.record.backend != "s3"
+        {
+            return Err(HostedError::Unsupported);
+        }
+        let info = self.operator.info();
+        let capability = info.capability();
+        if !capability.presign_read
+            || !capability.read_with_override_content_disposition
+            || !capability.read_with_override_content_type
+            || !capability.read_with_override_cache_control
+        {
+            return Err(HostedError::Unsupported);
+        }
+        let mut options = opendal::options::ReadOptions {
+            override_content_disposition: Some("attachment".into()),
+            override_content_type: Some("application/octet-stream".into()),
+            override_cache_control: Some("private, no-store".into()),
+            ..opendal::options::ReadOptions::default()
+        };
+        let binding = if let Some(version) = &self.identity.version {
+            if version.is_empty()
+                || version == "null"
+                || version.len() > 4096
+                || !capability.read_with_version
+            {
+                return Err(HostedError::Unsupported);
+            }
+            options.version = Some(version.clone());
+            "version"
+        } else if let Some(etag) = &self.identity.etag {
+            if !allow_required_headers
+                || etag.is_empty()
+                || etag.len() > 512
+                || etag == "*"
+                || !capability.read_with_if_match
+            {
+                return Err(HostedError::Unsupported);
+            }
+            options.if_match = Some(etag.clone());
+            "etag"
+        } else {
+            return Err(HostedError::Unsupported);
+        };
+        let signed = crate::presign::SignedTransfer::from_opendal(
+            self.operator
+                .presign_read_options(&self.key, Duration::from_secs(ttl_seconds), options)
+                .await
+                .map_err(map_storage)?,
+            binding,
+        )?;
+        if signed.method != "GET" || (!allow_required_headers && !signed.headers.is_empty()) {
+            return Err(HostedError::Unsupported);
+        }
+        let url = reqwest::Url::parse(&signed.url).map_err(|_| HostedError::Unsupported)?;
+        let query = url
+            .query_pairs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if query
+            .get("response-content-disposition")
+            .map(|v| v.as_ref())
+            != Some("attachment")
+            || query.get("response-content-type").map(|v| v.as_ref())
+                != Some("application/octet-stream")
+            || query.get("response-cache-control").map(|v| v.as_ref()) != Some("private, no-store")
+            || (binding == "version"
+                && query.get("versionId").map(|v| v.as_ref()) != self.identity.version.as_deref())
+            || (binding == "etag" && signed.headers.get("if-match") != self.identity.etag.as_ref())
+        {
+            return Err(HostedError::Unsupported);
+        }
+        Ok(signed)
+    }
+
     pub async fn reader(
         &self,
         offset: u64,
@@ -137,12 +223,18 @@ fn matches_principal(grant: &Grant, principal: &Principal) -> bool {
 impl StoragePlane {
     pub fn new(config: Arc<HostedConfig>) -> Result<Self> {
         config.validate()?;
+        let shared = crate::state::SharedState::open(&config.state)?;
         if !cfg!(target_os = "linux") {
             return Err(HostedError::Unsupported);
         }
         let mut storages = HashMap::new();
         for storage in &config.storages {
             let resolved = storage.resolved_record()?;
+            let presigner = if resolved.backend == "s3" {
+                Some(crate::presign::S3Presigner::from_record(&resolved)?)
+            } else {
+                None
+            };
             let backend = match resolved.backend.as_str() {
                 "local" => {
                     let path = resolved
@@ -185,6 +277,7 @@ impl StoragePlane {
                 Arc::new(HostedStorage {
                     record: storage.record.clone(),
                     backend,
+                    presigner,
                     cleanup_failed: Arc::new(AtomicBool::new(false)),
                 }),
             );
@@ -194,6 +287,9 @@ impl StoragePlane {
             storages,
             cursors: Mutex::new(HashMap::new()),
             readiness_busy: Arc::new(AtomicBool::new(false)),
+            shared,
+            shared_healthy: AtomicBool::new(true),
+            shared_cursor_key: OnceLock::new(),
         })
     }
 
@@ -201,7 +297,133 @@ impl StoragePlane {
         &self.config
     }
 
+    pub(crate) fn shared(&self) -> Option<&crate::state::SharedState> {
+        self.shared.as_ref()
+    }
+    pub(crate) fn set_shared_health(&self, healthy: bool) {
+        self.shared_healthy.store(healthy, Ordering::Release);
+    }
+
+    pub(crate) async fn initialize_shared(&self) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let Some(shared) = &self.shared else {
+            return Ok(());
+        };
+        // Listen addresses and mounted secret paths may differ between pods.
+        // Authority, storage endpoints, accounting and delivery policy may not.
+        let policy = json!({"public_url":self.config.public_url,"auth":self.config.auth,
+            "storages":self.config.storages.iter().map(|s| &s.record).collect::<Vec<_>>(),
+            "grants":self.config.grants,"limits":self.config.limits,"audit":self.config.audit,
+            "quotas":self.config.state.quotas(),"retention":self.config.state.retention(),
+            "delivery":self.config.delivery,"events":self.config.events});
+        let fingerprint = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&policy).map_err(|_| HostedError::Internal)?)
+        );
+        let mut tx = shared.lock().await?;
+        if tx.document.initialized {
+            if tx.document.fingerprint != fingerprint {
+                return Err(HostedError::Config(
+                    "shared state policy differs between replicas",
+                ));
+            }
+            let key = self
+                .shared_cursor_key
+                .get_or_init(|| *tx.document.cursor_key.as_bytes());
+            if key != tx.document.cursor_key.as_bytes() {
+                return Err(HostedError::Unavailable);
+            }
+            return Ok(());
+        }
+        let mut prefixes = self
+            .config
+            .grants
+            .iter()
+            .filter(|g| g.create)
+            .map(|g| (g.storage_id.clone(), g.prefix.clone()))
+            .collect::<std::collections::BTreeSet<_>>();
+        prefixes.extend(
+            self.config
+                .state
+                .quotas()
+                .iter()
+                .map(|q| (q.storage_id.clone(), q.prefix.clone())),
+        );
+        for (id, prefix) in prefixes {
+            let storage = self
+                .storages
+                .values()
+                .find(|s| s.record.id == id)
+                .ok_or(HostedError::NotFound)?;
+            let Backend::Remote(op) = &storage.backend else {
+                return Err(HostedError::Unsupported);
+            };
+            match op.stat(&prefix).await {
+                Ok(meta) if meta.is_file() => {
+                    return Err(HostedError::Config(
+                        "managed prefixes must be empty before enabling shared state",
+                    ))
+                }
+                Err(e) if e.kind() != opendal::ErrorKind::NotFound => return Err(map_storage(e)),
+                _ => {}
+            }
+            let mut entries = op
+                .lister_with(&format!("{prefix}/"))
+                .recursive(true)
+                .limit(1)
+                .await
+                .map_err(map_storage)?;
+            while let Some(entry) = entries.try_next().await.map_err(map_storage)? {
+                if !entry.metadata().is_dir() {
+                    return Err(HostedError::Config(
+                        "managed prefixes must be empty before enabling shared state",
+                    ));
+                }
+            }
+        }
+        tx.document.fingerprint = fingerprint;
+        tx.document.initialized = true;
+        tx.commit()?;
+        let key = self
+            .shared_cursor_key
+            .get_or_init(|| *tx.document.cursor_key.as_bytes());
+        if key != tx.document.cursor_key.as_bytes() {
+            return Err(HostedError::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn ensure_live_object(
+        &self,
+        object: &AuthorizedObject,
+    ) -> Result<Option<u64>> {
+        let Some(shared) = &self.shared else {
+            return Ok(None);
+        };
+        let tx = shared.lock().await?;
+        tx.ensure_object_live(
+            &object.storage.record.id,
+            &object.relative,
+            crate::now_epoch_seconds(),
+        )?;
+        Ok(tx
+            .document
+            .objects
+            .get(&crate::state::object_key(
+                &object.storage.record.id,
+                &object.relative,
+            ))
+            .and_then(|o| o.expires_at))
+    }
+
     pub async fn ready(&self) -> Result<()> {
+        if let Some(shared) = &self.shared {
+            if !self.shared_healthy.load(Ordering::Acquire)
+                || !shared.lock().await?.document.initialized
+            {
+                return Err(HostedError::Unavailable);
+            }
+        }
         // Public readiness timeouts must not queue additional filesystem work
         // while an earlier non-cancellable metadata operation is still running.
         self.readiness_busy
@@ -321,20 +543,51 @@ impl StoragePlane {
         }
         let object = self.authorize(principal, path, McpOperation::List)?;
         let old = if let Some(cursor) = cursor {
-            let mut cursors = self.cursors.lock().map_err(|_| HostedError::Internal)?;
-            cursors.retain(|_, cursor| cursor.expires > Instant::now());
-            let old = cursors.get(&cursor).ok_or(HostedError::NotFound)?;
-            if old.owner != principal.owner_key()
-                || old.canonical != path
-                || old.revision != object.storage.record.revision
-            {
-                return Err(HostedError::NotFound);
+            if let Some(shared) = &self.shared {
+                let mut tx = shared.lock().await?;
+                let now = crate::now_epoch_seconds();
+                tx.document
+                    .cursors
+                    .retain(|_, cursor| cursor.expires_at > now);
+                let old = tx
+                    .document
+                    .cursors
+                    .get(&cursor)
+                    .ok_or(HostedError::NotFound)?
+                    .clone();
+                if old.owner != principal.owner_key()
+                    || old.canonical != path
+                    || old.revision != object.storage.record.revision
+                {
+                    return Err(HostedError::NotFound);
+                }
+                tx.document.cursors.remove(&cursor);
+                tx.commit()?;
+                Some(Cursor {
+                    owner: old.owner,
+                    canonical: old.canonical,
+                    revision: old.revision,
+                    expires: Instant::now()
+                        + Duration::from_secs(old.expires_at.saturating_sub(now)),
+                    backend: old.backend,
+                    offset: old.offset,
+                })
+            } else {
+                let mut cursors = self.cursors.lock().map_err(|_| HostedError::Internal)?;
+                cursors.retain(|_, cursor| cursor.expires > Instant::now());
+                let old = cursors.get(&cursor).ok_or(HostedError::NotFound)?;
+                if old.owner != principal.owner_key()
+                    || old.canonical != path
+                    || old.revision != object.storage.record.revision
+                {
+                    return Err(HostedError::NotFound);
+                }
+                // A cursor is an owner-bound, single-use continuation. Claim it
+                // under the lock before backend work so replay/concurrent requests
+                // cannot create unbounded replacement cursors. A failed page can
+                // be restarted from the original list query.
+                cursors.remove(&cursor)
             }
-            // A cursor is an owner-bound, single-use continuation. Claim it
-            // under the lock before backend work so replay/concurrent requests
-            // cannot create unbounded replacement cursors. A failed page can
-            // be restarted from the original list query.
-            cursors.remove(&cursor)
         } else {
             None
         };
@@ -360,64 +613,126 @@ impl StoragePlane {
                 (entries, None, next, false)
             }
             Backend::Remote(op) => {
-                let page = infimount_core::operations::list_entries_page_with_filter(
-                    op,
-                    &object.relative,
-                    limit,
-                    old.as_ref().and_then(|cursor| cursor.backend.clone()),
-                    false,
-                    object.storage.record.revision,
-                    |candidate| {
-                        Ok(self
-                            .authorize(
-                                principal,
-                                &format!(
-                                    "/{}/{}",
-                                    object.storage.record.name,
-                                    candidate.trim_end_matches('/')
-                                ),
-                                McpOperation::Metadata,
-                            )
-                            .is_ok())
-                    },
-                )
-                .await
+                let filter = |candidate: &str| {
+                    Ok(self
+                        .authorize(
+                            principal,
+                            &format!(
+                                "/{}/{}",
+                                object.storage.record.name,
+                                candidate.trim_end_matches('/')
+                            ),
+                            McpOperation::Metadata,
+                        )
+                        .is_ok())
+                };
+                let cursor = old.as_ref().and_then(|cursor| cursor.backend.clone());
+                let page = if self.shared.is_some() {
+                    let key = self
+                        .shared_cursor_key
+                        .get()
+                        .ok_or(HostedError::Unavailable)?;
+                    infimount_core::operations::list_entries_page_with_filter_and_key(
+                        op,
+                        &object.relative,
+                        limit,
+                        cursor,
+                        false,
+                        object.storage.record.revision,
+                        key,
+                        filter,
+                    )
+                    .await
+                } else {
+                    infimount_core::operations::list_entries_page_with_filter(
+                        op,
+                        &object.relative,
+                        limit,
+                        cursor,
+                        false,
+                        object.storage.record.revision,
+                        filter,
+                    )
+                    .await
+                }
                 .map_err(map_core)?;
                 (page.entries, page.next_cursor, None, page.truncated)
             }
         };
+        let logical = if let Some(shared) = &self.shared {
+            Some(shared.lock().await?)
+        } else {
+            None
+        };
         let entries = entries.into_iter().filter_map(|entry| {
             let canonical = format!("/{}/{}",object.storage.record.name,entry.path.trim_end_matches('/'));
             self.authorize(principal,&canonical,McpOperation::Metadata).ok()?;
+            if let Some(tx)=&logical {tx.ensure_object_live(&object.storage.record.id,entry.path.trim_end_matches('/'),crate::now_epoch_seconds()).ok()?;}
             Some(json!({"name":entry.name,"path":canonical,"entry_type":if entry.is_dir {"dir"} else {"file"},"size_bytes":entry.size,"modified_at":entry.modified_at,"etag":entry.etag}))
         }).collect::<Vec<_>>();
+        drop(logical);
         principal.ensure_live()?;
         let next_cursor = if next_backend.is_some() || next_offset.is_some() {
-            let mut cursors = self.cursors.lock().map_err(|_| HostedError::Internal)?;
-            cursors.retain(|_, cursor| cursor.expires > Instant::now());
-            if cursors.len() >= self.config.limits.max_grants
-                || cursors
-                    .values()
-                    .filter(|cursor| cursor.owner == principal.owner_key())
-                    .count()
-                    >= self.config.limits.max_grants_per_principal
-            {
-                return Err(HostedError::Limit);
+            if let Some(shared) = &self.shared {
+                let mut tx = shared.lock().await?;
+                let now = crate::now_epoch_seconds();
+                tx.document
+                    .cursors
+                    .retain(|_, cursor| cursor.expires_at > now);
+                if tx.document.cursors.len() >= self.config.limits.max_grants
+                    || tx
+                        .document
+                        .cursors
+                        .values()
+                        .filter(|c| c.owner == principal.owner_key())
+                        .count()
+                        >= self.config.limits.max_grants_per_principal
+                {
+                    return Err(HostedError::Limit);
+                }
+                let id = Uuid::new_v4().to_string();
+                tx.document.cursors.insert(
+                    id.clone(),
+                    crate::state::CursorRecord {
+                        owner: principal.owner_key(),
+                        canonical: path.into(),
+                        revision: object.storage.record.revision,
+                        expires_at: now
+                            .saturating_add(self.config.limits.grant_ttl_seconds)
+                            .min(principal.expires_at),
+                        backend: next_backend,
+                        offset: next_offset.unwrap_or(0),
+                    },
+                );
+                tx.commit()?;
+                Some(id)
+            } else {
+                let mut cursors = self.cursors.lock().map_err(|_| HostedError::Internal)?;
+                cursors.retain(|_, cursor| cursor.expires > Instant::now());
+                if cursors.len() >= self.config.limits.max_grants
+                    || cursors
+                        .values()
+                        .filter(|cursor| cursor.owner == principal.owner_key())
+                        .count()
+                        >= self.config.limits.max_grants_per_principal
+                {
+                    return Err(HostedError::Limit);
+                }
+                let id = Uuid::new_v4().to_string();
+                cursors.insert(
+                    id.clone(),
+                    Cursor {
+                        owner: principal.owner_key(),
+                        canonical: path.into(),
+                        revision: object.storage.record.revision,
+                        expires: Instant::now()
+                            + Duration::from_secs(self.config.limits.grant_ttl_seconds),
+                        backend: next_backend,
+                        offset: next_offset.unwrap_or(0),
+                    },
+                );
+                Some(id)
             }
-            let id = Uuid::new_v4().to_string();
-            cursors.insert(
-                id.clone(),
-                Cursor {
-                    owner: principal.owner_key(),
-                    canonical: path.into(),
-                    revision: object.storage.record.revision,
-                    expires: Instant::now()
-                        + Duration::from_secs(self.config.limits.grant_ttl_seconds),
-                    backend: next_backend,
-                    offset: next_offset.unwrap_or(0),
-                },
-            );
-            Some(id)
         } else {
             None
         };
@@ -426,6 +741,7 @@ impl StoragePlane {
 
     pub async fn stat(&self, principal: &Principal, path: &str) -> Result<Value> {
         let object = self.authorize(principal, path, McpOperation::Metadata)?;
+        self.ensure_live_object(&object).await?;
         let entry = match &object.storage.backend {
             Backend::Local(root) => root
                 .stat_with_retention(&object.relative, crate::transport::current_resource_lease())
@@ -475,7 +791,10 @@ impl StoragePlane {
         }
         let identity = ObjectIdentity {
             size: metadata.content_length(),
-            version: metadata.version().map(str::to_owned),
+            version: metadata
+                .version()
+                .filter(|version| !version.is_empty() && *version != "null")
+                .map(str::to_owned),
             etag: metadata.etag().map(str::to_owned),
             local,
         };
@@ -517,6 +836,7 @@ impl StoragePlane {
             return Err(HostedError::Limit);
         }
         let source = self.prepare_read(principal, path, false).await?;
+        self.ensure_live_object(&source.object).await?;
         if offset > source.identity.size {
             return Err(HostedError::InvalidRequest);
         }
@@ -534,6 +854,7 @@ impl StoragePlane {
         }
         self.check_identity(principal, &source.object, &source.identity, false)
             .await?;
+        self.ensure_live_object(&source.object).await?;
         Ok(
             json!({"path":path,"encoding":"base64","content":STANDARD.encode(&bytes),"read_bytes":bytes.len(),"offset":offset,"total_size":source.identity.size,"truncated":end<source.identity.size}),
         )
@@ -696,7 +1017,10 @@ impl StoragePlane {
         )
     }
 
-    fn check_content_type(object: &AuthorizedObject, content_type: Option<&str>) -> Result<()> {
+    pub(crate) fn check_content_type(
+        object: &AuthorizedObject,
+        content_type: Option<&str>,
+    ) -> Result<()> {
         validate_content_type(content_type)?;
         if content_type.is_none() {
             return Ok(());
@@ -707,6 +1031,467 @@ impl StoragePlane {
             }
             _ => Err(HostedError::Unsupported),
         }
+    }
+}
+
+impl StoragePlane {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn presign_upload(
+        &self,
+        principal: &Principal,
+        path: &str,
+        stage_key: &str,
+        size: u64,
+        sha256: &str,
+        content_type: Option<&str>,
+        ttl_seconds: u64,
+    ) -> Result<crate::presign::SignedTransfer> {
+        if size > self.config.limits.transfer_bytes as u64 {
+            return Err(HostedError::Limit);
+        }
+        let object = self.authorize(principal, path, McpOperation::Write)?;
+        Self::check_content_type(&object, content_type)?;
+        let Backend::Remote(operator) = &object.storage.backend else {
+            return Err(HostedError::Unsupported);
+        };
+        // A successful publication is still create-only, but reject an already
+        // occupied destination before handing out a staging capability as well.
+        match operator.stat(&object.relative).await {
+            Ok(_) => return Err(HostedError::Conflict),
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => {}
+            Err(error) => return Err(map_storage(error)),
+        }
+        object
+            .storage
+            .presigner
+            .as_ref()
+            .ok_or(HostedError::Unsupported)?
+            .upload(operator, stage_key, size, sha256, ttl_seconds)
+            .await
+    }
+
+    /// Import only the exact, bounded verified bytes into a private local file.
+    /// Subsequent publication never rereads the remote key, so a stage changed
+    /// after verification cannot substitute bytes into the final artifact.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn import_presigned_upload(
+        &self,
+        principal: &Principal,
+        path: &str,
+        stage_key: &str,
+        size: u64,
+        sha256: &str,
+        content_type: Option<&str>,
+        retention: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<(AuthorizedObject, StagedFile)> {
+        if size > self.config.limits.transfer_bytes as u64 {
+            return Err(HostedError::Limit);
+        }
+        crate::presign::staging_expiry(stage_key)?;
+        let object = self.authorize(principal, path, McpOperation::Write)?;
+        Self::check_content_type(&object, content_type)?;
+        let Backend::Remote(operator) = &object.storage.backend else {
+            return Err(HostedError::Unsupported);
+        };
+        let metadata = operator.stat(stage_key).await.map_err(map_storage)?;
+        if metadata.is_dir() || metadata.content_length() != size {
+            return Err(HostedError::InvalidRequest);
+        }
+        let mut request = operator.reader_with(stage_key);
+        if let Some(version) = metadata
+            .version()
+            .filter(|version| !version.is_empty() && *version != "null")
+        {
+            request = request.version(version);
+        } else if let Some(etag) = metadata
+            .etag()
+            .filter(|etag| !etag.is_empty() && *etag != "*")
+        {
+            request = request.if_match(etag);
+        } else {
+            return Err(HostedError::Unsupported);
+        }
+        let mut reader = request
+            .await
+            .map_err(map_storage)?
+            .into_futures_async_read(0..size)
+            .await
+            .map_err(map_storage)?
+            .take(size.saturating_add(1));
+        let mut stage = StagedFile::temporary(size).map_err(map_core)?;
+        stage.set_resource_retention(retention);
+        let mut buffer = vec![0; infimount_core::hosted_io::STREAM_BUFFER_BYTES];
+        loop {
+            let count = reader
+                .read(&mut buffer)
+                .await
+                .map_err(|_| HostedError::Unavailable)?;
+            if count == 0 {
+                break;
+            }
+            stage
+                .write_chunk(&buffer[..count])
+                .await
+                .map_err(map_core)?;
+        }
+        stage.finish(Some(sha256)).await.map_err(map_core)?;
+        principal.ensure_live()?;
+        self.authorize(principal, path, McpOperation::Write)?;
+        Ok((object, stage))
+    }
+
+    /// An aborted capability must not be made reusable by deleting its key
+    /// before expiry. If it has not been uploaded yet, occupy it with a private
+    /// empty tombstone. An existing stage is retained until the expiry sweep.
+    pub(crate) async fn seal_presigned_upload(
+        &self,
+        principal: &Principal,
+        path: &str,
+        stage_key: &str,
+    ) -> Result<()> {
+        crate::presign::staging_expiry(stage_key)?;
+        let object = self.authorize(principal, path, McpOperation::Write)?;
+        let Backend::Remote(operator) = &object.storage.backend else {
+            return Err(HostedError::Unsupported);
+        };
+        match operator
+            .write_with(stage_key, Vec::<u8>::new())
+            .if_not_exists(true)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    opendal::ErrorKind::AlreadyExists | opendal::ErrorKind::ConditionNotMatch
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(map_storage(error)),
+        }
+    }
+
+    /// Revisit the private namespace on every sweep, including versions and
+    /// delete markers. A PUT accepted just before expiry can complete after a
+    /// prior sweep, so cleanup cannot depend only on live transfer records.
+    pub(crate) async fn sweep_presigned_staging(&self, now_epoch: u64) -> Result<u64> {
+        let mut deleted = 0;
+        for storage in self.storages.values() {
+            let Backend::Remote(operator) = &storage.backend else {
+                continue;
+            };
+            let mut entries = operator
+                .lister_with(crate::presign::STAGING_PREFIX)
+                .recursive(true)
+                .versions(true)
+                .deleted(true)
+                .limit(256)
+                .await
+                .map_err(map_storage)?;
+            let mut scanned = 0;
+            while scanned < 4096 {
+                let Some(entry) = entries.try_next().await.map_err(map_storage)? else {
+                    break;
+                };
+                scanned += 1;
+                if entry.metadata().is_dir() {
+                    continue;
+                }
+                let Ok(expiry) = crate::presign::staging_expiry(entry.path()) else {
+                    // Never delete an unrelated operator object merely because
+                    // it is under a similarly named prefix.
+                    continue;
+                };
+                if expiry > now_epoch {
+                    continue;
+                }
+                let mut request = operator.delete_with(entry.path());
+                if let Some(version) = entry.metadata().version() {
+                    request = request.version(version);
+                }
+                request.await.map_err(map_storage)?;
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Background accounting and retention use an operator-selected storage ID
+    /// and a persisted canonical relative path. They do not fabricate a user
+    /// principal or expose a delete tool to callers.
+    pub(crate) async fn managed_identity(
+        &self,
+        storage_id: &str,
+        path: &str,
+    ) -> Result<Option<ObjectIdentity>> {
+        validate_relative_path(path, false).map_err(|_| HostedError::InvalidRequest)?;
+        let storage = self
+            .storages
+            .values()
+            .find(|storage| storage.record.id == storage_id)
+            .ok_or(HostedError::NotFound)?;
+        let Backend::Remote(operator) = &storage.backend else {
+            return Err(HostedError::Unsupported);
+        };
+        let metadata = match operator.stat(path).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(map_storage(error)),
+        };
+        if metadata.is_dir() {
+            return Err(HostedError::Conflict);
+        }
+        Ok(Some(ObjectIdentity {
+            size: metadata.content_length(),
+            version: metadata
+                .version()
+                .filter(|version| !version.is_empty() && *version != "null")
+                .map(str::to_owned),
+            etag: metadata.etag().map(str::to_owned),
+            local: None,
+        }))
+    }
+
+    pub(crate) async fn delete_managed(
+        &self,
+        storage_id: &str,
+        path: &str,
+        version: Option<&str>,
+        _etag: Option<&str>,
+    ) -> Result<()> {
+        validate_relative_path(path, false).map_err(|_| HostedError::InvalidRequest)?;
+        let storage = self
+            .storages
+            .values()
+            .find(|storage| storage.record.id == storage_id)
+            .ok_or(HostedError::NotFound)?;
+        let Backend::Remote(operator) = &storage.backend else {
+            return Err(HostedError::Unsupported);
+        };
+        if let Some(version) = version.filter(|version| !version.is_empty() && *version != "null") {
+            if version.len() > 4096 {
+                return Err(HostedError::InvalidRequest);
+            }
+            operator
+                .delete_with(path)
+                .version(version)
+                .await
+                .map_err(map_storage)?;
+            match operator.stat_with(path).version(version).await {
+                Err(error) if error.kind() == opendal::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(map_storage(error)),
+                Ok(_) => Err(HostedError::Unavailable),
+            }
+        } else {
+            // Some S3-compatible providers silently ignore DeleteObject's
+            // If-Match header. Retention therefore requires a concrete version,
+            // rather than treating an ETag header as a qualified delete CAS.
+            Err(HostedError::Unsupported)
+        }
+    }
+
+    /// Retention promises require an actually versioned backend, not merely an
+    /// S3 capability bit. Probe only a fresh private zero-byte object, clean its
+    /// exact versions, and reject startup before accepting user publications.
+    pub(crate) async fn qualify_retention_backends(&self) -> Result<()> {
+        let ids = self
+            .config
+            .state
+            .retention()
+            .iter()
+            .map(|rule| rule.storage_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for id in ids {
+            let storage = self
+                .storages
+                .values()
+                .find(|storage| storage.record.id == id)
+                .ok_or(HostedError::NotFound)?;
+            let Backend::Remote(operator) = &storage.backend else {
+                return Err(HostedError::Unsupported);
+            };
+            let key = crate::presign::staging_key(
+                crate::now_epoch_seconds() + 60,
+                &Uuid::new_v4().to_string(),
+            )?;
+            // The future expiry prevents another replica's normal stage sweep
+            // from racing this startup probe. A crashed probe remains eligible
+            // for the ordinary periodic orphan cleanup after that deadline.
+            let qualified = async {
+                operator
+                    .write_with(&key, Vec::<u8>::new())
+                    .if_not_exists(true)
+                    .await
+                    .map_err(map_storage)?;
+                let metadata = operator.stat(&key).await.map_err(map_storage)?;
+                let version = metadata
+                    .version()
+                    .filter(|version| !version.is_empty() && *version != "null")
+                    .ok_or(HostedError::Config(
+                        "managed retention requires enabled S3 bucket versioning",
+                    ))?;
+                operator
+                    .delete_with(&key)
+                    .version(version)
+                    .await
+                    .map_err(map_storage)?;
+                match operator.stat_with(&key).version(version).await {
+                    Err(error) if error.kind() == opendal::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(map_storage(error)),
+                    Ok(_) => Err(HostedError::Unsupported),
+                }
+            };
+            let result = tokio::time::timeout(Duration::from_secs(15), qualified)
+                .await
+                .map_err(|_| HostedError::Unavailable)
+                .and_then(|result| result);
+            let cleanup = async {
+                let mut entries = operator
+                    .lister_with(&key)
+                    .recursive(true)
+                    .versions(true)
+                    .deleted(true)
+                    .limit(16)
+                    .await
+                    .map_err(map_storage)?;
+                let mut count = 0;
+                while let Some(entry) = entries.try_next().await.map_err(map_storage)? {
+                    count += 1;
+                    if count > 16 {
+                        return Err(HostedError::Limit);
+                    }
+                    if entry.path() != key || entry.metadata().is_dir() {
+                        continue;
+                    }
+                    let mut request = operator.delete_with(&key);
+                    if let Some(version) = entry.metadata().version() {
+                        request = request.version(version);
+                    }
+                    request.await.map_err(map_storage)?;
+                }
+                Ok(())
+            };
+            tokio::time::timeout(Duration::from_secs(10), cleanup)
+                .await
+                .map_err(|_| HostedError::Unavailable)??;
+            result?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn managed_verify(
+        &self,
+        storage_id: &str,
+        path: &str,
+        size: u64,
+        sha256: &str,
+    ) -> Result<Option<ObjectIdentity>> {
+        use sha2::{Digest, Sha256};
+        if size > self.config.limits.transfer_bytes as u64 {
+            return Err(HostedError::Limit);
+        }
+        let Some(identity) = self.managed_identity(storage_id, path).await? else {
+            return Ok(None);
+        };
+        if identity.size != size {
+            return Err(HostedError::Conflict);
+        }
+        let storage = self
+            .storages
+            .values()
+            .find(|storage| storage.record.id == storage_id)
+            .ok_or(HostedError::NotFound)?;
+        let Backend::Remote(operator) = &storage.backend else {
+            return Err(HostedError::Unsupported);
+        };
+        let mut request = operator.reader_with(path);
+        if let Some(version) = &identity.version {
+            request = request.version(version);
+        } else if let Some(etag) = &identity.etag {
+            if etag.is_empty() || etag == "*" {
+                return Err(HostedError::Unsupported);
+            }
+            request = request.if_match(etag);
+        } else {
+            return Err(HostedError::Unsupported);
+        }
+        let mut reader = request
+            .await
+            .map_err(map_storage)?
+            .into_futures_async_read(0..size)
+            .await
+            .map_err(map_storage)?
+            .take(size.saturating_add(1));
+        let mut digest = Sha256::new();
+        let mut count = 0_u64;
+        let mut buffer = vec![0; infimount_core::hosted_io::STREAM_BUFFER_BYTES];
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .await
+                .map_err(|_| HostedError::Unavailable)?;
+            if read == 0 {
+                break;
+            }
+            count = count.saturating_add(read as u64);
+            if count > size {
+                return Err(HostedError::Conflict);
+            }
+            digest.update(&buffer[..read]);
+        }
+        if count != size || format!("{:x}", digest.finalize()) != sha256 {
+            return Err(HostedError::Conflict);
+        }
+        Ok(Some(identity))
+    }
+
+    /// Retry a durable, already accepted publication intent. The caller must
+    /// hold the shared transaction lock and retain the persisted Publishing
+    /// reservation. This is not an alternate caller-visible authorization API.
+    pub(crate) async fn publish_managed_intent(
+        &self,
+        storage_id: &str,
+        path: &str,
+        stage: &mut StagedFile,
+        content_type: Option<&str>,
+    ) -> Result<()> {
+        validate_relative_path(path, false).map_err(|_| HostedError::InvalidRequest)?;
+        validate_content_type(content_type)?;
+        let storage = self
+            .storages
+            .values()
+            .find(|storage| storage.record.id == storage_id)
+            .ok_or(HostedError::NotFound)?;
+        let Backend::Remote(operator) = &storage.backend else {
+            return Err(HostedError::Unsupported);
+        };
+        if !storage.record.enabled
+            || !storage.record.mcp_exposed
+            || storage.record.read_only
+            || storage.cleanup_failed.load(Ordering::Acquire)
+            || !matches!(
+                evaluate_storage_policy(&storage.record, path, McpOperation::Write, false, false)
+                    .map_err(|_| HostedError::Forbidden)?
+                    .decision,
+                PolicyDecision::Allow
+            )
+        {
+            return Err(HostedError::Forbidden);
+        }
+        infimount_core::hosted_io::publish_stage_checked(
+            stage,
+            operator,
+            path,
+            content_type,
+            Some(infimount_core::hosted_io::PublishCleanup {
+                retention: crate::transport::current_resource_lease(),
+                failed: storage.cleanup_failed.clone(),
+            }),
+            || Ok(()),
+        )
+        .await
+        .map_err(map_core)
     }
 }
 
@@ -748,5 +1533,106 @@ pub(crate) fn map_core(error: CoreError) -> HostedError {
         },
         CoreError::Config(_) => HostedError::InvalidRequest,
         _ => HostedError::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod presign_tests {
+    use super::*;
+
+    fn source(version: Option<&str>, etag: Option<&str>) -> PreparedRead {
+        let config: HostedConfig =
+            serde_json::from_str(include_str!("../../../deploy/hosted/example-s3.json")).unwrap();
+        let record = config.storages[0].record.clone();
+        let operator = Operator::new(
+            opendal::services::S3::default()
+                .bucket("presign-fixture")
+                .region("us-east-1")
+                .endpoint("http://127.0.0.1:9")
+                .access_key_id("synthetic-access-key")
+                .secret_access_key("synthetic-secret-key")
+                .disable_config_load()
+                .disable_ec2_metadata(),
+        )
+        .unwrap();
+        let relative = "tenants/alpha/users/alice/active.svg".to_owned();
+        PreparedRead {
+            object: AuthorizedObject {
+                storage: Arc::new(HostedStorage {
+                    record,
+                    backend: Backend::Remote(operator.clone()),
+                    presigner: None,
+                    cleanup_failed: Arc::new(AtomicBool::new(false)),
+                }),
+                relative: relative.clone(),
+                canonical: format!("/Artifacts/{relative}"),
+            },
+            identity: ObjectIdentity {
+                size: 7,
+                version: version.map(str::to_owned),
+                etag: etag.map(str::to_owned),
+                local: None,
+            },
+            operator,
+            key: relative,
+            _pin: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_urls_require_real_versions_and_force_safe_response_headers() {
+        let source = source(Some("a+/version=="), Some("\"etag\""));
+        let signed = source.presign_download(30, false).await.unwrap();
+        let url = reqwest::Url::parse(&signed.url).unwrap();
+        let query = url
+            .query_pairs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(signed.binding, "version");
+        assert_eq!(signed.method, "GET");
+        assert!(signed.headers.is_empty());
+        assert_eq!(query["versionId"], "a+/version==");
+        assert_eq!(query["response-content-disposition"], "attachment");
+        assert_eq!(query["response-content-type"], "application/octet-stream");
+        assert_eq!(query["response-cache-control"], "private, no-store");
+        assert_eq!(query["X-Amz-SignedHeaders"], "host");
+        assert!(signed
+            .ensure_expires_by(crate::now_epoch_seconds() + 30)
+            .is_ok());
+        assert!(matches!(
+            source.presign_download(901, false).await,
+            Err(HostedError::Unsupported)
+        ));
+    }
+
+    #[tokio::test]
+    async fn etag_mode_requires_headers_and_never_returns_a_mutable_key_browser_url() {
+        let unversioned = source(None, Some("\"etag\""));
+        assert!(matches!(
+            unversioned.presign_download(30, false).await,
+            Err(HostedError::Unsupported)
+        ));
+        let signed = unversioned.presign_download(30, true).await.unwrap();
+        assert_eq!(signed.binding, "etag");
+        assert_eq!(signed.headers["if-match"], "\"etag\"");
+        let url = reqwest::Url::parse(&signed.url).unwrap();
+        let query = url
+            .query_pairs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(query["X-Amz-SignedHeaders"], "host;if-match");
+        assert!(!query.contains_key("versionId"));
+        for invalid in [
+            source(Some("null"), Some("\"etag\"")),
+            source(None, None),
+            source(None, Some("*")),
+        ] {
+            assert!(matches!(
+                invalid.presign_download(30, false).await,
+                Err(HostedError::Unsupported)
+            ));
+            assert!(matches!(
+                invalid.presign_download(30, true).await,
+                Err(HostedError::Unsupported)
+            ));
+        }
     }
 }

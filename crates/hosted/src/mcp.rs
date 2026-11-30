@@ -76,8 +76,8 @@ impl HostedMcpServer {
             "write_file" => {
                 let input: WriteInput = decode(input)?;
                 self.transfers
-                    .write_file(
-                        principal,
+                    .write_file_attributed(
+                        AuditContext::new(principal, acting_for.as_ref()),
                         &input.path,
                         &input.content,
                         &input.encoding,
@@ -88,44 +88,40 @@ impl HostedMcpServer {
             "create_download" => {
                 let input: DownloadInput = decode(input)?;
                 self.transfers
-                    .create_download_attributed(
+                    .create_download_mode(
                         AuditContext::new(principal, acting_for.as_ref()),
                         &input.path,
                         input.ttl_seconds,
+                        input.mode.as_deref(),
                     )
                     .await
             }
             "create_upload" => {
                 let input: UploadInput = decode(input)?;
                 self.transfers
-                    .create_upload_attributed(
+                    .create_upload_mode(
                         AuditContext::new(principal, acting_for.as_ref()),
                         &input.path,
                         input.size,
                         &input.sha256,
                         input.content_type.as_deref(),
                         input.ttl_seconds,
+                        input.mode.as_deref(),
                     )
                     .await
             }
             "complete_upload" => {
                 let input: TransferInput = decode(input)?;
-                self.transfers.resolve_upload_attribution(
-                    principal,
-                    &input.id,
-                    requested_attribution,
-                    acting_for,
-                )?;
+                self.transfers
+                    .resolve_attribution(principal, &input.id, requested_attribution, acting_for)
+                    .await?;
                 self.transfers.complete_upload(principal, &input.id).await
             }
             "abort_upload" => {
                 let input: TransferInput = decode(input)?;
-                self.transfers.resolve_upload_attribution(
-                    principal,
-                    &input.id,
-                    requested_attribution,
-                    acting_for,
-                )?;
+                self.transfers
+                    .resolve_attribution(principal, &input.id, requested_attribution, acting_for)
+                    .await?;
                 self.transfers.abort_upload(principal, &input.id).await
             }
             _ => Err(HostedError::Unsupported),
@@ -172,15 +168,15 @@ impl HostedMcpServer {
             ),
             tool(
                 "create_download",
-                "Create a short-lived single-use download grant bound to the original identity and object. With delegated delivery, url uses the platform's own login and redeem_url is the Infimount endpoint. Send the Infimount OAuth token only to redeem_url, never to the delegated platform URL.",
-                json!({"path":path,"ttl_seconds":ttl}),
+                "Create an exact-object download. Proxy grants require OAuth and are single-use. Operator-enabled presigned URLs are reusable bearer capabilities and need no Infimount token. presigned_headers requires every returned header and is unsuitable for a browser redirect. Unsupported browser binding falls back to proxy. A delegated URL uses the platform's own login and redeem_url is the Infimount endpoint. Keep bearer URLs out of stored chat and model context.",
+                json!({"path":path,"ttl_seconds":ttl,"mode":{"type":"string","enum":["proxy","presigned","presigned_headers"]}}),
                 &["path"],
                 true,
             ),
             tool(
                 "create_upload",
-                "Create a bounded upload grant bound to an exact length and SHA-256. Upload raw bytes, then explicitly complete the create-only transfer.",
-                json!({"path":path,"size":{"type":"integer","minimum":0,"maximum":self.storage.config().limits.transfer_bytes},"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"content_type":content_type,"ttl_seconds":ttl}),
+                "Create an upload bound to exact length and SHA-256. Proxy requires OAuth. Operator-enabled presigned mode writes only private staging and requires every returned signed header. Complete server-side verification and create-only publication with complete_upload. Never send an Infimount token to S3.",
+                json!({"path":path,"size":{"type":"integer","minimum":0,"maximum":self.storage.config().limits.transfer_bytes},"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"content_type":content_type,"ttl_seconds":ttl,"mode":{"type":"string","enum":["proxy","presigned"]}}),
                 &["path", "size", "sha256"],
                 false,
             ),
@@ -216,7 +212,7 @@ impl ServerHandler for HostedMcpServer {
                 .with_title("Infimount hosted storage"),
         )
         .with_instructions(
-            "Every request requires an audience-bound OAuth access token. Paths use configured storage names. Writes are create-only. Artifact redemption requires the same authenticated identity. A delegated platform URL uses its own login; send the Infimount token only to its redeem_url. There are no sessions, administrative tools, overwrite operations or approval bypasses.",
+            "Every tool request requires an audience-bound OAuth access token. Paths use configured storage names and publication is create-only. Proxy transfers require the same authenticated identity. Explicitly enabled presigned S3 URLs are bearer capabilities, never token destinations, and must not be stored in chat or model context. A delegated platform URL uses its own login. There are no administrative tools or approval bypasses.",
         )
     }
 
@@ -464,6 +460,7 @@ struct WriteInput {
 struct DownloadInput {
     path: String,
     ttl_seconds: Option<u64>,
+    mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -474,6 +471,7 @@ struct UploadInput {
     sha256: String,
     content_type: Option<String>,
     ttl_seconds: Option<u64>,
+    mode: Option<String>,
 }
 
 #[derive(Deserialize)]

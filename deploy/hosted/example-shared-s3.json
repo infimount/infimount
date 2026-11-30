@@ -1,0 +1,161 @@
+{
+  "public_url": "https://storage.example.com",
+  "listen": "0.0.0.0:8080",
+  "allow_non_loopback": true,
+  "auth": {
+    "issuer": "https://identity.example.com",
+    "audience": "https://storage.example.com/mcp",
+    "jwks_url": "https://identity.example.com/.well-known/jwks.json",
+    "max_token_lifetime_seconds": 3600,
+    "jwks_cache_seconds": 300,
+    "jwks_refresh_min_seconds": 30,
+    "service_clients": [
+      {
+        "profile": "rfc9068",
+        "subject": "platform-service",
+        "client_id": "platform-gateway",
+        "tenant": "platform"
+      }
+    ]
+  },
+  "storages": [
+    {
+      "record": {
+        "schema_version": 2,
+        "id": "hosted-artifacts",
+        "name": "Artifacts",
+        "backend": "s3",
+        "config": {
+          "bucket": "infimount-artifacts",
+          "region": "us-east-1",
+          "endpoint": "https://s3.example.com"
+        },
+        "enabled": true,
+        "mcp_exposed": true,
+        "read_only": false,
+        "mcp_policy": {
+          "version": 2,
+          "default_access": "none",
+          "rules": [
+            {
+              "id": "platform-runs",
+              "prefix": "tenants",
+              "access": "read_write",
+              "source": {
+                "kind": "manual"
+              },
+              "confirmation_rules": {
+                "require_for_write": false,
+                "require_for_overwrite": true,
+                "require_for_delete": true,
+                "require_for_version_delete": true,
+                "require_for_presign": false,
+                "require_for_cross_storage_copy": true
+              }
+            }
+          ],
+          "denied_paths": [],
+          "confirmation_rules": {
+            "require_for_write": true,
+            "require_for_overwrite": true,
+            "require_for_delete": true,
+            "require_for_version_delete": true,
+            "require_for_presign": true,
+            "require_for_cross_storage_copy": true
+          }
+        },
+        "revision": 1,
+        "created_at": "2026-11-27T00:00:00Z",
+        "updated_at": "2026-11-27T00:00:00Z"
+      },
+      "credentials": {
+        "accessKeyId": {
+          "kind": "file",
+          "path": "/run/secrets/infimount/access-key"
+        },
+        "secretAccessKey": {
+          "kind": "file",
+          "path": "/run/secrets/infimount/secret-key"
+        }
+      },
+      "dedicated_local": false
+    }
+  ],
+  "grants": [
+    {
+      "issuer": "https://identity.example.com",
+      "subject": "platform-service",
+      "tenant": "platform",
+      "client_id": "platform-gateway",
+      "storage_id": "hosted-artifacts",
+      "prefix": "tenants",
+      "read": true,
+      "create": true,
+      "download": true
+    }
+  ],
+  "limits": {
+    "json_bytes": 6291456,
+    "inline_bytes": 4194304,
+    "transfer_bytes": 134217728,
+    "staging_bytes": 536870912,
+    "principal_staging_bytes": 268435456,
+    "chunk_bytes": 1048576,
+    "global_concurrency": 16,
+    "principal_concurrency": 4,
+    "max_grants": 256,
+    "max_grants_per_principal": 16,
+    "grant_ttl_seconds": 300,
+    "request_timeout_seconds": 60
+  },
+  "audit": {
+    "acting_for_clients": [
+      {
+        "issuer": "https://identity.example.com",
+        "subject": "platform-service",
+        "tenant": "platform",
+        "client_id": "platform-gateway"
+      }
+    ]
+  },
+  "state": {
+    "mode": "shared_filesystem",
+    "root": "/data/state",
+    "quotas": [
+      {
+        "storage_id": "hosted-artifacts",
+        "prefix": "tenants/alpha",
+        "max_bytes": 1073741824,
+        "max_objects": 10000
+      },
+      {
+        "storage_id": "hosted-artifacts",
+        "prefix": "tenants/beta",
+        "max_bytes": 1073741824,
+        "max_objects": 10000
+      }
+    ],
+    "retention": [
+      {
+        "storage_id": "hosted-artifacts",
+        "prefix_pattern": "tenants/*/users/*/agents/*/runs/*",
+        "seconds": 604800
+      }
+    ]
+  },
+  "delivery": {
+    "mode": "proxy"
+  },
+  "events": {
+    "mode": "webhook",
+    "endpoint": "https://gateway.example.com/internal/artifacts/ready",
+    "bearer_token": {
+      "kind": "file",
+      "path": "/run/secrets/infimount/events-token"
+    },
+    "interval_seconds": 2,
+    "max_attempts": 8,
+    "retry_seconds": 2,
+    "timeout_milliseconds": 2000
+  }
+}

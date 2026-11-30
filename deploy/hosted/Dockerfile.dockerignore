@@ -8,6 +8,11 @@
 !apps/desktop/
 !apps/desktop/src-tauri/
 !apps/desktop/src-tauri/**
+!scripts/
+!scripts/qualify-hosted-process.py
+!deploy/
+!deploy/hosted/
+!deploy/hosted/example-local.json
 **/target
 **/.env
 **/.env.*

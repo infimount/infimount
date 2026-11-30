@@ -22,6 +22,15 @@ service-attribution increment. Its Rust and production-process scenarios extend
 the matrix below. They do not establish the issue's separate presigned delivery,
 mutable hosted workspace, live-provider or multi-replica requirements.
 
+The maintainer subsequently approved completion of issue #266 under
+[ADR 0015](adr/0015-hosted-platform-completion.md). Its additional acceptance
+entry points are the [shared-state scenarios](hosted-shared-state.md#reproducible-acceptance),
+[real S3 provider gate](hosted-presigned-provider-profile.md#reproducing-the-real-provider-gate),
+real Keycloak client-credentials harness and
+[private-CA, no-egress qualification](hosted-private-deployment.md#qualification-with-external-egress-blocked).
+Those receipts belong to the new implementation head. They do not retroactively
+qualify this document's older baseline or publish the release candidate.
+
 The principal acceptance scenario is concrete: an agent creates a binary
 artifact, its authorized user retrieves the same bytes, and a different user
 or tenant cannot access the artifact through another entry point.

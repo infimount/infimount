@@ -13,6 +13,7 @@ import base64
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import datetime
+import errno
 import hashlib
 import http.client
 import http.server
@@ -151,11 +152,12 @@ def prove_staging_quota_recovered(fixture, token, timeout=10, grant_expiry=None,
 
 
 class S3Fixture:
-    def __init__(self):
+    def __init__(self, tls_context=None):
         self.host, self.port = "127.0.0.1", free_port()
         self.app = DomainDispatcherApplication(create_backend_app)
         self.server = self.thread = None
         self.publications = []
+        self.tls_context = tls_context
 
     def dispatch(self, environ, start_response):
         query = urllib.parse.parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
@@ -185,7 +187,7 @@ class S3Fixture:
         # requests still compete, and controls below prove this fixture permits
         # overwrites unless the client actually sends the conditional header.
         self.server = make_server(self.host, self.port, self.dispatch, threaded=False,
-                                  request_handler=MotoRequestHandler)
+                                  request_handler=MotoRequestHandler, ssl_context=self.tls_context)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -371,6 +373,7 @@ class Fixture:
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
+        self.server_tls_context = context
         self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.origin = f"https://localhost:{self.server.server_port}"
         self.platform = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -796,13 +799,27 @@ def exercise(args, backend, report):
                                       transfer_bytes=16 * 1024 * 1024, principal_staging_bytes=24 * 1024 * 1024,
                                       staging_bytes=32 * 1024 * 1024, max_grants_per_principal=4, grant_ttl_seconds=30)
             if backend == "s3":
-                moto = S3Fixture()
+                moto = S3Fixture(tls_context=fixture.server_tls_context if args.private_s3_tls else None)
                 bounded_fixture_call(moto.start, "S3 fixture startup")
                 host, port = moto.get_host_and_port()
-                endpoint = f"http://{host}:{port}"
+                endpoint = f"{'https' if args.private_s3_tls else 'http'}://{host}:{port}"
+                if args.private_s3_tls:
+                    untrusted = http.client.HTTPSConnection(host, port,
+                        context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), timeout=3)
+                    try:
+                        try:
+                            untrusted.request("HEAD", "/")
+                            untrusted.getresponse()
+                        except ssl.SSLCertVerificationError:
+                            pass
+                        else:
+                            raise AssertionError("private S3 TLS was accepted without its CA")
+                    finally:
+                        untrusted.close()
                 bucket = "process-" + uuid.uuid4().hex
                 s3 = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1",
-                                  aws_access_key_id="synthetic-access-key", aws_secret_access_key=S3_SECRET)
+                                  aws_access_key_id="synthetic-access-key", aws_secret_access_key=S3_SECRET,
+                                  verify=str(fixture.ca) if args.private_s3_tls else True)
                 s3.create_bucket(Bucket=bucket)
                 qualify_s3_conditions(s3, bucket)
                 record.update(backend="s3", config={"bucket": bucket, "region": "us-east-1", "endpoint": endpoint})
@@ -1196,22 +1213,60 @@ def exercise(args, backend, report):
                     raise ExceptionGroup("Disposable fixture cleanup failed", failures)
 
 
+def prove_no_external_egress():
+    """Require an OS-isolated loopback-only namespace, not a mocked HTTP deny.
+
+    The qualification image runs with Docker --network=none --cap-drop=ALL.
+    Inspect both network topology and capabilities before attempting real
+    outbound sockets. Loopback remains available for private-CA dependencies.
+    """
+    assert sys.platform == "linux", "no-egress qualification requires Linux"
+    assert {name for _, name in socket.if_nameindex()} == {"lo"}, \
+        "no-egress qualification requires a loopback-only network namespace"
+    fields = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+    assert int(fields["CapEff"].strip(), 16) & ((1 << 12) | (1 << 13)) == 0, \
+        "no-egress qualification must drop network administration and raw-socket capabilities"
+    routes = Path("/proc/net/route").read_text().splitlines()[1:]
+    assert all(not line.split() or line.split()[0] == "lo" for line in routes), \
+        "unexpected non-loopback route in isolated namespace"
+    for address in ("1.1.1.1", "8.8.8.8"):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+            connection.settimeout(1)
+            result = connection.connect_ex((address, 443))
+            assert result in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EACCES, errno.EPERM), \
+                "external egress was not denied by the network namespace"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--binary", help="production infimount-hosted executable")
     target.add_argument("--image", help="already-built native image, no rebuild or publication")
+    parser.add_argument("--private-s3-tls", action="store_true",
+                        help="use the disposable private CA for S3 as well as issuer/platform TLS")
+    parser.add_argument("--require-no-egress", action="store_true",
+                        help="require OS-enforced loopback-only networking and prove outbound sockets fail")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    if args.require_no_egress and (not args.binary or not args.private_s3_tls):
+        parser.error("--require-no-egress requires --binary and --private-s3-tls inside an isolated namespace")
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     report = []
+    if args.require_no_egress:
+        prove_no_external_egress()
     for backend in ("local", "s3"):
         first = len(report)
         exercise(args, backend, report)
         for line in report[first:]:
             print("PASS " + line, flush=True)
+    if args.private_s3_tls:
+        report.append("on-premises: private-CA issuer and S3 TLS certificate validation during actual artifact operations")
+    if args.require_no_egress:
+        prove_no_external_egress()
+        report.append("on-premises: external egress denied by loopback-only OS network namespace before and after artifact operations")
     evidence = {"target": "native-image" if args.image else "production-binary", "passed": report,
-                "fixture_scope": "disposable localhost TLS/OAuth, confined local filesystem and Moto S3 with serialized emulator HTTP operations because Moto is not concurrency-safe, recorded production preconditions and overwrite controls, no provider qualification"}
+                "private_ca_s3": args.private_s3_tls, "external_egress_denied": args.require_no_egress,
+                "fixture_scope": "disposable localhost TLS/OAuth, confined local filesystem and Moto S3 with serialized emulator HTTP operations because Moto is not concurrency-safe, recorded production preconditions and overwrite controls, no live provider qualification"}
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(evidence, indent=2) + "\n")
