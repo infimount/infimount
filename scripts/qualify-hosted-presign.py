@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Qualify hosted presigned transfers against a real, pinned MinIO executable.
+"""Qualify hosted presigned transfers against a real, pinned Silo executable.
 
 This is a provider conformance run, not a Moto signature simulation. The service,
 private-CA issuer, S3 server, credentials and objects are disposable. TLS checks
 remain enabled. The executable is supplied explicitly, verified by SHA-256, and
-is never downloaded by the runtime service.
+is never downloaded by the runtime service. Silo is a maintained MinIO fork
+whose pinned release rejects unsigned x-amz-* request headers.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import xml.etree.ElementTree as ElementTree
 
 import boto3
 from botocore.config import Config
@@ -33,8 +35,10 @@ from botocore.exceptions import ClientError
 
 
 ROOT = Path(__file__).resolve().parent.parent
-MINIO_SHA256 = "7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f"
-MINIO_RELEASE = "RELEASE.2025-09-07T16-13-09Z"
+PROVIDER_SHA256 = "6d1a049d7d0ba547d9ab9901718e3d3adb6013268a03b39337a70b03e99d9714"
+PROVIDER_ARCHIVE_SHA256 = "378adce81515d31d48d8ac9b79effc62980e964c470fb06cc3ee8984786c2f4d"
+PROVIDER_RELEASE = "RELEASE.2026-11-12T00-00-00Z"
+PROVIDER_SOURCE = "44e848fedf8cec3d8c0da4b1aa8422390a2b7a8b"
 STAGING_PREFIX = ".infimount-hosted-staging/"
 spec = importlib.util.spec_from_file_location("hosted_process_fixture", ROOT / "scripts/qualify-hosted-process.py")
 process = importlib.util.module_from_spec(spec)
@@ -182,7 +186,7 @@ class PublicationGate:
         assert not self.thread.is_alive(), "publication gate did not stop"
 
 
-class Minio:
+class Provider:
     def __init__(self, binary: Path, fixture):
         self.gate = None
         self.directory = fixture.directory / "minio"
@@ -212,7 +216,7 @@ class Minio:
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
                 if self.child.poll() is not None:
-                    raise AssertionError("disposable MinIO exited during startup")
+                    raise AssertionError("disposable S3 provider exited during startup")
                 try:
                     self.client.list_buckets()
                     break
@@ -222,7 +226,7 @@ class Minio:
                     self.startup_error = type(error).__name__
                     time.sleep(0.1)
             else:
-                raise AssertionError("disposable MinIO did not become ready")
+                raise AssertionError("disposable S3 provider did not become ready")
             self.bucket = "hosted-presign-" + uuid.uuid4().hex
             self.client.create_bucket(Bucket=self.bucket)
             self.client.put_bucket_versioning(Bucket=self.bucket, VersioningConfiguration={"Status": "Enabled"})
@@ -285,6 +289,18 @@ def tool(fixture, token, name, arguments, *, error=None):
     return value
 
 
+def assert_signed_header_refusal(response, label):
+    status, _, rejection = response
+    try:
+        code = ElementTree.fromstring(rejection).findtext("Code")
+    except ElementTree.ParseError:
+        code = None
+    # The pinned provider's ErrUnsignedHeaders is specifically HTTP400 with
+    # AccessDenied. Do not accept an unrelated failure or print bearer material.
+    assert status == 400 and code == "AccessDenied", (
+        f"{label} did not produce the provider's signed-header refusal (HTTP {status})")
+
+
 def wait_until(action, message, timeout=10):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -331,7 +347,7 @@ def exercise(args, report):
         minio = service = None
         issued_urls = []
         try:
-            minio = Minio(args.minio, fixture)
+            minio = Provider(args.provider_binary, fixture)
             config = make_config(fixture, minio, directory)
             service = process.Service(args, fixture, config, directory)
             service.start()
@@ -366,15 +382,15 @@ def exercise(args, report):
             except ClientError as error:
                 assert error.response["ResponseMetadata"]["HTTPStatusCode"] == 412
             else:
-                raise AssertionError("MinIO ignored create-only precondition")
+                raise AssertionError("provider ignored create-only precondition")
             try:
                 minio.client.put_object(Bucket=minio.bucket, Key=control + "-checksum", Body=b"bad",
                                         ChecksumSHA256=base64.b64encode(hashlib.sha256(b"good").digest()).decode())
             except ClientError as error:
                 assert error.response["ResponseMetadata"]["HTTPStatusCode"] == 400
             else:
-                raise AssertionError("MinIO ignored SHA-256 checksum")
-            report.append("real MinIO: atomic If-None-Match and SHA-256 negative controls over private-CA TLS")
+                raise AssertionError("provider ignored SHA-256 checksum")
+            report.append("real Silo: atomic If-None-Match and SHA-256 negative controls over private-CA TLS")
 
             payload = b"<html><script>never render this inline</script></html>\x00\xff"
             path = root + "/active.html"
@@ -494,7 +510,31 @@ def exercise(args, report):
                 assert minio.head(path) is None, variant + " published destination bytes"
                 call("abort_upload", {"id": grant["upload_id"]})
                 assert minio.request("PUT", grant["url"], data, grant["headers"])[0] in (403, 412)
-            report.append("PUT: signature rejects changed path/length/checksum headers and missing signed headers, provider rejects corrupt bytes, abort seals unused capability")
+
+            # These extra headers must be rejected by the actual provider, not
+            # by the forwarding fixture. Old upstream MinIO could reinterpret
+            # a signed PUT as CopyObject and read a source outside caller grants.
+            private_key = "provider-private/" + uuid.uuid4().hex
+            private_bytes = b"private source outside the caller's artifact grants"
+            private_version = minio.client.put_object(Bucket=minio.bucket, Key=private_key,
+                                                       Body=private_bytes)["VersionId"]
+            private_url = minio.endpoint + "/" + minio.bucket + "/" + private_key
+            assert minio.request("GET", private_url)[0] == 403, "control source was not private"
+            for name, value in (("x-amz-copy-source", "/" + minio.bucket + "/" + private_key),
+                                ("x-amz-meta-qualification", "unsigned-metadata"),
+                                ("x-amz-tagging", "qualification=unsigned")):
+                path, grant, stage_key = create_upload("unsigned-header", data)
+                headers = {**grant["headers"], name: value}
+                assert_signed_header_refusal(minio.request("PUT", grant["url"], data, headers), name)
+                versions = minio.client.list_object_versions(Bucket=minio.bucket, Prefix=stage_key)
+                assert not versions.get("Versions") and not versions.get("DeleteMarkers"), (
+                    "unsigned header created a private stage version")
+                assert minio.head(path) is None, "unsigned header published destination bytes"
+                source = minio.client.get_object(Bucket=minio.bucket, Key=private_key)
+                with contextlib.closing(source["Body"]):
+                    assert source["VersionId"] == private_version and source["Body"].read() == private_bytes
+                call("abort_upload", {"id": grant["upload_id"]})
+            report.append("PUT: signed field tampering, missing headers, corrupt bodies and unsigned copy-source/metadata/tagging are refused, source and destination stay unchanged, abort seals capability")
 
             path, grant, _ = create_upload("destination-race", data)
             assert minio.request("PUT", grant["url"], data, grant["headers"])[0] == 200
@@ -568,7 +608,7 @@ def exercise(args, report):
             conditional = call("create_download", {"path": path, "mode": "presigned_headers"})
             assert conditional["headers"]["if-match"]
             assert minio.request("GET", conditional["url"], headers=conditional["headers"])[2] == b"etag-original"
-            assert minio.request("GET", conditional["url"])[0] == 403
+            assert_signed_header_refusal(minio.request("GET", conditional["url"]), "missing If-Match")
             minio.client.put_object(Bucket=minio.bucket, Key=path.removeprefix("/Artifacts/"), Body=b"etag-replacement")
             assert minio.request("GET", conditional["url"], headers=conditional["headers"])[0] == 412
             report.append("ETag: null versions never become URL-only capabilities, browser fallback remains proxy, required If-Match is signed and changed objects fail")
@@ -588,7 +628,7 @@ def exercise(args, report):
             assert not minio.gate.errors, "provider forwarding fixture reported transport failures"
             report.append("audit: verified principal attribution retained, URLs/signatures/OAuth/S3 secrets excluded")
         except BaseException:
-            # Do not dump response objects or MinIO logs containing capabilities.
+            # Do not dump response objects or provider logs containing capabilities.
             if service and service.log.exists():
                 for line in service.log.read_text(errors="replace").splitlines()[-20:]:
                     if not line.startswith("{") and "http" not in line and "token" not in line.lower():
@@ -605,16 +645,18 @@ def exercise(args, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument("--minio", required=True, type=Path)
+    parser.add_argument("--provider-binary", required=True, type=Path)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     args.image = None
-    with args.minio.open("rb") as binary:
-        assert hashlib.file_digest(binary, "sha256").hexdigest() == MINIO_SHA256, "MinIO checksum differs from pinned release"
+    with args.provider_binary.open("rb") as binary:
+        assert hashlib.file_digest(binary, "sha256").hexdigest() == PROVIDER_SHA256, "provider checksum differs from pinned release"
     report = Evidence()
     exercise(args, report)
-    evidence = {"target": "production-binary", "provider": "MinIO", "provider_release": MINIO_RELEASE,
-                "provider_sha256": MINIO_SHA256, "tls": "private-ca-verified", "passed": report,
+    evidence = {"target": "production-binary", "provider": "Silo", "provider_repository": "pgsty/silo",
+                "provider_release": PROVIDER_RELEASE, "provider_source_commit": PROVIDER_SOURCE,
+                "provider_release_archive_sha256": PROVIDER_ARCHIVE_SHA256,
+                "provider_sha256": PROVIDER_SHA256, "tls": "private-ca-verified", "passed": report,
                 "external_cloud_credentials": False}
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

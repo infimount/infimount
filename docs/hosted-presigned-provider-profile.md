@@ -35,16 +35,32 @@ the token, transfer and applicable retention deadlines. Signing output is checke
 against its absolute deadline to avoid extending authority across a clock-second
 boundary.
 
-The repository's real-provider qualification uses the official MinIO
-`RELEASE.2025-09-07T16-13-09Z` executable, pinned to SHA-256
-`7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f`.
-It is a disposable test fixture bound to loopback, not a recommended production
-server version. Passing this gate establishes evidence for this exact tested
-profile. It does not establish live AWS compatibility, every MinIO release, a
-distributed object-store failure mode, or the operator's production deployment.
-Run the same negative controls against the intended deployment before asserting
-qualification there. Moto remains useful for state-machine testing but does not
-establish SigV4, signed-header, expiry or checksum enforcement.
+The repository's real-provider qualification uses the maintained MinIO fork
+[Silo `RELEASE.2026-11-12T00-00-00Z`](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-11-12T00-00-00Z),
+from source commit `44e848fedf8cec3d8c0da4b1aa8422390a2b7a8b`.
+CI verifies the Linux amd64 release archive's SHA-256
+`378adce81515d31d48d8ac9b79effc62980e964c470fb06cc3ee8984786c2f4d`
+and the extracted executable's SHA-256
+`6d1a049d7d0ba547d9ab9901718e3d3adb6013268a03b39337a70b03e99d9714`.
+The harness independently checks that executable digest before starting it.
+
+Old upstream MinIO releases are **not qualified for presigned uploads**. They
+accept unsigned extra `x-amz-*` headers, which can change a PUT into CopyObject
+and expand the capability beyond the signed operation. The Silo profile includes
+the provider-side fix. The harness requires the actual provider to reject
+unsigned copy-source, metadata and tagging headers, preserving the private
+source and creating neither a stage version nor a published destination. Its
+forwarding fixture does not enforce these checks for the provider. See the
+[upstream defect advisory](https://github.com/chainguard-forks/minio/security/advisories/GHSA-48rv-pgqh-mhjg)
+and [Silo security fixes](https://silo.pgsty.com/about/security-advisories/).
+
+This is a disposable loopback qualification profile. Passing it does not
+establish live AWS compatibility, other provider releases, distributed
+object-store failure behavior or the operator's production deployment. Run the
+same negative controls against the intended deployment before asserting
+qualification there. Providers that cannot meet them must keep proxy uploads.
+Moto remains useful for state-machine testing but does not establish SigV4,
+signed-header, expiry or checksum enforcement.
 
 ## Download contracts
 
@@ -128,7 +144,7 @@ for the ordinary expiry sweep to remove.
 Published object retention records the exact version, denies logical access at
 expiry, removes that version and releases committed quota only after deletion
 is confirmed. ETag-only deletion fails closed. This is deliberate because some
-S3-compatible providers, including the pinned MinIO fixture, ignore conditional
+S3-compatible providers, including older MinIO releases, ignore conditional
 DELETE headers. See the [MinIO conditional-delete issue](https://github.com/minio/minio/issues/21677).
 An unversioned bucket can still use authenticated proxy, explicit header-bound
 GETs, and shared quotas without service-managed retention.
@@ -154,13 +170,13 @@ binary or SDK.
 
 ## Reproducing the real-provider gate
 
-Supply the exact pinned MinIO executable and the built production service:
+Supply the exact pinned Silo executable and the built production service:
 
 ```bash
 cargo +1.94.0 build -p infimount_hosted --locked
 python scripts/qualify-hosted-presign.py \
   --binary target/debug/infimount-hosted \
-  --minio /tmp/infimount-minio-20250907 \
+  --provider-binary /tmp/infimount-silo-20261112 \
   --report presign-provider-acceptance.json
 ```
 

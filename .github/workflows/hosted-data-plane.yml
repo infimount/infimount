@@ -117,17 +117,22 @@ jobs:
             --output "$RUNNER_TEMP/keycloak-26.8.2.tar.gz"
           python scripts/qualify-hosted-keycloak.py --binary target/debug/infimount-hosted \
             --keycloak-archive "$RUNNER_TEMP/keycloak-26.8.2.tar.gz" --report hosted-keycloak-acceptance.json
-      - name: Qualify signed transfers against the pinned MinIO provider
+      - name: Qualify signed transfers against the pinned Silo provider
         run: |
           set -euo pipefail
           curl --fail --location --retry 3 --max-time 180 \
-            https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z \
-            --output "$RUNNER_TEMP/minio"
-          test "$(sha256sum "$RUNNER_TEMP/minio" | cut -d ' ' -f 1)" = \
-            7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f
-          chmod 755 "$RUNNER_TEMP/minio"
+            https://github.com/pgsty/silo/releases/download/RELEASE.2026-11-12T00-00-00Z/silo_20261112000000.0.0_linux_amd64.tar.gz \
+            --output "$RUNNER_TEMP/silo-provider.tar.gz"
+          test "$(sha256sum "$RUNNER_TEMP/silo-provider.tar.gz" | cut -d ' ' -f 1)" = \
+            378adce81515d31d48d8ac9b79effc62980e964c470fb06cc3ee8984786c2f4d
+          mkdir -p "$RUNNER_TEMP/silo-provider"
+          tar --extract --gzip --file "$RUNNER_TEMP/silo-provider.tar.gz" \
+            --directory "$RUNNER_TEMP/silo-provider" --no-same-owner --no-same-permissions silo
+          test "$(sha256sum "$RUNNER_TEMP/silo-provider/silo" | cut -d ' ' -f 1)" = \
+            6d1a049d7d0ba547d9ab9901718e3d3adb6013268a03b39337a70b03e99d9714
+          chmod 755 "$RUNNER_TEMP/silo-provider/silo"
           python scripts/qualify-hosted-presign.py --binary target/debug/infimount-hosted \
-            --minio "$RUNNER_TEMP/minio" --report hosted-presign-acceptance.json
+            --provider-binary "$RUNNER_TEMP/silo-provider/silo" --report hosted-presign-acceptance.json
       - name: Verify private deployment generation
         run: python scripts/test-render-hosted-private-deployment.py
       - uses: actions/upload-artifact@v6
