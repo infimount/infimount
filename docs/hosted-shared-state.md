@@ -17,10 +17,23 @@ multi-replica support remains deferred until those guarantees are implemented
 and tested. The private deployment renderer enforces one replica and `Recreate`.
 
 `state.mode: "shared_filesystem"` requires a dedicated, existing, canonical
-absolute directory owned by the service UID, with mode 0700. Filesystem advisory
-locks, atomic rename and file and directory fsync must work correctly. All
-processes in a qualification test must mount the same directory. Independent
-volumes, object-store FUSE and an unqualified shared mount do not meet this contract.
+absolute directory owned by the service UID, with mode 0700. Use a local Linux
+filesystem on node-local storage or a block volume attached to one node. A
+CSI-provisioned block volume can meet this contract when it is formatted and
+mounted as a local filesystem. Atomic rename and durable file and directory
+fsync must work correctly.
+
+State and staging files require open-file-description advisory locking: separate
+opens of the same file must contend even within one process, and duplicated
+descriptors must retain the lock until the original and all duplicates close.
+Closing a separately opened descriptor must not release that lock. These are the native
+Linux [`flock` semantics](https://man7.org/linux/man-pages/man2/flock.2.html)
+relied on by `File::try_lock` and detached I/O workers. Generic POSIX compliance
+or a PVC access mode alone does not establish these guarantees. NFS, SMB/CIFS
+and object-store FUSE mounts remain unqualified for state and staging, even
+with one replica. Do not infer support from a successful lock call alone.
+
+All processes in a qualification test must mount the same directory.
 Shared mode supports S3 artifact storage. Local artifact storage retains the
 existing single-process mode when state is omitted or disabled.
 

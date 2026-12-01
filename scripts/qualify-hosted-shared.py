@@ -725,6 +725,80 @@ def crash_recovery(cluster, report):
     report.append("SIGKILL after backend publication reconciles one object, receipt and event without releasing uncertain quota")
 
 
+def denied_transfer_audit(args, module, report):
+    with tempfile.TemporaryDirectory(prefix="infimount-shared-denied-audit-") as temporary:
+        cluster = Cluster(args, Path(temporary), module)
+        try:
+            cluster.start()
+            content = b"denied-transfer-content-never-log"
+            path = TENANT_PATH + "audit-denials/private-object.bin"
+            attribution = "owned-denied-transfer"
+            grant = cluster.upload("a", "audit-denials/private-object.bin", content, attribution)
+            read_only = cluster.fixture.token(
+                "platform-service", tenant_id="platform", client_id="platform-gateway",
+                scope="infimount:read", exp=int(time.time()) + 1800,
+            )
+            endpoint = cluster.endpoints["a"]
+            status, _, body = endpoint.request("PUT", grant["url"], read_only, content)
+            assert status == 403 and json.loads(body) == {"error": "forbidden"}
+            status, _, body = endpoint.request("PUT", grant["url"], cluster.peer_token, content)
+            assert status == 404 and json.loads(body) == {"error": "not_found"}
+            assert cluster.tool("a", "complete_upload", {"id": grant["upload_id"]}, error=True) \
+                == {"error": "conflict"}, "completion before PUT changed its error contract"
+
+            stage = cluster.state / "staging" / grant["upload_id"]
+            with stage.open("a+b") as held:
+                stage.chmod(0o600)
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                status, _, body = endpoint.request("PUT", grant["url"], cluster.token, content)
+                assert status == 409 and json.loads(body) == {"error": "conflict"}
+            cluster.put("a", grant, content)
+            with stage.open("r+b") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert cluster.tool("a", "complete_upload", {"id": grant["upload_id"]}, error=True) \
+                    == {"error": "conflict"}, "busy completion did not return its bounded conflict"
+
+            # MCP rejects missing create scope before transfer lookup. Its
+            # outer audit must not inherit a grant's attribution at that point.
+            assert endpoint.tool(read_only, "complete_upload", {"id": grant["upload_id"]}, error=True) \
+                == {"error": "forbidden"}
+            assert endpoint.tool(cluster.peer_token, "complete_upload", {"id": grant["upload_id"]}, error=True) \
+                == {"error": "not_found"}
+            validate_receipt(cluster.complete("a", grant), content)
+            cluster.stop()
+
+            logs = "\n".join(service.log.read_text() for service in cluster.services.values())
+            audit = [json.loads(row["fields"]["event"]) for line in logs.splitlines() if line.strip()
+                     if (row := json.loads(line)).get("target") == "infimount_hosted::audit"]
+            path_hash = module.sha(path.encode())
+            for operation, errors in (("artifact_upload", ["forbidden", "conflict"]),
+                                      ("artifact_commit", ["conflict", "conflict"])):
+                rows = [row for row in audit if row["operation"] == operation]
+                assert len(rows) == len(errors) + 1, \
+                    "an owned transfer attempt missed its audit or emitted duplicate events while waiting"
+                assert [row["error_code"] for row in rows] == errors + [None], \
+                    "denied transfer audit replaced the actual error with a cancellation fallback"
+                for row in rows:
+                    assert row["issuer"] == cluster.config["auth"]["issuer"]
+                    assert row["subject"] == "platform-service" and row["tenant"] == "platform"
+                    assert row["client_id"] == "platform-gateway" and row["acting_for"] == attribution
+                    assert row["path_sha256"] == path_hash
+                    expected = ("allowed", len(content)) if row["error_code"] is None else ("denied", 0)
+                    assert (row["decision"], row["bytes"]) == expected
+            unowned = [row for row in audit if row["operation"] == "complete_upload"
+                       and row["error_code"] in ("forbidden", "not_found")]
+            assert len(unowned) == 2
+            assert all(row["acting_for"] is None and row["path_sha256"] is None
+                       and row["decision"] == "denied" and row["bytes"] == 0 for row in unowned), \
+                "a scope or ownership denial inherited private transfer metadata"
+            for secret in (cluster.token, cluster.peer_token, read_only, cluster.webhook.secret,
+                           module.S3_SECRET, grant["upload_id"], path, content.decode()):
+                assert secret not in logs, "denied transfer audit disclosed private request data"
+            report.append("owned denied uploads and completions emit exactly one correctly classified, attributed audit event, while scope and ownership denials disclose no transfer metadata")
+        finally:
+            cluster.close()
+
+
 def audit_policy_restart(args, module, report):
     with tempfile.TemporaryDirectory(prefix="infimount-shared-audit-policy-") as temporary:
         cluster = Cluster(args, Path(temporary), module, limits={"max_grants_per_principal": 8})
@@ -1193,7 +1267,7 @@ def main():
     print("PASS " + report[-1], flush=True)
     stalled_maintenance(args, module, report)
     print("PASS " + report[-1], flush=True)
-    for scenario in (slow_upload_isolation, stalled_transfer_reads, audit_policy_restart):
+    for scenario in (slow_upload_isolation, stalled_transfer_reads, denied_transfer_audit, audit_policy_restart):
         scenario(args, module, report)
         print("PASS " + report[-1], flush=True)
     evidence = {"target": "two production-binary processes", "passed": report,

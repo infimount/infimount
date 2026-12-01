@@ -17,7 +17,7 @@ configuration with the production executable before writing them.
 | Registry access | An existing namespace image-pull Secret, and registry CA trust configured on cluster nodes |
 | Ingress | Namespace and pod labels for the gateway or TLS ingress that may reach port 8080 |
 | Egress | Exact dependency hostnames mapped to operator-verified RFC1918 or IPv6 ULA CIDRs |
-| Durable state | For `shared_filesystem` mode, a persistent POSIX PVC and `state.root: "/data/state"`, used by one replica |
+| Durable state | For `shared_filesystem` mode, a persistent PVC with a local Linux filesystem and `state.root: "/data/state"`, used by one replica |
 
 Use the digest from the qualified mirrored artifact. Do not substitute a tag or
 invent a digest. Kubernetes image digests identify fixed image content, while
@@ -83,8 +83,18 @@ the coordinated migration described by the shared-state contract.
 
 ## Shared volume and replica behavior
 
-The PVC must provide working advisory locks, atomic rename and durable file and
-directory `fsync`. Object-store FUSE mounts do not establish those guarantees.
+Use a PVC backed by a local Linux filesystem on node-local storage or a block
+volume attached to one node. A CSI-provisioned block volume can satisfy this
+requirement. NFS, SMB/CIFS and object-store FUSE mounts are not qualified for
+state and staging, including with one replica. A `ReadWriteOnce` access mode
+does not identify the filesystem or prove its lock semantics.
+
+The filesystem must provide atomic rename, durable file and directory `fsync`,
+and the [open-file-description locking contract](hosted-shared-state.md#deployment-contract):
+independent opens contend within one process, duplicated descriptors keep a
+lock alive until the original and all duplicates close, and closing an
+independent descriptor does not release another open's lock. These properties protect
+staged bytes and their quota while canceled requests leave I/O workers running.
 Shared state provides restart recovery, quotas and retention on the supported
 single replica. It does not establish production high availability. The current
 implementation has no fencing against a writer that loses a network filesystem
