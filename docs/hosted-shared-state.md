@@ -50,8 +50,10 @@ The service fingerprints state-relevant storage, identity, grants, limits,
 delivery, quota and event configuration. A process with different policy fails
 startup. Changing those policies requires a coordinated, reviewed state migration
 and restart. Audit-only `audit.acting_for_clients` is excluded from this
-fingerprint. Changing its allowlist affects new attribution requests while
-previously accepted transfers retain their original attribution.
+fingerprint. Changing its allowlist affects new attribution assertions while
+previously accepted transfers retain their original attribution. Completion
+and abort may omit or exactly repeat that stored value after the change,
+subject to the current token scope and grant ownership checks.
 
 When upgrading an existing state directory from the earlier fingerprint format,
 first start the upgraded executable once with the **unchanged existing

@@ -287,18 +287,24 @@ impl ServerHandler for HostedMcpServer {
             .map(str::to_owned);
         let mut arguments = request.arguments.unwrap_or_default();
         let mut acting_for = None;
-        let result = match self
-            .storage
-            .config()
-            .audit
-            .extract(&principal, &mut arguments)
-        {
+        let grant_bound = matches!(request.name.as_ref(), "complete_upload" | "abort_upload");
+        let attribution = if grant_bound {
+            // Repeating immutable issuance metadata is not a new assertion.
+            // Dispatch still checks scope, ownership and the exact stored value.
+            ActingFor::extract_requested(&mut arguments)
+        } else {
+            self.storage
+                .config()
+                .audit
+                .extract(&principal, &mut arguments)
+        };
+        let result = match attribution {
             Ok(attribution) => {
                 // Grant-bound calls may carry a replacement assertion. Do not
                 // emit it even if scope, argument decoding or request lifetime
                 // fails before lookup. Only an owned grant supplies their audit
                 // attribution, including an invalid replacement attempt.
-                if !matches!(request.name.as_ref(), "complete_upload" | "abort_upload") {
+                if !grant_bound {
                     acting_for = attribution.clone();
                 }
                 lifetime

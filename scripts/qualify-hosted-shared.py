@@ -809,6 +809,7 @@ def audit_policy_restart(args, module, report):
             cluster.put("b", ready, content)
             aborting = cluster.upload("b", "audit/abort.bin", b"abort", "audit-abort")
             cluster.put("a", aborting, b"abort")
+            inherited_abort = cluster.upload("a", "audit/abort-inherited.bin", b"abort", "audit-abort-inherited")
             cluster.write("a", "audit/download.bin", content)
             download = cluster.tool("b", "create_download", {
                 "path": TENANT_PATH + "audit/download.bin", "mode": "proxy", "acting_for": "audit-download",
@@ -838,31 +839,72 @@ def audit_policy_restart(args, module, report):
                 service.config["audit"]["acting_for_clients"] = []
             cluster.start()
             assert cluster.manifest()["fingerprint"] == fingerprint, "audit-only change altered stored authority"
+            validate_receipt(cluster.tool("b", "complete_upload", {
+                "id": ready["upload_id"], "acting_for": "audit-ready",
+            }), content)
             validate_receipt(cluster.complete("b", ready), content)
-            assert cluster.tool("a", "abort_upload", {"id": aborting["upload_id"]})["state"] == "aborted"
+            rejected = "new-attribution-after-removal"
+            read_only = cluster.fixture.token(
+                "platform-service", tenant_id="platform", client_id="platform-gateway",
+                scope="infimount:read", exp=int(time.time()) + 1800,
+            )
+            for operation, grant, attribution in (
+                ("complete_upload", ready, "audit-ready"),
+                ("abort_upload", aborting, "audit-abort"),
+            ):
+                arguments = {"id": grant["upload_id"], "acting_for": attribution}
+                assert cluster.endpoints["b"].tool(cluster.peer_token, operation, arguments, error=True) \
+                    == {"error": "not_found"}, "repeated attribution bypassed grant ownership"
+                assert cluster.endpoints["a"].tool(read_only, operation, arguments, error=True) \
+                    == {"error": "forbidden"}, "repeated attribution bypassed current scopes"
+                assert cluster.tool("a", operation, {**arguments, "acting_for": rejected}, error=True) \
+                    == {"error": "invalid_request"}, "allowlist removal allowed relabeling an owned grant"
+                assert cluster.tool("a", operation, {**arguments, "acting_for": None}, error=True) \
+                    == {"error": "invalid_request"}, "lifecycle attribution skipped syntax validation"
+            assert cluster.tool("a", "abort_upload", {
+                "id": aborting["upload_id"], "acting_for": "audit-abort",
+            })["state"] == "aborted"
+            assert cluster.tool("b", "abort_upload", {"id": inherited_abort["upload_id"]})["state"] == "aborted"
+            unattributed = cluster.upload("a", "audit/unattributed.bin", b"none")
+            for operation in ("complete_upload", "abort_upload"):
+                assert cluster.tool("b", operation, {
+                    "id": unattributed["upload_id"], "acting_for": rejected,
+                }, error=True) == {"error": "invalid_request"}, "lifecycle call added attribution to an unlabelled grant"
+            assert cluster.tool("a", "abort_upload", {"id": unattributed["upload_id"]})["state"] == "aborted"
             status, _, body = cluster.endpoints["a"].request("GET", download["url"], cluster.token)
             assert status == 200 and body == content
             eventually(lambda: recovering["upload_id"] in cluster.manifest()["receipts"],
                        "audit allowlist change blocked an accepted publication's background recovery", timeout=10)
-            validate_receipt(cluster.complete("a", recovering), content)
+            validate_receipt(cluster.tool("a", "complete_upload", {
+                "id": recovering["upload_id"], "acting_for": "audit-recovery",
+            }), content)
             assert cluster.read_backend("tenants/audit/recovery.bin") == content
             assert cluster.read_backend("tenants/audit/ready.bin") == content
-            rejected = "new-attribution-after-removal"
             assert cluster.tool("b", "stat_path", {
                 "path": TENANT_PATH + "audit/ready.bin", "acting_for": rejected,
             }, error=True) == {"error": "forbidden"}
+            assert cluster.tool("b", "create_upload", {
+                "path": TENANT_PATH + "audit/new-assertion.bin", "size": 1,
+                "sha256": module.sha(b"x"), "mode": "proxy", "acting_for": rejected,
+            }, error=True) == {"error": "forbidden"}, "a lifecycle repeat exception admitted a new assertion"
             cluster.stop()
             logs = "\n".join(service.log.read_text() for service in cluster.services.values())
             audit = [json.loads(row["fields"]["event"]) for line in logs.splitlines() if line.strip()
                      if (row := json.loads(line)).get("target") == "infimount_hosted::audit"]
             for operation, attribution in (("artifact_commit", "audit-ready"), ("artifact_abort", "audit-abort"),
+                                           ("artifact_abort", "audit-abort-inherited"),
                                            ("artifact_download", "audit-download"), ("artifact_recovery", "audit-recovery")):
                 assert any(row["operation"] == operation and row["acting_for"] == attribution
                            and row["decision"] == "allowed" for row in audit), \
                     f"stored attribution was lost from {operation} after policy change"
-            for secret in (cluster.token, cluster.peer_token, cluster.webhook.secret, module.S3_SECRET, rejected):
+            denied_lifecycle = [row for row in audit if row["operation"] in ("complete_upload", "abort_upload")
+                                and row["error_code"] in ("forbidden", "not_found")]
+            assert len(denied_lifecycle) == 4
+            assert all(row["acting_for"] is None and row["path_sha256"] is None
+                       for row in denied_lifecycle), "an unowned or out-of-scope repeat disclosed stored attribution"
+            for secret in (cluster.token, cluster.peer_token, read_only, cluster.webhook.secret, module.S3_SECRET, rejected):
                 assert secret not in logs, "audit policy regression fixture leaked rejected input or a credential"
-            report.append("removing the audit allowlist across restart preserves inherited completion, abort, download and accepted-intent recovery attribution while rejecting new assertions")
+            report.append("removing the audit allowlist across restart preserves inherited or exactly repeated lifecycle attribution, download and accepted-intent recovery, while rejecting new assertions, relabeling, wrong owners and missing scopes")
         finally:
             cluster.close()
 

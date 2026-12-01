@@ -223,9 +223,11 @@ run reference, add the following section to a complete trusted configuration:
 All four fields must match the verified token identity exactly. The issuer must
 also match `auth.issuer`. This list does not add a storage grant or accept a
 different token profile. Omitted `audit`, or an empty `acting_for_clients` list,
-disables attribution. Duplicate entries, invalid identities and more than 1,024
-entries fail configuration validation. The 1 MiB total configuration bound still
-applies. Configuration changes take effect on process restart.
+disables new attribution assertions on grant issuance and ordinary tool calls.
+Previously accepted grant attribution remains immutable. Duplicate entries,
+invalid identities and more than 1,024 entries fail configuration validation.
+The 1 MiB total configuration bound still applies. Configuration changes take
+effect on process restart.
 
 Every hosted tool accepts optional `acting_for`, for example:
 
@@ -244,8 +246,10 @@ The value must contain 1–128 ASCII letters, digits, underscores or hyphens. It
 case-sensitive and is not trimmed or decoded. Use opaque references, never email
 addresses, names, credentials or URLs. Explicit `null`, wrong JSON types,
 whitespace, separators, percent escapes and overlong strings return
-`invalid_request`. A valid value from an unlisted identity returns `forbidden`.
-Rejected values are not echoed into errors or audit records.
+`invalid_request`. A new assertion from an unlisted identity returns `forbidden`.
+Repeating a stored value on completion or abort follows the owned-grant
+consistency check below. Rejected values are not echoed into errors or audit
+records.
 
 `acting_for` is a trusted platform assertion for audit correlation. It is not an
 independently authenticated end user and never affects scopes, configured grants,
@@ -260,8 +264,12 @@ Their authenticated PUT/GET and deferred streaming audit events recover it only
 after ownership verification. `complete_upload` and `abort_upload` may omit
 `acting_for` to inherit it, or repeat the same value. A different supplied value
 returns `invalid_request` without consuming the grant. A grant created without
-attribution cannot be relabeled at completion. Stored attribution is never
-exposed to another principal or returned as part of transfer responses.
+attribution cannot be relabeled at completion. Omission and exact repetition
+remain supported after the service identity is removed from the audit allowlist.
+Repeating the value checks consistency with the owned grant's immutable metadata
+and does not assert new attribution. Current token scopes and grant ownership
+are still required. Stored attribution is never exposed to another principal
+or returned as part of transfer responses.
 
 Structured operation audit events include `acting_for` beside the verified
 principal fields. It is `null` when absent or when authentication, transport or

@@ -38,9 +38,11 @@ systems. It is not necessary for this first useful increment.
   with `invalid_request` and are never copied into logs.
 - An operator allowlist pins the complete verified service identity: issuer,
   subject, tenant and client ID. Matching only an OAuth client ID is insufficient
-  because user-delegated tokens may share that client. Attribution is disabled
-  by default. A non-listed identity supplying it fails with `forbidden` before
-  storage operations.
+  because user-delegated tokens may share that client. New attribution assertions
+  on grant issuance and ordinary tool calls require this allowlist and are
+  disabled by default. A non-listed identity supplying a new assertion fails
+  with `forbidden` before storage operations. Repeating an owned grant's stored
+  attribution at completion or abort follows the consistency check below.
 - `acting_for` is a claim made by the trusted platform, not an independently
   authenticated end-user identity or delegated authority. It never changes
   token scopes, grants, path policy, cursor ownership, transfer ownership,
@@ -51,12 +53,14 @@ systems. It is not necessary for this first useful increment.
 - Upload and download grants retain their issuance attribution. Authenticated
   byte transfer and deferred stream audit events use that stored reference only
   after verifying grant ownership, including subsequent lifecycle failures.
-  Completion and abort may omit the argument
-  and inherit it, or repeat the same value. A different supplied value fails
-  with `invalid_request` before consuming or modifying the grant. An unattributed
-  grant cannot be relabeled at completion. Rejected replacement values never
-  appear in audit output. These are audit consistency checks, not additional
-  storage authority.
+  Completion and abort may omit the argument and inherit it, or repeat the same
+  value. Both forms remain supported after an audit allowlist change, subject
+  to the current token scope and grant ownership checks. A repeated value is
+  checked against the owned grant's immutable metadata, not admitted as a new
+  attribution assertion. A different supplied value fails with `invalid_request`
+  before consuming or modifying the grant. An unattributed grant cannot be
+  relabeled at completion. Rejected replacement values never appear in audit
+  output. These are audit consistency checks, not additional storage authority.
 - Choose H5(b): the platform/runtime owns mutable working files and any durable
   scratch or checkpoint store needed across runs. Infimount receives explicit,
   create-only, hash-verified publication of finished artifacts. This increment
@@ -88,8 +92,9 @@ validation, identical storage authorization and quota results for valid,
 allowlisted attribution, denied scopes and paths, confirmation-required policy
 and expired-token behavior. Exercise all
 advertised tool schemas, concurrent distinct attributions, upload completion
-and abort inheritance/mismatch, authenticated download redemption, replay and
-deferred stream cleanup. Rejected text, URLs, grants, credentials and raw paths
+and abort inheritance/mismatch, repetition of retained attribution after
+allowlist removal, authenticated download redemption, replay and deferred stream
+cleanup. Rejected text, URLs, grants, credentials and raw paths
 must not appear in audit output. The bounded telemetry schema stays unchanged.
 
 Qualify these cases in Rust tests and the existing production-process harness,
