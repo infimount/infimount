@@ -3,7 +3,7 @@
 //! The destination and credential belong to operator configuration, never to a
 //! request. An event ID is committed with the artifact receipt before delivery.
 //! Receivers deduplicate by that ID because a response lost after acceptance
-//! can cause another attempt. Failed events remain in the durable outbox.
+//! can cause another attempt. Terminal results remain in the outbox for 24 hours.
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -92,6 +92,14 @@ pub struct EventDispatcher {
     timeout: Duration,
     max_attempts: u32,
     retry_seconds: u64,
+    pending_acknowledgement: tokio::sync::Mutex<Option<EventAcknowledgement>>,
+}
+
+struct EventAcknowledgement {
+    event_id: String,
+    lease_id: String,
+    delivered: bool,
+    observed_at: u64,
 }
 
 impl EventDispatcher {
@@ -164,6 +172,7 @@ impl EventDispatcher {
             timeout,
             max_attempts,
             retry_seconds,
+            pending_acknowledgement: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -193,6 +202,16 @@ impl EventDispatcher {
     /// Deliver at most one event. A durable lease is recorded before network
     /// I/O, so another replica cannot concurrently send the same attempt.
     pub async fn dispatch_once(&self, now: u64) -> Result<bool> {
+        // Keep one known response until its result is durably recorded. Local
+        // lock contention must not consume another delivery attempt or turn a
+        // successful final attempt into an exhausted event. Process loss can
+        // still cause a replay, so receivers continue to deduplicate by ID.
+        let mut pending = self.pending_acknowledgement.lock().await;
+        if let Some(acknowledgement) = pending.as_ref() {
+            self.acknowledge(acknowledgement).await?;
+            *pending = None;
+            return Ok(true);
+        }
         let lease_id = Uuid::new_v4().to_string();
         let payload = {
             let mut transaction = self.state.lock().await?;
@@ -231,33 +250,57 @@ impl EventDispatcher {
             payload
         };
         let delivered = self.send(&payload).await;
+        let acknowledgement = pending.insert(EventAcknowledgement {
+            event_id: payload.event_id,
+            lease_id,
+            delivered,
+            observed_at: now,
+        });
+        self.acknowledge(acknowledgement).await?;
+        *pending = None;
+        Ok(true)
+    }
+
+    async fn acknowledge(&self, acknowledgement: &EventAcknowledgement) -> Result<()> {
         let mut transaction = self.state.lock().await?;
-        let event = transaction
+        let Some(event) = transaction
             .document
             .events
-            .get_mut(&payload.event_id)
-            .ok_or(HostedError::Unavailable)?;
-        // An old timed-out worker cannot acknowledge a newer replica's lease.
-        if event.lease_id.as_deref() != Some(&lease_id) {
-            return Ok(true);
+            .get_mut(&acknowledgement.event_id)
+        else {
+            // A terminal record can have aged out while persistence was down.
+            return Ok(());
+        };
+        if acknowledgement.delivered || event.delivered_at.is_some() {
+            // A positive acknowledgement proves delivery of this stable event,
+            // even if its lease expired before the state lock became available.
+            event
+                .delivered_at
+                .get_or_insert(acknowledgement.observed_at);
+            event.failed_at = None;
+            event.lease_id = None;
+            event.leased_until = 0;
+            return transaction.commit();
+        }
+        // A stale failure cannot consume or fail a newer replica's attempt.
+        if event.lease_id.as_deref() != Some(&acknowledgement.lease_id) {
+            return Ok(());
         }
         event.lease_id = None;
         event.leased_until = 0;
-        if delivered {
-            event.delivered_at = Some(now);
-        } else if event.attempts >= self.max_attempts {
-            event.failed_at = Some(now);
+        if event.attempts >= self.max_attempts {
+            event.failed_at = Some(acknowledgement.observed_at);
             tracing::warn!(operation = "publish_notification", event_id = %event.payload.event_id,
                 result = "exhausted", "notification attempts exhausted");
         } else {
             let multiplier = 1_u64
                 .checked_shl(event.attempts.saturating_sub(1))
                 .unwrap_or(u64::MAX);
-            event.next_attempt_at =
-                now.saturating_add(self.retry_seconds.saturating_mul(multiplier).min(300));
+            event.next_attempt_at = acknowledgement
+                .observed_at
+                .saturating_add(self.retry_seconds.saturating_mul(multiplier).min(300));
         }
-        transaction.commit()?;
-        Ok(true)
+        transaction.commit()
     }
 
     async fn send(&self, payload: &PublishEvent) -> bool {
@@ -451,7 +494,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redirect_is_not_followed_and_exhaustion_survives_restart_and_pruning() {
+    async fn successful_final_attempt_survives_acknowledgement_lock_contention() {
+        let (_root, state, event_id) = published().await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(tokio::sync::Mutex::new(
+            None::<crate::state::StateTransaction>,
+        ));
+        let count_for_route = count.clone();
+        let held_for_route = held.clone();
+        let state_for_route = state.clone();
+        let route = Router::new().route(
+            "/hook",
+            post(move || {
+                let count = count_for_route.clone();
+                let held = held_for_route.clone();
+                let state = state_for_route.clone();
+                async move {
+                    count.fetch_add(1, Ordering::AcqRel);
+                    // Return a real successful response while another operation
+                    // prevents the dispatcher from recording it for five seconds.
+                    *held.lock().await = Some(state.lock().await.unwrap());
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint =
+            url::Url::parse(&format!("http://{}/hook", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, route).await.unwrap();
+        });
+        let worker = dispatcher(state.clone(), endpoint.clone(), 1);
+        assert_eq!(
+            worker.dispatch_once(100).await,
+            Err(HostedError::Unavailable)
+        );
+        drop(held.lock().await.take());
+        let other = dispatcher(state.clone(), endpoint, 1);
+        // Another worker may have classified the expired final lease before
+        // the original worker can persist its known successful response.
+        assert!(!other.dispatch_once(1000).await.unwrap());
+        assert!(worker.dispatch_once(1001).await.unwrap());
+        assert!(!other.dispatch_once(1002).await.unwrap());
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        let transaction = state.lock().await.unwrap();
+        let event = &transaction.document.events[&event_id];
+        assert_eq!(event.attempts, 1);
+        assert_eq!(event.delivered_at, Some(100));
+        assert_eq!(event.failed_at, None);
+        assert_eq!(event.lease_id, None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_failure_cannot_fail_a_new_delivery_attempt() {
+        let (_root, state, event_id) = published().await;
+        let old_lease = Uuid::new_v4().to_string();
+        let new_lease = Uuid::new_v4().to_string();
+        {
+            let mut transaction = state.lock().await.unwrap();
+            let event = transaction.document.events.get_mut(&event_id).unwrap();
+            event.attempts = 2;
+            event.lease_id = Some(new_lease.clone());
+            event.leased_until = 200;
+            transaction.commit().unwrap();
+        }
+        let worker = dispatcher(
+            state.clone(),
+            url::Url::parse("http://127.0.0.1/hook").unwrap(),
+            2,
+        );
+        worker
+            .acknowledge(&EventAcknowledgement {
+                event_id: event_id.clone(),
+                lease_id: old_lease,
+                delivered: false,
+                observed_at: 100,
+            })
+            .await
+            .unwrap();
+        let transaction = state.lock().await.unwrap();
+        let event = &transaction.document.events[&event_id];
+        assert_eq!(event.lease_id.as_deref(), Some(new_lease.as_str()));
+        assert_eq!(event.leased_until, 200);
+        assert_eq!(event.failed_at, None);
+    }
+
+    #[tokio::test]
+    async fn redirect_is_not_followed_and_terminal_failures_age_out_after_restart() {
         let (_root, state, event_id) = published().await;
         let forwarded = Arc::new(AtomicUsize::new(0));
         let captured = forwarded.clone();
@@ -484,8 +614,10 @@ mod tests {
         assert_eq!(forwarded.load(Ordering::Acquire), 0);
         let mut transaction = state.lock().await.unwrap();
         assert_eq!(transaction.document.events[&event_id].failed_at, Some(101));
-        transaction.prune(1_000_000);
+        transaction.prune(86_500);
         assert!(transaction.document.events.contains_key(&event_id));
+        transaction.prune(86_501);
+        assert!(!transaction.document.events.contains_key(&event_id));
         transaction.commit().unwrap();
         server.abort();
     }

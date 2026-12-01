@@ -311,11 +311,21 @@ impl StoragePlane {
         };
         // Listen addresses and mounted secret paths may differ between pods.
         // Authority, storage endpoints, accounting and delivery policy may not.
-        let policy = json!({"public_url":self.config.public_url,"auth":self.config.auth,
+        let mut policy = json!({"public_url":self.config.public_url,"auth":self.config.auth,
             "storages":self.config.storages.iter().map(|s| &s.record).collect::<Vec<_>>(),
             "grants":self.config.grants,"limits":self.config.limits,"audit":self.config.audit,
             "quotas":self.config.state.quotas(),"retention":self.config.state.retention(),
             "delivery":self.config.delivery,"events":self.config.events});
+        let legacy_fingerprint = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&policy).map_err(|_| HostedError::Internal)?)
+        );
+        // Attribution is validated when first accepted, not a source of storage
+        // authority. Changing its allowlist must not strand persisted transfers.
+        policy
+            .as_object_mut()
+            .ok_or(HostedError::Internal)?
+            .remove("audit");
         let fingerprint = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&policy).map_err(|_| HostedError::Internal)?)
@@ -323,9 +333,16 @@ impl StoragePlane {
         let mut tx = shared.lock().await?;
         if tx.document.initialized {
             if tx.document.fingerprint != fingerprint {
-                return Err(HostedError::Config(
-                    "shared state policy differs between replicas",
-                ));
+                // Upgrade old state only with the exact old configuration.
+                // A digest cannot prove that only audit changed, so the first
+                // upgraded startup must precede any policy edits.
+                if tx.document.fingerprint != legacy_fingerprint {
+                    return Err(HostedError::Config(
+                        "shared state policy differs between replicas",
+                    ));
+                }
+                tx.document.fingerprint = fingerprint;
+                tx.commit()?;
             }
             let key = self
                 .shared_cursor_key
@@ -1177,22 +1194,34 @@ impl StoragePlane {
     /// prior sweep, so cleanup cannot depend only on live transfer records.
     pub(crate) async fn sweep_presigned_staging(&self, now_epoch: u64) -> Result<u64> {
         let mut deleted = 0;
+        let mut first_error = None;
         for storage in self.storages.values() {
             let Backend::Remote(operator) = &storage.backend else {
                 continue;
             };
-            let mut entries = operator
+            let mut entries = match operator
                 .lister_with(crate::presign::STAGING_PREFIX)
                 .recursive(true)
                 .versions(true)
                 .deleted(true)
                 .limit(256)
                 .await
-                .map_err(map_storage)?;
+            {
+                Ok(entries) => entries,
+                Err(error) => {
+                    first_error.get_or_insert(map_storage(error));
+                    continue;
+                }
+            };
             let mut scanned = 0;
             while scanned < 4096 {
-                let Some(entry) = entries.try_next().await.map_err(map_storage)? else {
-                    break;
+                let entry = match entries.try_next().await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(error) => {
+                        first_error.get_or_insert(map_storage(error));
+                        break;
+                    }
                 };
                 scanned += 1;
                 if entry.metadata().is_dir() {
@@ -1210,11 +1239,17 @@ impl StoragePlane {
                 if let Some(version) = entry.metadata().version() {
                     request = request.version(version);
                 }
-                request.await.map_err(map_storage)?;
-                deleted += 1;
+                match request.await {
+                    Ok(()) => deleted += 1,
+                    Err(error) => {
+                        // A locked version or one unavailable object must not
+                        // strand other expired stages behind it on every pass.
+                        first_error.get_or_insert(map_storage(error));
+                    }
+                }
             }
         }
-        Ok(deleted)
+        first_error.map_or(Ok(deleted), Err)
     }
 
     /// Background accounting and retention use an operator-selected storage ID
@@ -1447,7 +1482,7 @@ impl StoragePlane {
     }
 
     /// Retry a durable, already accepted publication intent. The caller must
-    /// hold the shared transaction lock and retain the persisted Publishing
+    /// hold the per-transfer stage inode lock and retain the persisted Publishing
     /// reservation. This is not an alternate caller-visible authorization API.
     pub(crate) async fn publish_managed_intent(
         &self,
@@ -1539,6 +1574,190 @@ pub(crate) fn map_core(error: CoreError) -> HostedError {
 #[cfg(test)]
 mod presign_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shared_policy_upgrades_exact_legacy_state_before_allowing_audit_only_changes() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config: HostedConfig = serde_json::from_str(include_str!(
+            "../../../deploy/hosted/example-shared-s3.json"
+        ))
+        .unwrap();
+        let crate::state::StateConfig::SharedFilesystem { root, .. } = &mut config.state else {
+            panic!("fixture must use durable state");
+        };
+        *root = directory.path().to_owned();
+        let shared = crate::state::SharedState::open(&config.state)
+            .unwrap()
+            .unwrap();
+        // Reproduce the exact original fingerprint, including audit metadata.
+        let legacy_policy = json!({"public_url":config.public_url,"auth":config.auth,
+            "storages":config.storages.iter().map(|s| &s.record).collect::<Vec<_>>(),
+            "grants":config.grants,"limits":config.limits,"audit":config.audit,
+            "quotas":config.state.quotas(),"retention":config.state.retention(),
+            "delivery":config.delivery,"events":config.events});
+        let legacy = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&legacy_policy).unwrap())
+        );
+        let original = {
+            let mut tx = shared.lock().await.unwrap();
+            tx.document.fingerprint = legacy.clone();
+            tx.document.initialized = true;
+            tx.commit().unwrap();
+            serde_json::to_value(&tx.document).unwrap()
+        };
+        let plane = |config: HostedConfig| StoragePlane {
+            config: Arc::new(config),
+            storages: HashMap::new(),
+            cursors: Mutex::new(HashMap::new()),
+            readiness_busy: Arc::new(AtomicBool::new(false)),
+            shared: Some(shared.clone()),
+            shared_healthy: AtomicBool::new(true),
+            shared_cursor_key: OnceLock::new(),
+        };
+        let mut audit_changed = config.clone();
+        audit_changed.audit.acting_for_clients.clear();
+        assert!(matches!(
+            plane(audit_changed.clone()).initialize_shared().await,
+            Err(HostedError::Config(_))
+        ));
+        assert_eq!(shared.lock().await.unwrap().document.fingerprint, legacy);
+
+        plane(config.clone()).initialize_shared().await.unwrap();
+        let mut upgraded = {
+            let tx = shared.lock().await.unwrap();
+            assert_ne!(tx.document.fingerprint, legacy);
+            serde_json::to_value(&tx.document).unwrap()
+        };
+        // Migration commits one new generation and changes only the fingerprint,
+        // preserving the cursor key and every accounting/recovery field.
+        assert_eq!(
+            upgraded["generation"].as_u64().unwrap(),
+            original["generation"].as_u64().unwrap() + 1
+        );
+        upgraded["fingerprint"] = json!(legacy);
+        upgraded["generation"] = original["generation"].clone();
+        assert_eq!(upgraded, original);
+        plane(audit_changed.clone())
+            .initialize_shared()
+            .await
+            .unwrap();
+
+        let mut changed = vec![audit_changed.clone(); 4];
+        changed[0].auth.jwks_url.push_str("/different");
+        changed[1].grants[0].create = false;
+        changed[2].limits.transfer_bytes -= 1;
+        changed[3].storages[0].record.revision += 1;
+        for config in changed {
+            assert!(matches!(
+                plane(config).initialize_shared().await,
+                Err(HostedError::Config(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_sweep_continues_after_a_locked_version_and_preserves_live_keys() {
+        use axum::http::{Method, StatusCode, Uri};
+
+        let expired = crate::presign::staging_key(1, &Uuid::new_v4().to_string()).unwrap();
+        let other_expired = crate::presign::staging_key(2, &Uuid::new_v4().to_string()).unwrap();
+        let live = crate::presign::staging_key(200, &Uuid::new_v4().to_string()).unwrap();
+        let listing = format!(
+            r#"<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Name>staging-fixture</Name><IsTruncated>false</IsTruncated>
+<Version><Key>{expired}</Key><VersionId>locked-version</VersionId><IsLatest>true</IsLatest>
+<LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"locked"</ETag><Size>1</Size></Version>
+<Version><Key>{other_expired}</Key><VersionId>expired-version</VersionId><IsLatest>true</IsLatest>
+<LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"expired"</ETag><Size>1</Size></Version>
+<DeleteMarker><Key>{other_expired}</Key><VersionId>expired-marker</VersionId><IsLatest>false</IsLatest>
+<LastModified>2026-01-01T00:00:00Z</LastModified></DeleteMarker>
+<Version><Key>{live}</Key><VersionId>live-version</VersionId><IsLatest>true</IsLatest>
+<LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"live"</ETag><Size>1</Size></Version>
+<Version><Key>.infimount-hosted-staging/operator-note</Key><VersionId>unrelated-version</VersionId>
+<IsLatest>true</IsLatest><LastModified>2026-01-01T00:00:00Z</LastModified>
+<ETag>"unrelated"</ETag><Size>1</Size></Version></ListVersionsResult>"#
+        );
+        let deletes = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let observed = deletes.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let listing = listing.clone();
+            let observed = observed.clone();
+            async move {
+                match method {
+                    Method::GET => (StatusCode::OK, listing),
+                    Method::DELETE => {
+                        let query = uri.query().unwrap_or_default().to_owned();
+                        observed
+                            .lock()
+                            .unwrap()
+                            .push((uri.path().to_owned(), query.clone()));
+                        if query.contains("locked-version") {
+                            (
+                                StatusCode::FORBIDDEN,
+                                "<Error><Code>AccessDenied</Code></Error>".into(),
+                            )
+                        } else {
+                            (StatusCode::NO_CONTENT, String::new())
+                        }
+                    }
+                    _ => (StatusCode::METHOD_NOT_ALLOWED, String::new()),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let operator = Operator::new(
+            opendal::services::S3::default()
+                .bucket("staging-fixture")
+                .region("us-east-1")
+                .endpoint(&endpoint)
+                .access_key_id("synthetic-access-key")
+                .secret_access_key("synthetic-secret-key")
+                .disable_config_load()
+                .disable_ec2_metadata(),
+        )
+        .unwrap();
+        let config: HostedConfig =
+            serde_json::from_str(include_str!("../../../deploy/hosted/example-s3.json")).unwrap();
+        let storage = Arc::new(HostedStorage {
+            record: config.storages[0].record.clone(),
+            backend: Backend::Remote(operator),
+            presigner: None,
+            cleanup_failed: Arc::new(AtomicBool::new(false)),
+        });
+        let plane = StoragePlane {
+            config: Arc::new(config),
+            storages: HashMap::from([("Artifacts".to_owned(), storage)]),
+            cursors: Mutex::new(HashMap::new()),
+            readiness_busy: Arc::new(AtomicBool::new(false)),
+            shared: None,
+            shared_healthy: AtomicBool::new(true),
+            shared_cursor_key: OnceLock::new(),
+        };
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), plane.sweep_presigned_staging(100)).await;
+        server.abort();
+        assert_eq!(result.unwrap(), Err(HostedError::NotFound));
+        let deletes = deletes.lock().unwrap();
+        assert_eq!(deletes.len(), 3);
+        for (key, version) in [
+            (&expired, "locked-version"),
+            (&other_expired, "expired-version"),
+            (&other_expired, "expired-marker"),
+        ] {
+            assert!(deletes.iter().any(|(path, query)| {
+                path == &format!("/staging-fixture/{key}")
+                    && query == &format!("versionId={version}")
+            }));
+        }
+    }
 
     fn source(version: Option<&str>, etag: Option<&str>) -> PreparedRead {
         let config: HostedConfig =

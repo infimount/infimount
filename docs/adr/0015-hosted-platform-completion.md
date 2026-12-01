@@ -9,6 +9,11 @@ corrected H1, H2, H4 and H6–H9 contracts below. H3 and the H5(b) decision rema
 as recorded in ADR 0014. Implementation approval does not claim qualification of
 an external deployment or authorize publishing a release.
 
+Review boundary: the supported deployment remains one replica, including with
+durable state enabled. H7's local multi-process tests do not establish safe
+production multi-replica operation. Distributed fencing and cross-node lock-loss
+qualification are deferred. The deployment renderer enforces this boundary.
+
 ## Decisions
 
 ### Direct delivery and sandbox uploads
@@ -44,23 +49,34 @@ access tokens from ID tokens. Signature, algorithm, audience, time and scope
 validation remain mandatory. Missing tenant claims may be mapped only for the
 listed identity. Conflicting tenant claims fail closed. Real-provider evidence
 must come from a controlled client-credentials exchange, not a handwritten JWT.
+Listed Keycloak service accounts must not permit legacy token exchange or
+impersonation that can mint the same trusted subject/client identity.
 
 ### Shared state, accounting and recovery
 
 The first shared-state backend is a dedicated private POSIX filesystem with
 coherent cross-process advisory locks, atomic rename and working fsync. All
 replicas mount the same state and staging volume. S3 remains the artifact store.
-This is a bounded, serialized coordination design for modest deployments, not
-an unlimited-throughput distributed database. A filesystem without those
-semantics is unsupported. Existing single-node configuration remains supported.
+This is a bounded, serialized coordination design for modest deployments. The
+current filesystem backend has no fencing against a stale writer after lock
+loss, so production deployment stays on one replica. A filesystem without the
+required semantics is unsupported. Shared state remains usable on one replica
+for durable transfers, accounting and recovery.
 
 Reservations, transfer stages, cursors, committed usage, publication receipts and
 event delivery attempts survive process restarts. All replicas must use matching
 storage and policy configuration. Corrupt state or a configuration mismatch fails
-closed. Operator quota prefixes are the tenant accounting boundary. Attribution
-never selects that boundary. Overlapping quotas all apply. Reservation precedes
-staging, and publication converts the reservation to committed byte/object usage
-in the same durable transaction that creates the event.
+closed. Audit-only attribution policy is excluded from the fingerprint, while
+storage, authority and resource limits remain pinned. Existing state migrates
+from the legacy fingerprint only when the upgraded executable first starts with
+unchanged configuration. Operator quota prefixes are the tenant accounting
+boundary. Attribution never selects that boundary. Overlapping quotas all apply.
+Reservation precedes staging, and publication converts the reservation to
+committed byte/object usage in the same durable transaction that creates the event.
+
+The global manifest lock covers metadata transitions. Transfer I/O and
+publication retain a per-transfer stage inode lock, including in detached
+workers, without retaining the global lock.
 
 Managed prefixes must be empty when shared accounting is first enabled. Existing
 data requires an explicit inventory migration before enabling enforcement.
@@ -86,9 +102,12 @@ a delete marker.
 
 Publish notifications use a fixed operator-configured HTTPS destination with
 optional bearer authentication. Durable event IDs, bounded retries and no
-redirects give at-least-once delivery. Receivers deduplicate by event ID. Exhausted
-events remain visible in durable state. No URL, storage credential or OAuth token
-enters an event payload.
+redirects allow repeated delivery of the same event. Receivers deduplicate by
+event ID. Exhausted events remain visible in durable state for 24 hours after
+failure, then expire so a failed optional receiver cannot permanently exhaust
+publication capacity. Pending or retryable events do not expire by age. The
+platform must tolerate missing notifications and query publication state when
+needed. No URL, storage credential or OAuth token enters an event payload.
 
 ### On-premises deployment
 

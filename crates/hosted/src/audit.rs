@@ -60,18 +60,46 @@ impl AuditConfig {
         Ok(())
     }
 
-    /// Remove the common argument before strict per-tool decoding. A missing
-    /// value is different from explicit null. Rejected input never becomes an
-    /// ActingFor and must not be passed to audit serialization.
+    /// Remove and accept a new assertion from an explicitly trusted platform.
+    /// Rejected input must not be passed to audit serialization.
     pub(crate) fn extract(
         &self,
         principal: &Principal,
         arguments: &mut Map<String, Value>,
     ) -> Result<Option<ActingFor>> {
+        let Some(attribution) = ActingFor::extract_requested(arguments)? else {
+            return Ok(None);
+        };
+        if !self
+            .acting_for_clients
+            .iter()
+            .any(|client| client.matches(principal))
+        {
+            return Err(HostedError::Forbidden);
+        }
+        Ok(Some(attribution))
+    }
+}
+
+/// A bounded audit attribution value. Parsing does not establish trust. Only
+/// an allowlisted assertion or an owned grant supplies accepted audit metadata,
+/// never an authenticated principal, grant owner or quota key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActingFor(String);
+
+impl ActingFor {
+    /// Remove the common argument before strict per-tool decoding. A missing
+    /// value is different from explicit null. Grant-bound callers must compare
+    /// this request with an owned grant before emitting its stored attribution.
+    pub(crate) fn extract_requested(arguments: &mut Map<String, Value>) -> Result<Option<Self>> {
         let Some(value) = arguments.remove("acting_for") else {
             return Ok(None);
         };
         let value = value.as_str().ok_or(HostedError::InvalidRequest)?;
+        Self::parse(value).map(Some)
+    }
+
+    fn parse(value: &str) -> Result<Self> {
         if value.is_empty()
             || value.len() > MAX_ACTING_FOR_BYTES
             || !value
@@ -80,23 +108,15 @@ impl AuditConfig {
         {
             return Err(HostedError::InvalidRequest);
         }
-        if !self
-            .acting_for_clients
-            .iter()
-            .any(|client| client.matches(principal))
-        {
-            return Err(HostedError::Forbidden);
-        }
-        Ok(Some(ActingFor(value.to_owned())))
+        Ok(Self(value.to_owned()))
     }
-}
 
-/// A validated assertion from an explicitly trusted platform. This is audit
-/// metadata, never an authenticated principal, grant owner or quota key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ActingFor(String);
+    /// Restore accepted issuance metadata after proving the grant's owner.
+    /// Changes to the allowlist govern new assertions, not stored audit data.
+    pub(crate) fn from_stored(value: &str) -> Result<Self> {
+        Self::parse(value).map_err(|_| HostedError::Unavailable)
+    }
 
-impl ActingFor {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
@@ -311,6 +331,12 @@ mod tests {
             json!("x".repeat(MAX_ACTING_FOR_BYTES + 1)),
         ] {
             let mut input = arguments(value);
+            let mut requested = input.clone();
+            assert_eq!(
+                ActingFor::extract_requested(&mut requested),
+                Err(HostedError::InvalidRequest)
+            );
+            assert!(!requested.contains_key("acting_for"));
             assert_eq!(
                 configured.extract(&principal, &mut input),
                 Err(HostedError::InvalidRequest)
@@ -323,6 +349,28 @@ mod tests {
                 &mut arguments(json!("x".repeat(MAX_ACTING_FOR_BYTES)))
             )
             .is_ok());
+    }
+
+    #[test]
+    fn grant_attribution_requests_do_not_accept_new_assertions() {
+        assert_eq!(ActingFor::extract_requested(&mut Map::new()), Ok(None));
+        let mut input = arguments(json!("User_01-test"));
+        let requested = ActingFor::extract_requested(&mut input).unwrap();
+        assert_eq!(
+            requested,
+            Some(ActingFor::from_stored("User_01-test").unwrap())
+        );
+        assert_eq!(
+            input,
+            json!({"path":"/artifacts/report.bin"})
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+        assert_eq!(
+            AuditConfig::default().extract(&principal(), &mut arguments(json!("User_01-test"))),
+            Err(HostedError::Forbidden)
+        );
     }
 
     #[test]

@@ -1565,13 +1565,15 @@ mod tests {
         );
         assert_eq!(semaphore.available_permits(), 0);
         signals.release_abort.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while weak.upgrade().is_some() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        // Arc's strong count reaches zero before its value's destructor
+        // finishes. Wait for the actual permit release, not Weak::upgrade.
+        let returned_permit =
+            tokio::time::timeout(std::time::Duration::from_secs(2), semaphore.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(weak.upgrade().is_none());
+        drop(returned_permit);
         assert_eq!(semaphore.available_permits(), 1);
         assert_eq!(failed.load(Ordering::Acquire), fail_abort);
         assert_eq!(
@@ -1629,13 +1631,13 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), signals.closed.notified())
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while weak.upgrade().is_some() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        let returned_permit =
+            tokio::time::timeout(std::time::Duration::from_secs(2), semaphore.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(weak.upgrade().is_none());
+        drop(returned_permit);
         assert_eq!(semaphore.available_permits(), 1);
         assert_eq!(std::fs::read(another.path()).unwrap(), b"unrelated file");
     }
@@ -1697,13 +1699,13 @@ mod tests {
         for worker in workers {
             worker.await.unwrap();
         }
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while weak.upgrade().is_some() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        let returned_permit =
+            tokio::time::timeout(std::time::Duration::from_secs(2), semaphore.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(weak.upgrade().is_none());
+        drop(returned_permit);
         assert!(
             retained,
             "queued filesystem work released its resource lease"
