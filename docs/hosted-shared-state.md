@@ -183,6 +183,67 @@ outbox-management API. Do not delete S3 objects or edit the manifest to evade a
 limit. Preserve the state and follow coordinated operator recovery when needed.
 Higher throughput, dynamic limits and administration APIs are deferred work.
 
+## Availability at growing state sizes
+
+Each shared-state transaction reads and validates the whole JSON manifest while
+holding the global lock. Each commit serializes and durably replaces the whole
+manifest. Quota admission also scans reservations and committed objects for each
+matching quota. These operations therefore do work proportional to retained
+state, even with one replica. Moving transfer I/O outside the lock does not
+remove this metadata bottleneck.
+
+Object reads, listing, cursor operations and readiness also acquire this lock.
+A growing ledger can therefore delay those operations as well as publication,
+and lock contention can exhaust their bounded wait. The count limits above are
+not evidence of acceptable latency near those limits. Raising them alone is
+unsafe as a scaling fix because it permits more work under the same global lock.
+
+Before a bounded pilot, load-test the intended Linux filesystem and provider at
+the expected retained-object count, recent-publication count and burst concurrency.
+Include publication, reads, listing and readiness, and record latency, lock waits
+and failures. Establish capacity headroom against both the measured workload and
+the fixed limits. No new performance measurements are claimed here.
+
+## Scoped per-record state follow-up
+
+[Issue #270](https://github.com/infimount/infimount/issues/270) remains open.
+The first backend follow-up should use PostgreSQL for per-record transactional
+metadata while retaining one replica and the current durable local staging and
+inode-lock contract. This documents scope and acceptance criteria only. No new
+backend implementation or capacity increase is included in this change.
+
+Acceptance requires:
+
+- Indexed record access for normal reads, grants, cursors and readiness, plus
+  bounded maintenance batches. Normal operations must not load or rewrite the
+  entire ledger. Quota admission must use transactional accounting counters.
+- Atomic target-path reservation and charging of every applicable quota, global
+  staging budget and principal staging budget. Preserve current ownership,
+  scope checks and audit-only attribution, including owner-bound retry receipts.
+- A durable accepted publication intent before provider I/O. Uncertain outcomes
+  retain their reservation and staged bytes. Object identity, receipt, completed
+  grant and any enabled outbox event must commit atomically after verification.
+- Conditional transfer transitions that prevent double completion and redemption
+  while preserving cleanup of cancelled or detached I/O. Local stage ownership
+  must remain valid until that I/O ends. Provider create-only enforcement remains
+  required, independently of the metadata backend.
+- Retention that releases quota only after confirmed exact-version deletion,
+  and event leases and acknowledgements that preserve replay-safe delivery.
+  Provider I/O must not hold database transactions open.
+- An offline, validated migration preserving policy identity, cursor key,
+  grants, intents, object versions, receipts, events and local stage references.
+  Reconcile accounting before activation and prevent old JSON writers from
+  restarting against stale state. Never discard an unresolved publication.
+- Recovery and concurrency qualification for crashes around intent, provider
+  write and receipt commit, quota admission, completion, redemption, retention
+  and event acknowledgement. Measure latency and record-access growth as the
+  ledger grows, including mixed read traffic and readiness under publication load.
+
+Redis, a fully independent capability matrix and multi-replica operation are
+separate work. PostgreSQL metadata alone does not make local staged bytes
+available on another host or fence a stale worker's provider writes. Cross-host
+staging, ownership and failure qualification are required before claiming HA.
+
 ## Retention
 
 Retention rules contain `storage_id`, `prefix_pattern` and `seconds`. A `*`

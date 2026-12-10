@@ -5,6 +5,57 @@ authenticates its users, constructs their run paths and authorizes each request.
 Infimount checks the service principal, scopes, grants and storage policy before
 issuing a capability. Desktop storage browsing is independent of this feature.
 
+## Conditional-create startup check
+
+All hosted S3 publications, including proxy uploads, require the actual provider
+to enforce `If-None-Match: *`. The S3 client's capability flag alone does not
+prove that the configured bucket honors it. Before serving requests, Infimount
+runs one check per writable S3 storage, deduplicating its create grants:
+
+1. Conditionally create a small object at a fresh private staging key.
+2. Repeat the conditional create with different bytes and require a conflict.
+3. Read back the first payload to verify it was not changed.
+4. List and delete only that exact key's versions and delete markers, then
+   verify that no versions or current object remain.
+
+The check has a 15-second deadline and a separate 10-second cleanup deadline per
+storage. It uses several dependent requests and is not a single round trip.
+Cleanup is attempted even after rejection or timeout. Failure of the check,
+version listing or cleanup refuses startup. There is no warning-only exception
+for a configured ledger: an existence check and a reservation cannot replace
+atomic provider writes during a race or publication recovery. The static
+configuration-only `check` command does not contact storage.
+
+Storage with no create grants, a read-only record, or a disabled/unexposed record
+is not write-probed. There is no override that permits writes to an unqualified
+provider. This check does not require bucket versioning by itself, but cleanup
+must support listing versions and exact-version deletion when versions exist.
+
+In addition to normal artifact permissions, the service credentials need read,
+conditional write and cleanup access under `.infimount-hosted-staging/`. For AWS
+general-purpose buckets, allow `s3:ListBucket` and `s3:ListBucketVersions` for that
+prefix, and `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and
+`s3:DeleteObjectVersion` on its objects. Listing versions requires the distinct
+[`ListBucketVersions` permission](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html).
+Cleanup preserves literal `null` version IDs and does not fall back to a bare
+delete when listing is denied. A bare delete can leave older versions behind or
+add a delete marker in a versioned or suspended bucket. See
+[S3 deletion semantics](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html).
+An object-lock policy that prevents removal of the probe also prevents startup.
+
+Probe keys carry a future expiry and are outside granted artifact namespaces.
+Configure private-prefix lifecycle cleanup for a process crash or a write that
+finishes after a timeout. The ordinary stage sweep can also reclaim expired
+probes when presigned uploads or retention enable that maintenance. Memory state
+and shared state without those features do not run that sweep. Startup does not
+alter bucket policies or lifecycle rules.
+
+This is a conditional-PUT sanity check, not full provider qualification. It
+does not establish multipart completion atomicity, concurrent-write behavior,
+signed-header enforcement or distributed failure semantics. Keep the large
+upload, concurrency and presigned negative controls against the intended
+provider version. A failed startup check is not a passing qualification result.
+
 ## Explicit activation and provider qualification
 
 The default remains authenticated proxy delivery. A configured S3 provider may

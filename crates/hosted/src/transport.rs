@@ -200,6 +200,7 @@ pub async fn router(config: Arc<HostedConfig>) -> Result<Router> {
     config.validate()?;
     let auth = Authenticator::new(&config.auth).await?;
     let storage = Arc::new(StoragePlane::new(config.clone())?);
+    storage.qualify_create_backends().await?;
     storage.qualify_retention_backends().await?;
     storage.initialize_shared().await?;
     if let Some(shared) = storage.shared() {

@@ -1326,6 +1326,32 @@ impl StoragePlane {
         }
     }
 
+    /// Probe each writable S3 storage once during startup, including when the
+    /// durable ledger is enabled. Read-only grants need no probe write access.
+    pub(crate) async fn qualify_create_backends(&self) -> Result<()> {
+        let ids = self
+            .config
+            .grants
+            .iter()
+            .filter(|grant| grant.create)
+            .map(|grant| grant.storage_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for id in ids {
+            let storage = self
+                .storages
+                .values()
+                .find(|storage| storage.record.id == id)
+                .ok_or(HostedError::NotFound)?;
+            if storage.record.read_only || !storage.record.enabled || !storage.record.mcp_exposed {
+                continue;
+            }
+            if let Backend::Remote(operator) = &storage.backend {
+                crate::provider_probe::qualify_create(operator).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Retention promises require an actually versioned backend, not merely an
     /// S3 capability bit. Probe only a fresh private zero-byte object, clean its
     /// exact versions, and reject startup before accepting user publications.
@@ -1381,35 +1407,12 @@ impl StoragePlane {
                 .await
                 .map_err(|_| HostedError::Unavailable)
                 .and_then(|result| result);
-            let cleanup = async {
-                let mut entries = operator
-                    .lister_with(&key)
-                    .recursive(true)
-                    .versions(true)
-                    .deleted(true)
-                    .limit(16)
-                    .await
-                    .map_err(map_storage)?;
-                let mut count = 0;
-                while let Some(entry) = entries.try_next().await.map_err(map_storage)? {
-                    count += 1;
-                    if count > 16 {
-                        return Err(HostedError::Limit);
-                    }
-                    if entry.path() != key || entry.metadata().is_dir() {
-                        continue;
-                    }
-                    let mut request = operator.delete_with(&key);
-                    if let Some(version) = entry.metadata().version() {
-                        request = request.version(version);
-                    }
-                    request.await.map_err(map_storage)?;
-                }
-                Ok(())
-            };
-            tokio::time::timeout(Duration::from_secs(10), cleanup)
-                .await
-                .map_err(|_| HostedError::Unavailable)??;
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::provider_probe::cleanup_probe(operator, &key),
+            )
+            .await
+            .map_err(|_| HostedError::Unavailable)??;
             result?;
         }
         Ok(())

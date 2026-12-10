@@ -502,9 +502,18 @@ Provision writable temporary space with an explicit storage limit. Run as an
 unprivileged user with a read-only container root filesystem and only the required
 data, temporary and secret mounts.
 
-S3 publication uses conditional create-only writes. When publication fails or a
-request is cancelled, the service retains request capacity and staging quota for
-up to five seconds while aborting the multipart writer. If abort fails or times
+S3 publication uses conditional create-only writes. At service startup, every
+writable S3 storage is checked against its actual bucket: create a fresh private
+probe, require a second conditional write to fail, verify the original bytes,
+then remove and verify removal of the probe's exact versions. Startup fails if
+the check or cleanup fails, including with shared state enabled. A ledger does
+not replace the provider's atomic create primitive. Read-only storage is not
+write-probed. This runs once per writable storage during startup, not on each
+readiness request. See the [startup probe permissions and limits](hosted-presigned-provider-profile.md#conditional-create-startup-check).
+
+When publication fails or a request is cancelled, the service retains request
+capacity and staging quota for up to five seconds while aborting the multipart
+writer. If abort fails or times
 out, that storage stops accepting writes and fails readiness. Inspect the backend
 for incomplete uploads and resolve the storage failure before restarting the
 service. The service never deletes a destination after an ambiguous write result.
