@@ -6,6 +6,18 @@ one trusted platform identity, tenant-prefix quotas, run-artifact retention and
 publish events. Proxy delivery remains its default. This is artifact publication
 and coordination, not the platform's mutable agent workspace.
 
+## Backend choice
+
+| Backend | Use case | Metadata storage |
+| --- | --- | --- |
+| `shared_filesystem` | Bounded pilots and small retained histories | One bounded JSON snapshot on the staging volume |
+| `postgres` | Larger artifact histories and publication volume | Indexed PostgreSQL records with transactional counters |
+
+Both use one replica and durable local Linux staging. The
+[PostgreSQL guide](hosted-postgres-state.md) covers configuration, capacities,
+offline migration and database recovery. Authentication and artifact semantics
+are the same for both.
+
 ## Deployment contract
 
 **The supported deployment is one replica**, including when shared state is
@@ -16,7 +28,7 @@ fencing token to prevent a stale writer from replacing newer state. Production
 multi-replica support remains deferred until those guarantees are implemented
 and tested. The private deployment renderer enforces one replica and `Recreate`.
 
-`state.mode: "shared_filesystem"` requires a dedicated, existing, canonical
+Both durable state modes require a dedicated, existing, canonical
 absolute directory owned by the service UID, with mode 0700. Use a local Linux
 filesystem on node-local storage or a block volume attached to one node. A
 CSI-provisioned block volume can meet this contract when it is formatted and
@@ -141,7 +153,7 @@ attempt budget on the actual backend. A slow or unavailable filesystem can
 still retain the manifest lock during a metadata operation, or a transfer's
 stage lock during its I/O, until the OS operation finishes.
 
-Receipt, committed accounting and event creation are one manifest transaction.
+Receipt, committed accounting and event creation are one metadata transaction.
 Successful `complete_upload` retries return the same receipt for the same owner
 for 24 hours. Original attribution is preserved and cannot be replaced. The
 normal token scope and ownership checks still apply to retries. Recovery of an
@@ -156,9 +168,9 @@ stage inode lock is no longer held. Live response bodies and detached filesystem
 workers retain their locks and HTTP resource leases until work actually ends,
 including after request cancellation.
 
-## Fixed accounting limits
+## Filesystem accounting limits
 
-These bounds are global to one state directory, in addition to configured
+These filesystem-backend bounds are global to one state directory, in addition to configured
 tenant quotas and transfer limits. They are not configurable throughput targets.
 
 | Collection | Bound and release condition |
@@ -181,9 +193,10 @@ on managed run prefixes, with volume comfortably below both the daily receipt
 limit and the total object limit. There is no hosted administrative delete or
 outbox-management API. Do not delete S3 objects or edit the manifest to evade a
 limit. Preserve the state and follow coordinated operator recovery when needed.
-Higher throughput, dynamic limits and administration APIs are deferred work.
+Use the PostgreSQL backend for larger publication and retained-object capacity.
+Dynamic policy changes and administration APIs remain separate work.
 
-## Availability at growing state sizes
+## Filesystem cost at growing state sizes
 
 Each shared-state transaction reads and validates the whole JSON manifest while
 holding the global lock. Each commit serializes and durably replaces the whole
@@ -204,45 +217,20 @@ Include publication, reads, listing and readiness, and record latency, lock wait
 and failures. Establish capacity headroom against both the measured workload and
 the fixed limits. No new performance measurements are claimed here.
 
-## Scoped per-record state follow-up
+## PostgreSQL implementation and remaining scope
 
-[Issue #270](https://github.com/infimount/infimount/issues/270) remains open.
-The first backend follow-up should use PostgreSQL for per-record transactional
-metadata while retaining one replica and the current durable local staging and
-inode-lock contract. This documents scope and acceptance criteria only. No new
-backend implementation or capacity increase is included in this change.
+The [PostgreSQL backend](hosted-postgres-state.md) implements per-record
+transactions, indexed reads and bounded maintenance, atomic quota counters,
+configurable publication capacities, and an offline JSON import. Transfer and
+provider I/O remains outside database transactions. The filesystem backend uses
+the same typed transaction interface while keeping its original snapshot format.
 
-Acceptance requires:
-
-- Indexed record access for normal reads, grants, cursors and readiness, plus
-  bounded maintenance batches. Normal operations must not load or rewrite the
-  entire ledger. Quota admission must use transactional accounting counters.
-- Atomic target-path reservation and charging of every applicable quota, global
-  staging budget and principal staging budget. Preserve current ownership,
-  scope checks and audit-only attribution, including owner-bound retry receipts.
-- A durable accepted publication intent before provider I/O. Uncertain outcomes
-  retain their reservation and staged bytes. Object identity, receipt, completed
-  grant and any enabled outbox event must commit atomically after verification.
-- Conditional transfer transitions that prevent double completion and redemption
-  while preserving cleanup of cancelled or detached I/O. Local stage ownership
-  must remain valid until that I/O ends. Provider create-only enforcement remains
-  required, independently of the metadata backend.
-- Retention that releases quota only after confirmed exact-version deletion,
-  and event leases and acknowledgements that preserve replay-safe delivery.
-  Provider I/O must not hold database transactions open.
-- An offline, validated migration preserving policy identity, cursor key,
-  grants, intents, object versions, receipts, events and local stage references.
-  Reconcile accounting before activation and prevent old JSON writers from
-  restarting against stale state. Never discard an unresolved publication.
-- Recovery and concurrency qualification for crashes around intent, provider
-  write and receipt commit, quota admission, completion, redemption, retention
-  and event acknowledgement. Measure latency and record-access growth as the
-  ledger grows, including mixed read traffic and readiness under publication load.
-
-Redis, a fully independent capability matrix and multi-replica operation are
-separate work. PostgreSQL metadata alone does not make local staged bytes
-available on another host or fence a stale worker's provider writes. Cross-host
-staging, ownership and failure qualification are required before claiming HA.
+[Issue #270](https://github.com/infimount/infimount/issues/270) remains open for its
+broader capability matrix, per-tenant receipt capacities and multi-replica
+requirements. The first PostgreSQL implementation retains one replica and the
+local stage inode-lock contract. Redis and cross-host staging are separate work.
+PostgreSQL metadata alone cannot fence a stale worker's provider writes or make
+its local staged bytes available on another host.
 
 ## Retention
 

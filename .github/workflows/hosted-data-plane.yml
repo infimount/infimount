@@ -22,6 +22,7 @@ on:
       - "scripts/qualify-hosted-keycloak.py"
       - "scripts/qualify-hosted-presign.py"
       - "scripts/qualify-hosted-shared.py"
+      - "scripts/qualify-hosted-postgres.py"
       - "scripts/render-hosted-private-deployment.py"
       - "scripts/test-render-hosted-private-deployment.py"
       - "scripts/publish-hosted-images.sh"
@@ -30,6 +31,7 @@ on:
       - "docs/hosted-private-deployment.md"
       - "docs/hosted-presigned-provider-profile.md"
       - "docs/hosted-shared-state.md"
+      - "docs/hosted-postgres-state.md"
   push:
     branches: ["main"]
     paths:
@@ -45,6 +47,7 @@ on:
       - "scripts/qualify-hosted-keycloak.py"
       - "scripts/qualify-hosted-presign.py"
       - "scripts/qualify-hosted-shared.py"
+      - "scripts/qualify-hosted-postgres.py"
       - "scripts/render-hosted-private-deployment.py"
       - "scripts/test-render-hosted-private-deployment.py"
       - "scripts/publish-hosted-images.sh"
@@ -53,6 +56,7 @@ on:
       - "docs/hosted-private-deployment.md"
       - "docs/hosted-presigned-provider-profile.md"
       - "docs/hosted-shared-state.md"
+      - "docs/hosted-postgres-state.md"
   workflow_dispatch:
 
 permissions:
@@ -74,6 +78,20 @@ jobs:
     name: Identity, confined filesystem and synthetic S3
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.12
+        env:
+          POSTGRES_DB: infimount_test
+          POSTGRES_USER: infimount_test
+          POSTGRES_PASSWORD: synthetic-postgres-qualification
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U infimount_test -d infimount_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      INFIMOUNT_TEST_POSTGRES_URL: postgresql://infimount_test:synthetic-postgres-qualification@127.0.0.1:5432/infimount_test?sslmode=disable
     steps:
       - uses: actions/checkout@v6
       - name: Install pinned Rust and Clippy
@@ -84,7 +102,7 @@ jobs:
         with:
           key: hosted-data-plane-msrv
       - name: Install build dependencies
-        run: bash scripts/ci-apt-install.sh pkg-config libssl-dev openjdk-21-jre-headless
+        run: bash scripts/ci-apt-install.sh pkg-config libssl-dev openjdk-21-jre-headless postgresql-client
       - name: Check formatting
         run: cargo +1.94.0 fmt --all -- --check
       - name: Verify container publication refuses unsafe mutations
@@ -93,6 +111,7 @@ jobs:
         run: cargo +1.94.0 clippy -p infimount_hosted --all-targets --locked -- -D warnings
       - name: Test confinement and hosted authority
         run: |
+          test -n "$INFIMOUNT_TEST_POSTGRES_URL"
           cargo +1.94.0 test -p infimount_core --locked hosted_io::tests
           cargo +1.94.0 test -p infimount_hosted --locked
       - uses: actions/setup-python@v6
@@ -109,6 +128,9 @@ jobs:
       - name: Qualify durable two-replica transfers, retention, quotas and events
         run: |
           python scripts/qualify-hosted-shared.py --binary target/debug/infimount-hosted --report hosted-shared-acceptance.json
+      - name: Qualify PostgreSQL transfers, restart recovery and offline migration
+        run: |
+          python scripts/qualify-hosted-postgres.py --binary target/debug/infimount-hosted --report hosted-postgres-acceptance.json
       - name: Qualify real Keycloak client-credentials tokens
         run: |
           set -euo pipefail
@@ -145,6 +167,7 @@ jobs:
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-local.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-s3.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-shared-s3.json
+          cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-postgres-s3.json
 
   container:
     name: Native container (${{ matrix.arch }})

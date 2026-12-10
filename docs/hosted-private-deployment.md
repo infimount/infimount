@@ -17,7 +17,7 @@ configuration with the production executable before writing them.
 | Registry access | An existing namespace image-pull Secret, and registry CA trust configured on cluster nodes |
 | Ingress | Namespace and pod labels for the gateway or TLS ingress that may reach port 8080 |
 | Egress | Exact dependency hostnames mapped to operator-verified RFC1918 or IPv6 ULA CIDRs |
-| Durable state | For `shared_filesystem` mode, a persistent PVC with a local Linux filesystem and `state.root: "/data/state"`, used by one replica |
+| Durable state | For `shared_filesystem` or `postgres` mode, a persistent PVC with a local Linux filesystem and `state.root: "/data/state"`, used by one replica |
 
 Use the digest from the qualified mirrored artifact. Do not substitute a tag or
 invent a digest. Kubernetes image digests identify fixed image content, while
@@ -81,6 +81,13 @@ Updates therefore have a service interruption. Config and CA content hashes
 trigger a rollout when either input changes. State policy changes still require
 the coordinated migration described by the shared-state contract.
 
+For PostgreSQL mode, also pass `--postgres-endpoint postgresql://host:port` and
+the database host's explicit private `--dependency` mapping. The endpoint must
+match the connection secret. It contains no user, password or database name.
+The database connection secret uses the same file or environment reference
+mechanism. Set `state.ca_cert` to `/run/private-ca/ca.pem` when using the private
+bundle. See the [PostgreSQL deployment and migration guide](hosted-postgres-state.md).
+
 ## Shared volume and replica behavior
 
 Use a PVC backed by a local Linux filesystem on node-local storage or a block
@@ -127,7 +134,8 @@ object data consistently.
 
 The rendered policy allows port 8080 only from the selected gateway pods. It
 allows DNS to the selected cluster DNS pods and TCP only to the supplied private
-dependency CIDRs on ports derived from the configured HTTPS URLs. There is no
+dependency CIDRs on ports derived from the configured HTTPS URLs and, for
+PostgreSQL mode, the explicit database endpoint. There is no
 `0.0.0.0/0` or `::/0` egress rule. The renderer uses the same policy name as the
 baseline deployment so applying it replaces that baseline rule set.
 

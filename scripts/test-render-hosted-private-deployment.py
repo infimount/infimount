@@ -106,6 +106,33 @@ class DeploymentBoundaryTests(unittest.TestCase):
                 config["storages"][0]["credentials"]["accessKeyId"] = reference
                 MODULE.render(config, self.ca, **self.arguments)
 
+    def test_postgres_keeps_local_staging_and_explicit_private_database_egress(self):
+        self.config["state"] = {"mode": "postgres", "root": "/data/state",
+            "connection": {"kind": "env", "name": "INFIMOUNT_POSTGRES_URL"},
+            "ca_cert": "/run/private-ca/ca.pem"}
+        with self.assertRaises(ValueError):
+            self.render(state_pvc="hosted-state")
+        arguments = {"state_pvc": "hosted-state", "postgres_endpoint": "postgresql://db.internal:5432",
+            "dependency_cidrs": self.arguments["dependency_cidrs"] + ["db.internal=10.14.0.5/32"]}
+        result = self.render(**arguments)
+        deployment = next(item for item in result["items"] if item["kind"] == "Deployment")
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertEqual(deployment["spec"]["strategy"], {"type": "Recreate"})
+        self.assertTrue(any(mount["name"] == "state" for mount in pod["containers"][0]["volumeMounts"]))
+        self.assertTrue(any(env["name"] == "INFIMOUNT_POSTGRES_URL" and "valueFrom" in env
+                            for env in pod["containers"][0]["env"]))
+        policy = next(item for item in result["items"] if item["kind"] == "NetworkPolicy")
+        self.assertTrue(any(rule["to"] == [{"ipBlock": {"cidr": "10.14.0.5/32"}}]
+                            and rule["ports"] == [{"protocol": "TCP", "port": 5432}]
+                            for rule in policy["spec"]["egress"]))
+        for endpoint in ("https://db.internal", "postgresql://user:secret@db.internal",
+                         "postgresql://db.internal/database", "postgresql://db.internal?sslmode=disable"):
+            with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
+                self.render(**{**arguments, "postgres_endpoint": endpoint})
+        self.config["state"]["connection"] = {"kind": "file", "path": "/etc/passwd"}
+        with self.assertRaises(ValueError):
+            self.render(**arguments)
+
     def test_rejects_leaf_private_keys_and_http_dependencies(self):
         with self.assertRaises(ValueError):
             MODULE.render(self.config, self.ca + "\n-----BEGIN PRIVATE KEY-----", **self.arguments)

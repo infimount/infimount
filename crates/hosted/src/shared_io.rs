@@ -12,15 +12,18 @@ use std::sync::{Arc, Mutex};
 use infimount_core::hosted_io::STREAM_BUFFER_BYTES;
 
 use crate::error::{HostedError, Result};
+use crate::state::SharedState;
 
 pub(crate) struct SharedFile {
     file: Arc<Mutex<File>>,
+    state: Arc<SharedState>,
 }
 
 impl SharedFile {
-    pub(crate) fn new(file: File) -> Self {
+    pub(crate) fn new(file: File, state: SharedState) -> Self {
         Self {
             file: Arc::new(Mutex::new(file)),
+            state: Arc::new(state),
         }
     }
 
@@ -93,7 +96,12 @@ impl SharedFile {
             .try_clone()
             .map_err(|_| HostedError::Unavailable)?;
         let file = self.file.clone();
+        let state = self.state.clone();
         tokio::task::spawn_blocking(move || {
+            // A cancelled request may drop its entire storage plane while this
+            // OS operation is running. Retain the PostgreSQL local-root owner
+            // as well as the individual inode lease until that work drains.
+            let _state_owner = state;
             let _io_lock = lock;
             let _resource_lease = retention;
             let mut file = file.lock().map_err(|_| HostedError::Unavailable)?;
@@ -107,9 +115,60 @@ impl SharedFile {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::state::{SharedState, StateConfig};
+    use crate::state::StateConfig;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn detached_worker_keeps_local_state_owner_after_request_and_plane_drop() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = SharedState::open(&StateConfig::SharedFilesystem {
+            root: root.path().into(),
+            quotas: vec![],
+            retention: vec![],
+        })
+        .unwrap()
+        .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let stage_lock = state.create_stage(&id).unwrap();
+        stage_lock.try_lock().unwrap();
+        let contender = state.open_stage(&id).unwrap();
+        let file = SharedFile::new(state.open_stage(&id).unwrap(), state.clone());
+        let owner = Arc::downgrade(&file.state);
+        drop(state);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, permission) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            file.run_with_retention(&stage_lock, None, move |file| {
+                let _ = started.send(());
+                permission.recv().map_err(|_| HostedError::Unavailable)?;
+                file.write_all(b"drained")
+                    .map_err(|_| HostedError::Unavailable)
+            })
+            .await
+        });
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            owner.upgrade().is_some(),
+            "detached I/O must retain the state root owner"
+        );
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        finish.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while owner.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        contender.try_lock().unwrap();
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancellation_retains_stage_lock_and_resource_lease_without_blocking_state() {
@@ -125,7 +184,7 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let stage_lock = store.create_stage(&id).unwrap();
         stage_lock.try_lock().unwrap();
-        let file = SharedFile::new(store.open_stage(&id).unwrap());
+        let file = SharedFile::new(store.open_stage(&id).unwrap(), store.clone());
         let retention = Arc::new(());
         let retained = Arc::downgrade(&retention);
         let (started, ready) = tokio::sync::oneshot::channel();
