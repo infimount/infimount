@@ -9,6 +9,7 @@ pub mod events;
 pub mod mcp;
 pub mod metrics;
 pub mod presign;
+mod provider_probe;
 pub(crate) mod shared_io;
 mod shared_transfers;
 pub mod state;

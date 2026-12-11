@@ -72,7 +72,7 @@ def secret_refs(config):
     references = []
     for storage in config["storages"]:
         references.extend(storage.get("credentials", {}).values())
-    for section, field in (("events", "bearer_token"), ("telemetry", "bearer_token"), ("delivery", "issuer_token")):
+    for section, field in (("events", "bearer_token"), ("telemetry", "bearer_token"), ("delivery", "issuer_token"), ("state", "connection")):
         value = config.get(section, {}).get(field)
         if value is not None:
             references.append(value)
@@ -94,7 +94,7 @@ def secret_refs(config):
 
 def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secret,
            ingress_namespace, ingress_labels, dependency_cidrs, replicas=1, state_pvc=None,
-           dns_namespace="kube-system", dns_labels=None):
+           dns_namespace="kube-system", dns_labels=None, postgres_endpoint=None):
     for name in (namespace, secret_name, image_pull_secret, ingress_namespace, dns_namespace):
         require_name(name)
     if not IMAGE.fullmatch(image) or image.rsplit(":", 1)[1] in {character * 64 for character in "0123456789abcdef"}:
@@ -124,17 +124,31 @@ def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secre
         value = config.get(section, {}).get(field)
         if value:
             dependencies.add(endpoint(value))
+    postgres = config.get("state", {}).get("mode") == "postgres"
+    if postgres:
+        if not postgres_endpoint:
+            raise ValueError("PostgreSQL requires its explicit non-secret network endpoint")
+        parsed = urllib.parse.urlsplit(postgres_endpoint)
+        if (parsed.scheme != "postgresql" or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.path not in ("", "/")
+                or parsed.query or parsed.fragment or any(c.isspace() for c in postgres_endpoint)):
+            raise ValueError("PostgreSQL endpoint must be postgresql://host:port without credentials or database")
+        if config["state"].get("ca_cert") not in (None, "/run/private-ca/ca.pem"):
+            raise ValueError("PostgreSQL CA must use the mounted private CA bundle")
+        dependencies.add((parsed.hostname.lower(), parsed.port or 5432))
+    elif postgres_endpoint:
+        raise ValueError("a PostgreSQL endpoint is only used by postgres state mode")
     mappings = private_cidrs(dependency_cidrs)
     if set(mappings) != {host for host, _ in dependencies}:
         raise ValueError("each dependency hostname needs explicit private CIDRs, with no unused mappings")
     environment = secret_refs(config)
-    shared = config.get("state", {}).get("mode") == "shared_filesystem"
+    shared = config.get("state", {}).get("mode") in ("shared_filesystem", "sqlite", "postgres")
     if shared:
         if not state_pvc or config["state"].get("root") != "/data/state":
             raise ValueError("shared state requires an existing PVC and root /data/state")
         require_name(state_pvc)
     elif state_pvc:
-        raise ValueError("a state PVC is only used by shared_filesystem mode")
+        raise ValueError("a state PVC is only used by shared_filesystem, sqlite or postgres mode")
     config_text = json.dumps(config, sort_keys=True, separators=(",", ":"))
     labels = {"app.kubernetes.io/name": "infimount-hosted"}
     metadata = lambda name: {"name": name, "namespace": namespace}
@@ -239,6 +253,7 @@ def main():
     parser.add_argument("--dependency", action="append", required=True, help="exact dependency hostname=private-CIDR, repeat for every issuer/S3/webhook/collector host")
     parser.add_argument("--replicas", type=int, default=1, help="must be 1 until distributed locking and fencing are qualified")
     parser.add_argument("--state-pvc")
+    parser.add_argument("--postgres-endpoint", help="non-secret postgresql://host:port for explicit database egress")
     parser.add_argument("--dns-namespace", default="kube-system")
     parser.add_argument("--dns-label", action="append", type=label_pair)
     parser.add_argument("--output", type=Path, required=True)
@@ -252,7 +267,7 @@ def main():
                         namespace=args.namespace, secret_name=args.secret_name, image_pull_secret=args.image_pull_secret,
                         ingress_namespace=args.ingress_namespace, ingress_labels=args.ingress_label,
                         dependency_cidrs=args.dependency, replicas=args.replicas, state_pvc=args.state_pvc,
-                        dns_namespace=args.dns_namespace, dns_labels=args.dns_label)
+                        dns_namespace=args.dns_namespace, dns_labels=args.dns_label, postgres_endpoint=args.postgres_endpoint)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, indent=2) + "\n")
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, ssl.SSLError) as error:

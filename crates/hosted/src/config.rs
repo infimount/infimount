@@ -788,6 +788,37 @@ mod tests {
     }
 
     #[test]
+    fn indexed_state_examples_are_interchangeable_without_changing_authority() {
+        let sqlite: HostedConfig = serde_json::from_str(include_str!(
+            "../../../deploy/hosted/example-sqlite-s3.json"
+        ))
+        .unwrap();
+        let postgres: HostedConfig = serde_json::from_str(include_str!(
+            "../../../deploy/hosted/example-postgres-s3.json"
+        ))
+        .unwrap();
+        sqlite.validate().unwrap();
+        postgres.validate().unwrap();
+        assert!(sqlite.state.is_sqlite());
+        assert!(postgres.state.is_postgres());
+        assert_eq!(
+            crate::storage::state_fingerprints(&sqlite, true).unwrap(),
+            crate::storage::state_fingerprints(&postgres, true).unwrap()
+        );
+        let mut changed = serde_json::to_value(sqlite).unwrap();
+        changed["state"]["capacities"]["max_receipts"] = json!(100_001);
+        let changed: HostedConfig = serde_json::from_value(changed).unwrap();
+        assert_ne!(
+            crate::storage::state_fingerprints(&changed, true).unwrap(),
+            crate::storage::state_fingerprints(&postgres, true).unwrap()
+        );
+        let mut legacy = serde_json::to_value(fixture(TempDir::new().unwrap().path())).unwrap();
+        legacy.as_object_mut().unwrap().remove("state");
+        let legacy: HostedConfig = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.state.enabled());
+    }
+
+    #[test]
     fn s3_rejects_root_instead_of_silently_ignoring_a_namespace_boundary() {
         let mut config: HostedConfig =
             serde_json::from_str(include_str!("../../../deploy/hosted/example-s3.json")).unwrap();

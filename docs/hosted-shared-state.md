@@ -1,10 +1,24 @@
 # Durable hosted state, quotas, retention and publish events
 
 [ADR 0015](adr/0015-hosted-platform-completion.md) accepts this opt-in extension.
-The [complete S3 configuration](../deploy/hosted/example-shared-s3.json) combines
+The [complete SQLite S3 configuration](../deploy/hosted/example-sqlite-s3.json) combines
 one trusted platform identity, tenant-prefix quotas, run-artifact retention and
 publish events. Proxy delivery remains its default. This is artifact publication
 and coordination, not the platform's mutable agent workspace.
+
+## Backend choice
+
+| Backend | Use case | Metadata storage |
+| --- | --- | --- |
+| `sqlite` | Recommended new standalone durable deployment | Bundled SQLite with indexed records and transactional counters |
+| `postgres` | Platforms with an operated PostgreSQL service | Indexed PostgreSQL records with transactional counters |
+| `shared_filesystem` | Existing bounded pilots and small retained histories | One bounded JSON snapshot on the staging volume |
+
+All use one replica and durable local Linux staging. The
+[SQLite guide](hosted-sqlite-state.md) covers the packaged backend and offline
+upgrade to PostgreSQL. The [PostgreSQL guide](hosted-postgres-state.md) covers
+external database configuration and recovery. Authentication and artifact
+semantics are the same. Existing omitted or disabled state stays disabled.
 
 ## Deployment contract
 
@@ -16,7 +30,7 @@ fencing token to prevent a stale writer from replacing newer state. Production
 multi-replica support remains deferred until those guarantees are implemented
 and tested. The private deployment renderer enforces one replica and `Recreate`.
 
-`state.mode: "shared_filesystem"` requires a dedicated, existing, canonical
+All durable state modes require a dedicated, existing, canonical
 absolute directory owned by the service UID, with mode 0700. Use a local Linux
 filesystem on node-local storage or a block volume attached to one node. A
 CSI-provisioned block volume can meet this contract when it is formatted and
@@ -37,14 +51,16 @@ All processes in a qualification test must mount the same directory.
 Shared mode supports S3 artifact storage. Local artifact storage retains the
 existing single-process mode when state is omitted or disabled.
 
-The global cross-process lock protects manifest transitions only. Each transfer
-holds its own stage inode lock during upload, hashing, download preparation and
-publication. Detached filesystem workers retain that transfer lock until their
-work actually ends, including after request cancellation. Slow transfer I/O
-therefore does not hold the global manifest lock. Contending metadata operations
-can still return `unavailable` after a bounded wait. HTTP request concurrency
-limits remain per process. Transfer reservations and staged-byte limits are
-shared through the manifest.
+In `shared_filesystem` mode, the global cross-process lock protects manifest
+transitions only. SQLite and PostgreSQL instead use per-record database
+transactions. Every durable backend retains a transfer's stage inode lock during
+upload, hashing, download preparation and publication. Detached filesystem
+workers retain that transfer lock until their work actually ends, including
+after request cancellation. Slow transfer I/O therefore does not hold the global
+metadata lock. Contending metadata operations can still return `unavailable`
+after a bounded wait. HTTP request concurrency limits remain per process.
+Transfer reservations and staged-byte limits are persisted in the selected
+metadata backend.
 
 The service fingerprints state-relevant storage, identity, grants, limits,
 delivery, quota and event configuration. A process with different policy fails
@@ -141,7 +157,7 @@ attempt budget on the actual backend. A slow or unavailable filesystem can
 still retain the manifest lock during a metadata operation, or a transfer's
 stage lock during its I/O, until the OS operation finishes.
 
-Receipt, committed accounting and event creation are one manifest transaction.
+Receipt, committed accounting and event creation are one metadata transaction.
 Successful `complete_upload` retries return the same receipt for the same owner
 for 24 hours. Original attribution is preserved and cannot be replaced. The
 normal token scope and ownership checks still apply to retries. Recovery of an
@@ -156,9 +172,9 @@ stage inode lock is no longer held. Live response bodies and detached filesystem
 workers retain their locks and HTTP resource leases until work actually ends,
 including after request cancellation.
 
-## Fixed accounting limits
+## Filesystem accounting limits
 
-These bounds are global to one state directory, in addition to configured
+These filesystem-backend bounds are global to one state directory, in addition to configured
 tenant quotas and transfer limits. They are not configurable throughput targets.
 
 | Collection | Bound and release condition |
@@ -181,7 +197,44 @@ on managed run prefixes, with volume comfortably below both the daily receipt
 limit and the total object limit. There is no hosted administrative delete or
 outbox-management API. Do not delete S3 objects or edit the manifest to evade a
 limit. Preserve the state and follow coordinated operator recovery when needed.
-Higher throughput, dynamic limits and administration APIs are deferred work.
+Use SQLite or PostgreSQL for larger publication and retained-object capacity.
+Dynamic policy changes and administration APIs remain separate work.
+
+## Filesystem cost at growing state sizes
+
+Each shared-state transaction reads and validates the whole JSON manifest while
+holding the global lock. Each commit serializes and durably replaces the whole
+manifest. Quota admission also scans reservations and committed objects for each
+matching quota. These operations therefore do work proportional to retained
+state, even with one replica. Moving transfer I/O outside the lock does not
+remove this metadata bottleneck.
+
+Object reads, listing, cursor operations and readiness also acquire this lock.
+A growing ledger can therefore delay those operations as well as publication,
+and lock contention can exhaust their bounded wait. The count limits above are
+not evidence of acceptable latency near those limits. Raising them alone is
+unsafe as a scaling fix because it permits more work under the same global lock.
+
+Before a bounded pilot, load-test the intended Linux filesystem and provider at
+the expected retained-object count, recent-publication count and burst concurrency.
+Include publication, reads, listing and readiness, and record latency, lock waits
+and failures. Establish capacity headroom against both the measured workload and
+the fixed limits. No new performance measurements are claimed here.
+
+## PostgreSQL implementation and remaining scope
+
+The [PostgreSQL backend](hosted-postgres-state.md) implements per-record
+transactions, indexed reads and bounded maintenance, atomic quota counters,
+configurable publication capacities, and an offline JSON import. Transfer and
+provider I/O remains outside database transactions. The filesystem backend uses
+the same typed transaction interface while keeping its original snapshot format.
+
+[Issue #270](https://github.com/infimount/infimount/issues/270) remains open for its
+broader capability matrix, per-tenant receipt capacities and multi-replica
+requirements. The first PostgreSQL implementation retains one replica and the
+local stage inode-lock contract. Redis and cross-host staging are separate work.
+PostgreSQL metadata alone cannot fence a stale worker's provider writes or make
+its local staged bytes available on another host.
 
 ## Retention
 

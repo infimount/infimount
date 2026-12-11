@@ -23,8 +23,8 @@ use crate::delegation::DelegatedIssuer;
 use crate::error::{HostedError, Result};
 use crate::shared_io::SharedFile;
 use crate::state::{
-    GrantRecord, ReservationKind, ReservationPhase, ReservationRecord, SharedState,
-    StateTransaction,
+    GrantRecord, ReservationKind, ReservationPhase, ReservationRecord, SharedState, StateStore,
+    StoreTransaction,
 };
 use crate::storage::{map_core, validate_content_type, ObjectIdentity, StoragePlane};
 
@@ -33,6 +33,8 @@ pub(crate) struct SharedTransfers {
     storage: Arc<StoragePlane>,
     state: SharedState,
     issuer: Option<DelegatedIssuer>,
+    reclaim_cursor: Arc<Mutex<Option<String>>>,
+    stage_scan: Arc<Mutex<Option<std::fs::ReadDir>>>,
     recovery_cursor: Arc<Mutex<Option<String>>>,
     retention_cursor: Arc<Mutex<Option<String>>>,
 }
@@ -149,91 +151,52 @@ impl SharedTransfers {
             storage,
             state,
             issuer,
+            reclaim_cursor: Arc::new(Mutex::new(None)),
+            stage_scan: Arc::new(Mutex::new(None)),
             recovery_cursor: Arc::new(Mutex::new(None)),
             retention_cursor: Arc::new(Mutex::new(None)),
         }
     }
 
-    fn owned(&self, tx: &StateTransaction, principal: &Principal, id: &str) -> Result<GrantRecord> {
+    async fn owned(
+        &self,
+        tx: &mut StoreTransaction,
+        principal: &Principal,
+        id: &str,
+    ) -> Result<GrantRecord> {
         principal.ensure_live()?;
         if Uuid::parse_str(id).is_err() {
             return Err(HostedError::NotFound);
         }
-        let grant = tx.document.grants.get(id).ok_or(HostedError::NotFound)?;
+        let grant = tx.grant(id).await?.ok_or(HostedError::NotFound)?;
         if grant.owner != principal.owner_key() {
             return Err(HostedError::NotFound);
         }
-        self.validate_pair(tx, id, grant)?;
-        let publishing = tx
-            .document
-            .reservations
-            .get(id)
-            .is_some_and(|r| r.phase == ReservationPhase::Publishing);
+        let publishing = self.validate_pair(tx, id, &grant).await?;
         if grant.expires_at <= crate::now_epoch_seconds() && !publishing {
             return Err(HostedError::NotFound);
         }
-        Ok(grant.clone())
+        Ok(grant)
     }
 
-    fn validate_pair(&self, tx: &StateTransaction, id: &str, grant: &GrantRecord) -> Result<()> {
-        let data = decode(grant)?;
-        if data.audit_identity.audit_only().owner_key() != grant.owner {
-            return Err(HostedError::Unavailable);
-        }
-        if grant.kind == "completed" {
-            let receipt = tx
-                .document
-                .receipts
-                .get(id)
-                .ok_or(HostedError::Unavailable)?;
-            if receipt.owner != grant.owner
-                || receipt.size_bytes != data.size
-                || receipt.sha256 != data.sha256
-                || data.status != "committed"
-                || data.receipt.is_none()
-            {
-                return Err(HostedError::Unavailable);
-            }
-            return Ok(());
-        }
-        let reservation = tx
-            .document
-            .reservations
-            .get(id)
-            .ok_or(HostedError::Unavailable)?;
-        let storage = self
-            .storage
-            .config()
-            .storages
-            .iter()
-            .find(|s| s.record.id == reservation.storage_id)
-            .ok_or(HostedError::Unavailable)?;
-        if reservation.owner != grant.owner
-            || reservation.size_bytes != data.size
-            || reservation.sha256 != data.sha256
-            || grant.canonical != format!("/{}/{}", storage.record.name, reservation.path)
-            || reservation.expires_at != grant.expires_at
-            || !matches!(
-                (grant.kind.as_str(), reservation.kind),
-                ("upload", ReservationKind::Upload) | ("download", ReservationKind::Download)
-            )
-        {
-            return Err(HostedError::Unavailable);
-        }
-        if let Some(key) = &data.stage_key {
-            if key != &crate::presign::staging_key(grant.expires_at, id)? || grant.kind != "upload"
-            {
-                return Err(HostedError::Unavailable);
-            }
-        }
-        if data
-            .identity
-            .as_ref()
-            .is_some_and(|identity| identity.size != data.size)
-        {
-            return Err(HostedError::Unavailable);
-        }
-        Ok(())
+    async fn validate_pair(
+        &self,
+        tx: &mut StoreTransaction,
+        id: &str,
+        grant: &GrantRecord,
+    ) -> Result<bool> {
+        let (reservation, receipt) = if grant.kind == "completed" {
+            (None, tx.receipt(id).await?)
+        } else {
+            (tx.reservation(id).await?, None)
+        };
+        validate_transfer_pair(
+            self.storage.config(),
+            id,
+            grant,
+            reservation.as_ref(),
+            receipt.as_ref(),
+        )
     }
 
     fn attribution(
@@ -248,7 +211,7 @@ impl SharedTransfers {
             .transpose()
     }
 
-    // Acquire while holding the manifest lock, then keep only this inode locked
+    // Acquire inside the metadata write transaction, then keep this inode locked
     // through streaming and publication. Maintenance and competing operations
     // must take the same lock before touching a stage or releasing its quota.
     fn claim_stage(&self, id: &str, create: bool) -> Result<File> {
@@ -265,31 +228,31 @@ impl SharedTransfers {
     }
 
     async fn discard_reserved(&self, id: &str, stage_lock: Option<File>) -> Result<()> {
-        let mut tx = self.state.lock().await?;
+        let mut tx = self.state.transaction().await?;
         if tx
-            .document
-            .reservations
-            .get(id)
+            .reservation(id)
+            .await?
             .is_some_and(|r| r.phase == ReservationPhase::Reserved)
         {
             // Mark the terminal transfer before releasing our inode lock.
             // A failed/canceled core writer can still hold a duplicate until
             // its last filesystem operation drains. Keep its quota charged.
-            if let Some(grant) = tx.document.grants.get_mut(id) {
-                let mut data = decode(grant)?;
+            if let Some(mut grant) = tx.grant(id).await? {
+                let mut data = decode(&grant)?;
                 data.status = "discarding".into();
                 grant.data = encode(&data)?;
+                tx.put_grant(id, grant).await?;
             }
             drop(stage_lock);
             let file = match self.claim_stage(id, false) {
                 Ok(file) => Some(file),
                 Err(HostedError::NotFound) => None,
-                Err(HostedError::Conflict) => return tx.commit(),
+                Err(HostedError::Conflict) => return tx.commit().await,
                 Err(error) => return Err(error),
             };
             self.state.remove_stage(id)?;
-            tx.release_reservation(id)?;
-            tx.commit()?;
+            tx.release_reservation(id).await?;
+            tx.commit().await?;
             drop(file);
         }
         Ok(())
@@ -318,8 +281,8 @@ impl SharedTransfers {
         output: &mut Option<ActingFor>,
     ) -> Result<()> {
         *output = None;
-        let tx = self.state.lock().await?;
-        let grant = self.owned(&tx, principal, id)?;
+        let mut tx = self.state.read_transaction().await?;
+        let grant = self.owned(&mut tx, principal, id).await?;
         *output = self.attribution(principal, &grant)?;
         if requested.is_some() && requested != output.as_ref() {
             return Err(HostedError::InvalidRequest);
@@ -360,7 +323,7 @@ impl SharedTransfers {
             return Err(HostedError::Conflict);
         }
         let id = Uuid::new_v4().to_string();
-        let mut tx = self.state.lock().await?;
+        let mut tx = self.state.transaction().await?;
         tx.reserve(
             &id,
             ReservationRecord {
@@ -374,7 +337,8 @@ impl SharedTransfers {
                 phase: ReservationPhase::Reserved,
             },
             &self.storage.config().limits,
-        )?;
+        )
+        .await?;
         let stage_key = if presigned {
             Some(crate::presign::staging_key(expires_at, &id)?)
         } else {
@@ -390,8 +354,8 @@ impl SharedTransfers {
             identity: None,
             receipt: None,
         };
-        tx.document.grants.insert(
-            id.clone(),
+        tx.put_grant(
+            &id,
             GrantRecord {
                 owner: context.principal.owner_key(),
                 canonical: path.into(),
@@ -400,8 +364,9 @@ impl SharedTransfers {
                 kind: "upload".into(),
                 data: encode(&data)?,
             },
-        );
-        tx.commit()?;
+        )
+        .await?;
+        tx.commit().await?;
         drop(tx);
         let mut response = json!({"upload_id":id,"url":format!("{}/uploads/{id}",self.storage.config().public_url),"method":"PUT","requires_authorization":true,"delivery":"proxy","expires_seconds":expires_at.saturating_sub(crate::now_epoch_seconds()),"expires_at_unix_seconds":expires_at,"size_bytes":size,"sha256":sha256,"state":"created"});
         if let Some(key) = stage_key {
@@ -449,8 +414,8 @@ impl SharedTransfers {
         id: &str,
         body: Body,
     ) -> Result<Value> {
-        let mut tx = self.state.lock().await?;
-        let mut grant = self.owned(&tx, principal, id)?;
+        let mut tx = self.state.transaction().await?;
+        let mut grant = self.owned(&mut tx, principal, id).await?;
         let mut audit = self.audit(principal, &grant, "artifact_upload")?;
         // Preserve the actual result of every owned attempt. Drop is only the
         // cancellation fallback, not the record for an ordinary early denial.
@@ -467,11 +432,11 @@ impl SharedTransfers {
             let stage_lock = self.claim_stage(id, true)?;
             data.status = "uploading".into();
             grant.data = encode(&data)?;
-            tx.document.grants.insert(id.into(), grant.clone());
-            tx.commit()?;
+            tx.put_grant(id, grant.clone()).await?;
+            tx.commit().await?;
             drop(tx);
             let result = async {
-                let file = SharedFile::new(self.state.open_stage(id)?);
+                let file = SharedFile::new(self.state.open_stage(id)?, self.state.clone());
                 file.truncate(&stage_lock).await?;
                 let mut digest = Sha256::new();
                 let mut received = 0_u64;
@@ -495,12 +460,12 @@ impl SharedTransfers {
                 }
                 file.sync_all(&stage_lock).await?;
                 sync_staging(&self.state, &stage_lock).await?;
-                let mut tx = self.state.lock().await?;
-                self.owned(&tx, principal, id)?;
+                let mut tx = self.state.transaction().await?;
+                self.owned(&mut tx, principal, id).await?;
                 data.status = "ready".into();
                 grant.data = encode(&data)?;
-                tx.document.grants.insert(id.into(), grant);
-                tx.commit()?;
+                tx.put_grant(id, grant).await?;
+                tx.commit().await?;
                 Ok(json!({"upload_id":id,"state":"ready","received_bytes":received,"sha256":data.sha256}))
             }.await;
             if result.is_err() {
@@ -578,9 +543,9 @@ impl SharedTransfers {
         if file.metadata().map_err(|_| HostedError::Unavailable)?.len() != data.size {
             return Err(HostedError::Conflict);
         }
-        let file = SharedFile::new(file);
+        let file = SharedFile::new(file, self.state.clone());
         let mut stage = StagedFile::temporary(data.size).map_err(map_core)?;
-        stage.set_resource_retention(retain_stage(stage_lock)?);
+        stage.set_resource_retention(retain_stage(stage_lock, &self.state)?);
         loop {
             let buffer = file.read(stage_lock, STREAM_BUFFER_BYTES).await?;
             if buffer.is_empty() {
@@ -595,10 +560,10 @@ impl SharedTransfers {
     async fn persist_stage(&self, stage_lock: &File, id: &str, stage: &StagedFile) -> Result<()> {
         // Never replace the locked inode. All operations and the reaper use it
         // to keep this reservation charged while detached file work finishes.
-        let file = SharedFile::new(self.state.open_stage(id)?);
+        let file = SharedFile::new(self.state.open_stage(id)?, self.state.clone());
         file.truncate(stage_lock).await?;
         let mut reader = stage
-            .reader_with_retention(0, stage.size(), retain_stage(stage_lock)?)
+            .reader_with_retention(0, stage.size(), retain_stage(stage_lock, &self.state)?)
             .map_err(map_core)?;
         let mut buffer = vec![0; STREAM_BUFFER_BYTES];
         let mut received = 0_u64;
@@ -631,11 +596,11 @@ impl SharedTransfers {
         let mut audit = None;
         let result = async {
             // Concurrent completion remains idempotent, but waiting for this one
-            // transfer must never hold the manifest lock needed by other requests.
+            // transfer must never hold the metadata lock needed by other requests.
             let deadline = Instant::now() + Duration::from_secs(5);
             let (mut grant, mut data, stage_lock, publishing) = loop {
-                let tx = self.state.lock().await?;
-                let grant = self.owned(&tx, principal, id)?;
+                let mut tx = self.state.transaction().await?;
+                let grant = self.owned(&mut tx, principal, id).await?;
                 if audit.is_none() {
                     audit = Some(self.audit(principal, &grant, "artifact_commit")?);
                 }
@@ -649,9 +614,8 @@ impl SharedTransfers {
                     return Err(HostedError::Conflict);
                 }
                 let publishing = tx
-                    .document
-                    .reservations
-                    .get(id)
+                    .reservation(id)
+                    .await?
                     .is_some_and(|r| r.phase == ReservationPhase::Publishing);
                 if !publishing && data.stage_key.is_none() && data.status == "created" {
                     return Err(HostedError::Conflict);
@@ -684,16 +648,16 @@ impl SharedTransfers {
                         data.size,
                         &data.sha256,
                         data.content_type.as_deref(),
-                        retain_stage(&stage_lock)?,
+                        retain_stage(&stage_lock, &self.state)?,
                     )
                     .await?;
                 self.persist_stage(&stage_lock, id, &stage).await?;
                 data.status = "ready".into();
                 grant.data = encode(&data)?;
-                let mut tx = self.state.lock().await?;
-                self.owned(&tx, principal, id)?;
-                tx.document.grants.insert(id.into(), grant.clone());
-                tx.commit()?;
+                let mut tx = self.state.transaction().await?;
+                self.owned(&mut tx, principal, id).await?;
+                tx.put_grant(id, grant.clone()).await?;
+                tx.commit().await?;
             }
             if data.status != "ready" {
                 return Err(HostedError::Conflict);
@@ -701,12 +665,12 @@ impl SharedTransfers {
             let mut stage = self.import_shared(&stage_lock, id, &data).await?;
             self.storage
                 .authorize(principal, &grant.canonical, McpOperation::Write)?;
-            let mut tx = self.state.lock().await?;
-            self.owned(&tx, principal, id)?;
+            let mut tx = self.state.transaction().await?;
+            self.owned(&mut tx, principal, id).await?;
             // This fsynced intent is the acceptance point. The inode lock keeps
             // another completer or recovery pass away until I/O finishes.
-            tx.begin_publication(id)?;
-            tx.commit()?;
+            tx.begin_publication(id).await?;
+            tx.commit().await?;
             drop(tx);
             let commit = self
                 .storage
@@ -716,7 +680,7 @@ impl SharedTransfers {
                     &mut stage,
                     data.content_type.as_deref(),
                     None,
-                    retain_stage(&stage_lock)?,
+                    retain_stage(&stage_lock, &self.state)?,
                 )
                 .await;
             if let Err(error) = commit {
@@ -747,25 +711,15 @@ impl SharedTransfers {
         id: &str,
         recovered: bool,
     ) -> Result<Value> {
-        let tx = self.state.lock().await?;
-        let reservation = tx
-            .document
-            .reservations
-            .get(id)
-            .cloned()
-            .ok_or(HostedError::NotFound)?;
+        let mut tx = self.state.read_transaction().await?;
+        let reservation = tx.reservation(id).await?.ok_or(HostedError::NotFound)?;
         if reservation.kind != ReservationKind::Upload
             || reservation.phase != ReservationPhase::Publishing
         {
             return Err(HostedError::Conflict);
         }
-        let mut grant = tx
-            .document
-            .grants
-            .get(id)
-            .cloned()
-            .ok_or(HostedError::Unavailable)?;
-        self.validate_pair(&tx, id, &grant)?;
+        let mut grant = tx.grant(id).await?.ok_or(HostedError::Unavailable)?;
+        self.validate_pair(&mut tx, id, &grant).await?;
         let mut data = decode(&grant)?;
         let audit_principal = data.audit_identity.audit_only();
         if audit_principal.owner_key() != grant.owner {
@@ -811,28 +765,28 @@ impl SharedTransfers {
         }
         let identity = identity.ok_or(HostedError::Unavailable)?;
         let now = crate::now_epoch_seconds();
-        let mut tx = self.state.lock().await?;
-        self.validate_pair(&tx, id, &grant)?;
+        let mut tx = self.state.transaction().await?;
+        self.validate_pair(&mut tx, id, &grant).await?;
         tx.complete_publication(
             id,
             identity.version,
             identity.etag,
             now,
             self.storage.config().events.enabled(),
-        )?;
+        )
+        .await?;
         let response = json!({"upload_id":id,"state":"committed","path":grant.canonical,"written_bytes":data.size,"sha256":data.sha256,"content_type":data.content_type.as_deref().unwrap_or("application/octet-stream"),"overwrite":false});
         data.receipt = Some(response.clone());
         data.status = "committed".into();
         grant.kind = "completed".into();
         grant.expires_at = tx
-            .document
-            .receipts
-            .get(id)
+            .receipt(id)
+            .await?
             .ok_or(HostedError::Internal)?
             .expires_at;
         grant.data = encode(&data)?;
-        tx.document.grants.insert(id.into(), grant);
-        tx.commit()?;
+        tx.put_grant(id, grant).await?;
+        tx.commit().await?;
         if recovered {
             AuditContext::new(&audit_principal, attribution.as_ref()).record(
                 "artifact_recovery",
@@ -847,8 +801,8 @@ impl SharedTransfers {
     }
 
     pub(crate) async fn abort(&self, principal: &Principal, id: &str) -> Result<Value> {
-        let tx = self.state.lock().await?;
-        let grant = self.owned(&tx, principal, id)?;
+        let mut tx = self.state.transaction().await?;
+        let grant = self.owned(&mut tx, principal, id).await?;
         let mut audit = self.audit(principal, &grant, "artifact_abort")?;
         let result = async {
             self.storage
@@ -856,9 +810,8 @@ impl SharedTransfers {
             let data = decode(&grant)?;
             if grant.kind != "upload"
                 || tx
-                    .document
-                    .reservations
-                    .get(id)
+                    .reservation(id)
+                    .await?
                     .is_none_or(|r| r.phase != ReservationPhase::Reserved)
             {
                 return Err(HostedError::Conflict);
@@ -889,20 +842,14 @@ impl SharedTransfers {
             .storage
             .prepare_read(context.principal, path, true)
             .await?;
-        let mut tx = self.state.lock().await?;
-        tx.ensure_object_live(
-            &source.object.storage.record.id,
-            &source.object.relative,
-            crate::now_epoch_seconds(),
-        )?;
+        let mut tx = self.state.transaction().await?;
         if let Some(deadline) = tx
-            .document
-            .objects
-            .get(&crate::state::object_key(
+            .ensure_object_live(
                 &source.object.storage.record.id,
                 &source.object.relative,
-            ))
-            .and_then(|o| o.expires_at)
+                crate::now_epoch_seconds(),
+            )
+            .await?
         {
             expires_at = expires_at.min(deadline);
         }
@@ -920,7 +867,8 @@ impl SharedTransfers {
                 phase: ReservationPhase::Reserved,
             },
             &self.storage.config().limits,
-        )?;
+        )
+        .await?;
         let mut data = TransferData {
             audit_identity: AuditIdentity::from_principal(context.principal),
             size: source.identity.size,
@@ -940,12 +888,12 @@ impl SharedTransfers {
             data: encode(&data)?,
         };
         let stage_lock = self.claim_stage(&id, true)?;
-        tx.document.grants.insert(id.clone(), grant.clone());
-        tx.commit()?;
+        tx.put_grant(&id, grant.clone()).await?;
+        tx.commit().await?;
         drop(tx);
         let result = async {
             let mut stage = StagedFile::temporary(data.size).map_err(map_core)?;
-            stage.set_resource_retention(retain_stage(&stage_lock)?);
+            stage.set_resource_retention(retain_stage(&stage_lock, &self.state)?);
             let mut reader = source.reader(0,data.size).await?;
             let mut buffer = vec![0;STREAM_BUFFER_BYTES];
             loop {
@@ -972,13 +920,13 @@ impl SharedTransfers {
             context.principal.ensure_live()?;
             if crate::now_epoch_seconds() >= expires_at { return Err(HostedError::NotFound); }
             self.storage.check_identity(context.principal,&source.object,&source.identity,true).await?;
-            let mut tx = self.state.lock().await?;
-            self.owned(&tx, context.principal, &id)?;
-            tx.ensure_object_live(&source.object.storage.record.id, &source.object.relative, crate::now_epoch_seconds())?;
-            tx.document.reservations.get_mut(&id).ok_or(HostedError::Internal)?.sha256=data.sha256.clone();
+            let mut tx = self.state.transaction().await?;
+            self.owned(&mut tx, context.principal, &id).await?;
+            tx.ensure_object_live(&source.object.storage.record.id, &source.object.relative, crate::now_epoch_seconds()).await?;
+            tx.update_reservation_digest(&id, &data.sha256).await?;
             grant.data = encode(&data)?;
-            tx.document.grants.insert(id.clone(),grant);
-            tx.commit()?;
+            tx.put_grant(&id, grant).await?;
+            tx.commit().await?;
             let mut response = json!({"download_id":id,"url":url,"delivery":delivery,"requires_authorization":true,"single_use":true,"expires_seconds":expires_at.saturating_sub(crate::now_epoch_seconds()),"expires_at_unix_seconds":expires_at,"size_bytes":data.size,"sha256":data.sha256,"content_type":"application/octet-stream"});
             if delivery == "delegated" { response["redeem_url"] = json!(redeem_url); response["authorization_audience"] = json!(self.storage.config().auth.audience); }
             Ok(response)
@@ -995,8 +943,8 @@ impl SharedTransfers {
         id: &str,
         range: Option<&str>,
     ) -> Result<Response> {
-        let tx = self.state.lock().await?;
-        let mut grant = self.owned(&tx, principal, id)?;
+        let mut tx = self.state.transaction().await?;
+        let mut grant = self.owned(&mut tx, principal, id).await?;
         let mut audit = Some(self.audit(principal, &grant, "artifact_download")?);
         let result = async {
             let mut data = decode(&grant)?;
@@ -1021,17 +969,18 @@ impl SharedTransfers {
             self.storage
                 .check_identity(principal, &source.object, &source.identity, true)
                 .await?;
-            let mut tx = self.state.lock().await?;
-            self.owned(&tx, principal, id)?;
+            let mut tx = self.state.transaction().await?;
+            self.owned(&mut tx, principal, id).await?;
             tx.ensure_object_live(
                 &source.object.storage.record.id,
                 &source.object.relative,
                 crate::now_epoch_seconds(),
-            )?;
+            )
+            .await?;
             data.status = "claimed".into();
             grant.data = encode(&data)?;
-            tx.document.grants.insert(id.into(), grant.clone());
-            tx.commit()?;
+            tx.put_grant(id, grant.clone()).await?;
+            tx.commit().await?;
             drop(tx);
             let cleanup = Arc::new(SharedCleanup {
                 state: self.state.clone(),
@@ -1162,80 +1111,85 @@ impl SharedTransfers {
     }
 
     async fn maintain_state(&self, schedule: MaintenanceSchedule) -> Result<()> {
-        // The ordinary lock wait permits five seconds. The maintenance budget
-        // can be only one second, so every lock acquisition is bounded by the
-        // same absolute schedule as the network work it protects.
-        let mut tx = tokio::time::timeout_at(schedule.lock_deadline, self.state.lock())
-            .await
-            .map_err(|_| HostedError::Unavailable)??;
+        // Each query returns a bounded batch. These scheduling cursors carry no
+        // authority and advance past busy or broken entries so later work runs.
+        let reclaim_after = self
+            .reclaim_cursor
+            .lock()
+            .map_err(|_| HostedError::Unavailable)?
+            .clone();
+        let recovery_after = self
+            .recovery_cursor
+            .lock()
+            .map_err(|_| HostedError::Unavailable)?
+            .clone();
+        let retention_after = self
+            .retention_cursor
+            .lock()
+            .map_err(|_| HostedError::Unavailable)?
+            .clone();
         let now = crate::now_epoch_seconds();
         let mut first_error = None;
-        // Preparing and claimed downloads retain their stage's inode lock,
-        // including detached file workers. Once it is absent the transfer was
-        // abandoned and can be reclaimed without waiting for its TTL.
-        let mut reclaim = Vec::new();
-        for (id, grant) in &tx.document.grants {
-            match decode(grant) {
-                Ok(data)
-                    if data.status == "discarding"
-                        || (grant.kind == "download"
-                            && matches!(data.status.as_str(), "preparing" | "claimed")) =>
-                {
-                    reclaim.push(id.clone())
+        let (pending, expired_objects) = tokio::time::timeout_at(schedule.lock_deadline, async {
+            let mut tx = self.state.transaction().await?;
+            tx.prune(now, 128).await?;
+            let reclaim = tx
+                .reclaim_candidates(now, reclaim_after.as_deref(), 128)
+                .await?;
+            for id in reclaim {
+                *self
+                    .reclaim_cursor
+                    .lock()
+                    .map_err(|_| HostedError::Unavailable)? = Some(id.clone());
+                // Preparing and claimed downloads retain their inode lease,
+                // including detached workers. Only its absence permits release.
+                let cleanup = async {
+                    let file = match self.claim_stage(&id, false) {
+                        Ok(file) => Some(file),
+                        Err(HostedError::NotFound) => None,
+                        Err(HostedError::Conflict) => return Ok(()),
+                        Err(error) => return Err(error),
+                    };
+                    self.state.remove_stage(&id)?;
+                    tx.release_reservation(&id).await?;
+                    drop(file);
+                    Ok(())
                 }
-                Ok(_) => {}
-                Err(error) => {
+                .await;
+                if let Err(error) = cleanup {
                     first_error.get_or_insert(error);
                 }
             }
-        }
-        reclaim.extend(tx.prune(now));
-        reclaim.sort();
-        reclaim.dedup();
-        for id in reclaim {
-            let cleanup = (|| {
-                let file = match self.claim_stage(&id, false) {
-                    Ok(file) => Some(file),
-                    Err(HostedError::NotFound) => None,
-                    Err(HostedError::Conflict) => return Ok(()),
-                    Err(error) => return Err(error),
-                };
-                self.state.remove_stage(&id)?;
-                tx.release_reservation(&id)?;
-                drop(file);
-                Ok(())
-            })();
-            if let Err(error) = cleanup {
+            let pending = tx
+                .publishing_candidates(recovery_after.as_deref(), 16)
+                .await?;
+            let expired = tx
+                .mark_expired_objects(now, retention_after.as_deref(), 16)
+                .await?;
+            tx.commit().await?;
+            Ok::<_, HostedError>((pending, expired))
+        })
+        .await
+        .map_err(|_| HostedError::Unavailable)??;
+
+        // The directory iterator survives between passes. A fixed prefix of
+        // active or malformed files cannot hide later orphaned stages forever.
+        let stage_ids = match self.stage_candidates(128, &mut first_error) {
+            Ok(ids) => ids,
+            Err(error) => {
                 first_error.get_or_insert(error);
+                Vec::new()
             }
-        }
-        let mut expired_objects = tx
-            .mark_expired_objects(now)
-            .into_iter()
-            .map(|object| {
-                (
-                    crate::state::object_key(&object.storage_id, &object.path),
-                    object,
-                )
-            })
-            .collect::<Vec<_>>();
-        tx.commit()?;
-        // Remove fsynced stages left after a committed receipt, and interrupted
-        // snapshots with no reservation. Active readers hold an inode lock.
-        match std::fs::read_dir(self.state.root().join("staging")) {
-            Err(_) => {
-                first_error.get_or_insert(HostedError::Unavailable);
-            }
-            Ok(entries) => {
-                for entry in entries.take(4096) {
+        };
+        if !stage_ids.is_empty() {
+            let cleanup = tokio::time::timeout_at(schedule.lock_deadline, async {
+                let mut tx = self.state.transaction().await?;
+                let reserved = tx.reserved_ids(&stage_ids).await?;
+                for id in stage_ids {
+                    if reserved.contains(&id) {
+                        continue;
+                    }
                     let cleanup = (|| {
-                        let entry = entry.map_err(|_| HostedError::Unavailable)?;
-                        let id = entry.file_name().to_string_lossy().into_owned();
-                        if Uuid::parse_str(&id).is_err()
-                            || tx.document.reservations.contains_key(&id)
-                        {
-                            return Ok(());
-                        }
                         let _file = match self.claim_stage(&id, false) {
                             Ok(file) => file,
                             Err(HostedError::Conflict | HostedError::NotFound) => return Ok(()),
@@ -1247,33 +1201,18 @@ impl SharedTransfers {
                         first_error.get_or_insert(error);
                     }
                 }
+                Ok::<_, HostedError>(())
+            })
+            .await
+            .unwrap_or(Err(HostedError::Unavailable));
+            if let Err(error) = cleanup {
+                first_error.get_or_insert(error);
             }
         }
-        // Run cheap local cleanup before network recovery. Rotate the bounded
-        // batch so a set of permanently conflicted intents cannot monopolize
-        // every pass. This cursor schedules work and carries no authority.
-        let mut pending = tx
-            .document
-            .reservations
-            .iter()
-            .filter(|(_, r)| r.phase == ReservationPhase::Publishing)
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        // Each network attempt opens and validates its own transaction. A
-        // failed or cancelled attempt may have renamed the manifest before a
-        // later fsync failed, so never reuse its in-memory document. Detached
-        // file workers retain only their transfer's stage lock.
-        drop(tx);
-        let last = self
-            .recovery_cursor
-            .lock()
-            .map_err(|_| HostedError::Unavailable)?
-            .clone();
-        if let Some(last) = last {
-            let offset = pending.partition_point(|id| id <= &last);
-            pending.rotate_left(offset);
-        }
-        for id in pending.into_iter().take(16) {
+
+        // Every provider operation runs outside the metadata transaction. A
+        // cancelled attempt keeps its durable intent and stage ownership.
+        for id in pending {
             if tokio::time::Instant::now() >= schedule.recovery_deadline {
                 first_error.get_or_insert(HostedError::Unavailable);
                 break;
@@ -1285,11 +1224,10 @@ impl SharedTransfers {
             let recovery = tokio::time::timeout_at(
                 schedule.attempt_deadline(schedule.recovery_deadline),
                 async {
-                    let tx = self.state.lock().await?;
+                    let mut tx = self.state.transaction().await?;
                     if !tx
-                        .document
-                        .reservations
-                        .get(&id)
+                        .reservation(&id)
+                        .await?
                         .is_some_and(|r| r.phase == ReservationPhase::Publishing)
                     {
                         return Ok(());
@@ -1310,17 +1248,7 @@ impl SharedTransfers {
                 first_error.get_or_insert(error);
             }
         }
-        let last = self
-            .retention_cursor
-            .lock()
-            .map_err(|_| HostedError::Unavailable)?
-            .clone();
-        if let Some(last) = last {
-            // mark_expired_objects preserves the document's object-key order.
-            let offset = expired_objects.partition_point(|(key, _)| key <= &last);
-            expired_objects.rotate_left(offset);
-        }
-        for (key, object) in expired_objects.into_iter().take(16) {
+        for (key, object) in expired_objects {
             if tokio::time::Instant::now() >= schedule.retention_deadline {
                 first_error.get_or_insert(HostedError::Unavailable);
                 break;
@@ -1328,14 +1256,19 @@ impl SharedTransfers {
             *self
                 .retention_cursor
                 .lock()
-                .map_err(|_| HostedError::Unavailable)? = Some(key.clone());
+                .map_err(|_| HostedError::Unavailable)? = Some(key);
             let deletion = tokio::time::timeout_at(
                 schedule.attempt_deadline(schedule.retention_deadline),
                 async {
-                    let tx = self.state.lock().await?;
-                    if !tx.document.objects.get(&key).is_some_and(|current| {
-                        current.delete_pending && current.publication_id == object.publication_id
-                    }) {
+                    let mut tx = self.state.read_transaction().await?;
+                    if !tx
+                        .object(&object.storage_id, &object.path)
+                        .await?
+                        .is_some_and(|current| {
+                            current.delete_pending
+                                && current.publication_id == object.publication_id
+                        })
+                    {
                         return Ok(());
                     }
                     drop(tx);
@@ -1347,14 +1280,19 @@ impl SharedTransfers {
                             object.etag.as_deref(),
                         )
                         .await?;
-                    let mut tx = self.state.lock().await?;
-                    if !tx.document.objects.get(&key).is_some_and(|current| {
-                        current.delete_pending && current.publication_id == object.publication_id
-                    }) {
+                    let mut tx = self.state.transaction().await?;
+                    if !tx
+                        .object(&object.storage_id, &object.path)
+                        .await?
+                        .is_some_and(|current| {
+                            current.delete_pending
+                                && current.publication_id == object.publication_id
+                        })
+                    {
                         return Ok(());
                     }
-                    tx.finish_deletion(&object)?;
-                    tx.commit()
+                    tx.finish_deletion(&object).await?;
+                    tx.commit().await
                 },
             )
             .await
@@ -1364,6 +1302,42 @@ impl SharedTransfers {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    fn stage_candidates(
+        &self,
+        limit: usize,
+        first_error: &mut Option<HostedError>,
+    ) -> Result<Vec<String>> {
+        let mut scan = self
+            .stage_scan
+            .lock()
+            .map_err(|_| HostedError::Unavailable)?;
+        if scan.is_none() {
+            *scan = Some(
+                std::fs::read_dir(self.state.root().join("staging"))
+                    .map_err(|_| HostedError::Unavailable)?,
+            );
+        }
+        let mut ids = Vec::new();
+        for _ in 0..limit {
+            let Some(entry) = scan.as_mut().and_then(Iterator::next) else {
+                *scan = None;
+                break;
+            };
+            match entry {
+                Ok(entry) => {
+                    let id = entry.file_name().to_string_lossy().into_owned();
+                    if Uuid::parse_str(&id).is_ok() {
+                        ids.push(id);
+                    }
+                }
+                Err(_) => {
+                    first_error.get_or_insert(HostedError::Unavailable);
+                }
+            }
+        }
+        Ok(ids)
     }
 }
 
@@ -1379,9 +1353,10 @@ impl Drop for SharedCleanup {
         let id = self.id.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                if let Ok(mut tx) = state.lock().await {
-                    if state.remove_stage(&id).is_ok() && tx.release_reservation(&id).is_ok() {
-                        let _ = tx.commit();
+                if let Ok(mut tx) = state.transaction().await {
+                    if state.remove_stage(&id).is_ok() && tx.release_reservation(&id).await.is_ok()
+                    {
+                        let _ = tx.commit().await;
                     }
                 }
             });
@@ -1410,19 +1385,114 @@ fn encode(data: &TransferData) -> Result<Value> {
 fn decode(grant: &GrantRecord) -> Result<TransferData> {
     serde_json::from_value(grant.data.clone()).map_err(|_| HostedError::Unavailable)
 }
-fn retain_stage(stage_lock: &File) -> Result<Option<Arc<dyn Send + Sync>>> {
+// Runtime and offline migration share the same grant-to-ledger checks. Stored
+// acting_for remains audit data and is never rechecked against current policy.
+pub(crate) fn validate_transfer_pair(
+    config: &crate::config::HostedConfig,
+    id: &str,
+    grant: &GrantRecord,
+    reservation: Option<&ReservationRecord>,
+    receipt: Option<&crate::state::PublicationReceipt>,
+) -> Result<bool> {
+    let data = decode(grant)?;
+    if data.audit_identity.audit_only().owner_key() != grant.owner {
+        return Err(HostedError::Unavailable);
+    }
+    if grant.kind == "completed" {
+        let receipt = receipt.ok_or(HostedError::Unavailable)?;
+        if receipt.owner != grant.owner
+            || receipt.size_bytes != data.size
+            || receipt.sha256 != data.sha256
+            || data.status != "committed"
+            || data.receipt.is_none()
+        {
+            return Err(HostedError::Unavailable);
+        }
+        return Ok(false);
+    }
+    let reservation = reservation.ok_or(HostedError::Unavailable)?;
+    let storage = config
+        .storages
+        .iter()
+        .find(|storage| storage.record.id == reservation.storage_id)
+        .ok_or(HostedError::Unavailable)?;
+    if reservation.owner != grant.owner
+        || reservation.size_bytes != data.size
+        || reservation.sha256 != data.sha256
+        || grant.canonical != format!("/{}/{}", storage.record.name, reservation.path)
+        || reservation.expires_at != grant.expires_at
+        || !matches!(
+            (grant.kind.as_str(), reservation.kind),
+            ("upload", ReservationKind::Upload) | ("download", ReservationKind::Download)
+        )
+    {
+        return Err(HostedError::Unavailable);
+    }
+    if let Some(key) = &data.stage_key {
+        if key != &crate::presign::staging_key(grant.expires_at, id)? || grant.kind != "upload" {
+            return Err(HostedError::Unavailable);
+        }
+    }
+    if data
+        .identity
+        .as_ref()
+        .is_some_and(|identity| identity.size != data.size)
+    {
+        return Err(HostedError::Unavailable);
+    }
+    Ok(reservation.phase == ReservationPhase::Publishing)
+}
+
+pub(crate) fn validate_import_pairs(
+    document: &crate::state::StateDocument,
+    config: &crate::config::HostedConfig,
+) -> Result<()> {
+    for (id, grant) in &document.grants {
+        validate_transfer_pair(
+            config,
+            id,
+            grant,
+            document.reservations.get(id),
+            document.receipts.get(id),
+        )?;
+    }
+    for id in document.reservations.keys() {
+        if document
+            .grants
+            .get(id)
+            .is_none_or(|grant| grant.kind == "completed")
+        {
+            return Err(HostedError::Unavailable);
+        }
+    }
+    for id in document.receipts.keys() {
+        if document
+            .grants
+            .get(id)
+            .is_none_or(|grant| grant.kind != "completed")
+        {
+            return Err(HostedError::Unavailable);
+        }
+    }
+    Ok(())
+}
+
+fn retain_stage(stage_lock: &File, state: &SharedState) -> Result<Option<Arc<dyn Send + Sync>>> {
     Ok(Some(Arc::new((
         stage_lock
             .try_clone()
             .map_err(|_| HostedError::Unavailable)?,
         crate::transport::current_resource_lease(),
+        state.clone(),
     ))))
 }
 
 async fn sync_staging(state: &SharedState, stage_lock: &File) -> Result<()> {
     let directory =
         std::fs::File::open(state.root().join("staging")).map_err(|_| HostedError::Unavailable)?;
-    SharedFile::new(directory).sync_all(stage_lock).await
+    SharedFile::new(directory, state.clone())
+        .sync_all(stage_lock)
+        .await
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1433,6 +1503,77 @@ mod tests {
 
     use crate::config::{HostedConfig, Limits, SecretRef};
     use crate::state::StateConfig;
+
+    #[tokio::test]
+    async fn bounded_orphan_cleanup_advances_past_busy_and_invalid_stages() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_root = directory.path().join("state");
+        std::fs::create_dir(&state_root).unwrap();
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let credential = directory.path().join("test-credential");
+        std::fs::write(&credential, b"local-test-credential").unwrap();
+        let mut config: HostedConfig =
+            serde_json::from_str(include_str!("../../../deploy/hosted/example-s3.json")).unwrap();
+        for secret in config.storages[0].credentials.values_mut() {
+            *secret = SecretRef::File {
+                path: credential.clone(),
+            };
+        }
+        config.state = StateConfig::SharedFilesystem {
+            root: state_root,
+            quotas: Vec::new(),
+            retention: Vec::new(),
+        };
+        let storage = Arc::new(StoragePlane::new(Arc::new(config)).unwrap());
+        let state = storage.shared().unwrap().clone();
+        let transfers = SharedTransfers::new(storage, state.clone(), None);
+        let mut tx = state.lock().await.unwrap();
+        tx.document.initialized = true;
+        tx.document.fingerprint = "a".repeat(64);
+        tx.commit().unwrap();
+        drop(tx);
+
+        let busy_id = Uuid::new_v4().to_string();
+        let busy = state.create_stage(&busy_id).unwrap();
+        busy.try_lock().unwrap();
+        let invalid_id = Uuid::new_v4().to_string();
+        std::fs::create_dir(state.stage_path(&invalid_id).unwrap()).unwrap();
+        let orphan_ids = (0..129)
+            .map(|_| Uuid::new_v4().to_string())
+            .collect::<Vec<_>>();
+        for id in &orphan_ids {
+            drop(state.create_stage(id).unwrap());
+        }
+        let _ = transfers
+            .maintain_state(MaintenanceSchedule::new(Duration::from_secs(5)))
+            .await;
+        assert!(
+            orphan_ids
+                .iter()
+                .any(|id| state.stage_path(id).unwrap().exists()),
+            "one maintenance pass must stay within its directory batch"
+        );
+        for _ in 0..3 {
+            let _ = transfers
+                .maintain_state(MaintenanceSchedule::new(Duration::from_secs(5)))
+                .await;
+        }
+        assert!(
+            orphan_ids
+                .iter()
+                .all(|id| !state.stage_path(id).unwrap().exists()),
+            "busy and malformed stages must not hide later orphaned files"
+        );
+        assert!(state.stage_path(&busy_id).unwrap().exists());
+        assert!(state.stage_path(&invalid_id).unwrap().is_dir());
+        drop(busy);
+        for _ in 0..2 {
+            let _ = transfers
+                .maintain_state(MaintenanceSchedule::new(Duration::from_secs(5)))
+                .await;
+        }
+        assert!(!state.stage_path(&busy_id).unwrap().exists());
+    }
 
     #[tokio::test]
     async fn completion_scope_denial_audits_stored_attribution_without_consuming_the_grant() {

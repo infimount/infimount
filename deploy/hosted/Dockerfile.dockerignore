@@ -10,9 +10,15 @@
 !apps/desktop/src-tauri/**
 !scripts/
 !scripts/qualify-hosted-process.py
+!scripts/qualify-hosted-shared.py
+!scripts/qualify-hosted-postgres.py
+!scripts/qualify-hosted-sqlite.py
 !deploy/
 !deploy/hosted/
 !deploy/hosted/example-local.json
+!deploy/hosted/example-s3.json
+!deploy/hosted/example-sqlite-s3.json
+!deploy/hosted/example-postgres-s3.json
 **/target
 **/.env
 **/.env.*

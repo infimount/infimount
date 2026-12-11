@@ -17,10 +17,12 @@ async fn main() {
 async fn run() -> Result<(), HostedError> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or(HostedError::Config(
-        "usage: infimount-hosted <check|serve> [--config FILE]",
+        "usage: infimount-hosted <check|serve|migrate-state> [--config FILE]",
     ))?;
-    if command != "check" && command != "serve" {
-        return Err(HostedError::Config("expected check or serve command"));
+    if command != "check" && command != "serve" && command != "migrate-state" {
+        return Err(HostedError::Config(
+            "expected check, serve or migrate-state command",
+        ));
     }
     let path = match args.next().as_deref() {
         Some("--config") => PathBuf::from(
@@ -38,6 +40,16 @@ async fn run() -> Result<(), HostedError> {
     let config = HostedConfig::from_file(&path)?;
     if command == "check" {
         println!("Hosted configuration validated. No listener started.");
+        return Ok(());
+    }
+    if command == "migrate-state" {
+        if config.state.is_sqlite() {
+            infimount_hosted::state::migrate_to_sqlite(&config).await?;
+            println!("Hosted state migrated to SQLite. No listener started.");
+        } else {
+            infimount_hosted::state::migrate_to_postgres(&config).await?;
+            println!("Hosted state migrated to PostgreSQL. No listener started.");
+        }
         return Ok(());
     }
     infimount_hosted::transport::serve(config).await

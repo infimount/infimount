@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::config::{https_url, SecretRef};
 use crate::error::{HostedError, Result};
-use crate::state::{PublishEvent, SharedState};
+use crate::state::{PublishEvent, SharedState, StateStore};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_BYTES: usize = 8192;
@@ -214,39 +214,21 @@ impl EventDispatcher {
         }
         let lease_id = Uuid::new_v4().to_string();
         let payload = {
-            let mut transaction = self.state.lock().await?;
-            let mut changed = false;
-            for event in transaction.document.events.values_mut() {
-                if event.delivered_at.is_none()
-                    && event.failed_at.is_none()
-                    && event.leased_until <= now
-                    && event.attempts >= self.max_attempts
-                {
-                    event.failed_at = Some(now);
-                    event.lease_id = None;
-                    tracing::warn!(operation = "publish_notification", event_id = %event.payload.event_id,
-                        result = "exhausted", "notification attempts exhausted");
-                    changed = true;
-                }
+            let mut transaction = self.state.transaction().await?;
+            let lease = transaction
+                .lease_event(
+                    now,
+                    &lease_id,
+                    self.timeout.as_secs().saturating_add(6),
+                    self.max_attempts,
+                )
+                .await?;
+            if lease.changed {
+                transaction.commit().await?;
             }
-            let selected = transaction.document.events.values_mut().find(|event| {
-                event.delivered_at.is_none()
-                    && event.failed_at.is_none()
-                    && event.leased_until <= now
-                    && event.next_attempt_at <= now
-                    && event.attempts < self.max_attempts
-            });
-            let Some(event) = selected else {
-                if changed {
-                    transaction.commit()?;
-                }
+            let Some(payload) = lease.payload else {
                 return Ok(false);
             };
-            event.attempts += 1;
-            event.lease_id = Some(lease_id.clone());
-            event.leased_until = now.saturating_add(self.timeout.as_secs().saturating_add(6));
-            let payload = event.payload.clone();
-            transaction.commit()?;
             payload
         };
         let delivered = self.send(&payload).await;
@@ -262,45 +244,21 @@ impl EventDispatcher {
     }
 
     async fn acknowledge(&self, acknowledgement: &EventAcknowledgement) -> Result<()> {
-        let mut transaction = self.state.lock().await?;
-        let Some(event) = transaction
-            .document
-            .events
-            .get_mut(&acknowledgement.event_id)
-        else {
-            // A terminal record can have aged out while persistence was down.
-            return Ok(());
-        };
-        if acknowledgement.delivered || event.delivered_at.is_some() {
-            // A positive acknowledgement proves delivery of this stable event,
-            // even if its lease expired before the state lock became available.
-            event
-                .delivered_at
-                .get_or_insert(acknowledgement.observed_at);
-            event.failed_at = None;
-            event.lease_id = None;
-            event.leased_until = 0;
-            return transaction.commit();
+        let mut transaction = self.state.transaction().await?;
+        if transaction
+            .acknowledge_event(
+                &acknowledgement.event_id,
+                &acknowledgement.lease_id,
+                acknowledgement.delivered,
+                acknowledgement.observed_at,
+                self.max_attempts,
+                self.retry_seconds,
+            )
+            .await?
+        {
+            transaction.commit().await?;
         }
-        // A stale failure cannot consume or fail a newer replica's attempt.
-        if event.lease_id.as_deref() != Some(&acknowledgement.lease_id) {
-            return Ok(());
-        }
-        event.lease_id = None;
-        event.leased_until = 0;
-        if event.attempts >= self.max_attempts {
-            event.failed_at = Some(acknowledgement.observed_at);
-            tracing::warn!(operation = "publish_notification", event_id = %event.payload.event_id,
-                result = "exhausted", "notification attempts exhausted");
-        } else {
-            let multiplier = 1_u64
-                .checked_shl(event.attempts.saturating_sub(1))
-                .unwrap_or(u64::MAX);
-            event.next_attempt_at = acknowledgement
-                .observed_at
-                .saturating_add(self.retry_seconds.saturating_mul(multiplier).min(300));
-        }
-        transaction.commit()
+        Ok(())
     }
 
     async fn send(&self, payload: &PublishEvent) -> bool {

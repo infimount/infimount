@@ -813,6 +813,7 @@ where
     let mut capped = false;
     let scan_budget = page_scan_budget(limit);
     let mut examined_this_page = 0usize;
+    let mut replayed_this_page = 0usize;
 
     while let Some(object) = lister.try_next().await? {
         let full_path = object.path().to_string();
@@ -821,6 +822,21 @@ where
         }
         if skipped < skip_count {
             skipped += 1;
+            continue;
+        }
+        if resume_position.is_some_and(|after| full_path.as_str() <= after) {
+            // Some providers implement start_after inclusively. Replayed entries
+            // must not consume the signed scan allowance or move the cursor back.
+            // Bound this separate work too, and fail instead of issuing a cursor
+            // that cannot advance when a provider ignores start_after entirely.
+            replayed_this_page += 1;
+            if replayed_this_page > scan_budget {
+                return Err(opendal::Error::new(
+                    ErrorKind::Unexpected,
+                    "backend listing exceeded the cursor replay budget",
+                )
+                .into());
+            }
             continue;
         }
         // On backends without start-after, replayed cursor entries are unavoidable;
@@ -5294,15 +5310,24 @@ mod tests {
         fs::remove_dir_all(&dst_root).unwrap();
     }
 
+    #[derive(Clone, Copy)]
+    enum FlatSimStartAfter {
+        Exclusive,
+        Inclusive,
+        Ignored,
+    }
+
     /// A minimal flat service that advertises optional `start_after` continuation.
     ///
-    /// Entries are stored as a sorted map of relative paths. Listing emits keys
-    /// strictly after `OpList::start_after`, mirroring S3/GCS-style services.
+    /// Entries are stored as a sorted map of relative paths. Listing defaults to
+    /// exclusive `OpList::start_after`, with noncompliant modes for regression tests.
     struct FlatSimService {
         entries: std::collections::BTreeMap<String, u64>,
         info: opendal::raw::ServiceInfo,
         capability: opendal::Capability,
         ignored_range_chunks: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        start_after_behavior: FlatSimStartAfter,
+        listed_entries: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl std::fmt::Debug for FlatSimService {
@@ -5335,6 +5360,8 @@ mod tests {
                 info,
                 capability,
                 ignored_range_chunks: None,
+                start_after_behavior: FlatSimStartAfter::Exclusive,
+                listed_entries: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
     }
@@ -5380,6 +5407,8 @@ mod tests {
     struct FlatSimLister {
         entries: std::vec::IntoIter<(String, u64)>,
         start_after: Option<String>,
+        start_after_behavior: FlatSimStartAfter,
+        listed_entries: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl opendal::raw::oio::List for FlatSimLister {
@@ -5389,10 +5418,16 @@ mod tests {
                     return Ok(None);
                 };
                 if let Some(after) = &self.start_after {
-                    if path.as_str() <= after.as_str() {
+                    let skip = match self.start_after_behavior {
+                        FlatSimStartAfter::Exclusive => path.as_str() <= after.as_str(),
+                        FlatSimStartAfter::Inclusive => path.as_str() < after.as_str(),
+                        FlatSimStartAfter::Ignored => false,
+                    };
+                    if skip {
                         continue;
                     }
                 }
+                self.listed_entries.fetch_add(1, Ordering::SeqCst);
                 return Ok(Some(opendal::raw::oio::Entry::new(
                     &path,
                     opendal::Metadata::new(opendal::EntryMode::FILE).with_content_length(size),
@@ -5500,6 +5535,8 @@ mod tests {
                 FlatSimLister {
                     entries: entries.into_iter(),
                     start_after: args.start_after().map(str::to_string),
+                    start_after_behavior: self.start_after_behavior,
+                    listed_entries: self.listed_entries.clone(),
                 },
                 path,
                 args.recursive(),
@@ -5550,11 +5587,208 @@ mod tests {
         supports_start_after: bool,
         entries: std::collections::BTreeMap<String, u64>,
     ) -> Operator {
-        let service = Arc::new(FlatSimService::new(supports_start_after, entries));
+        flat_sim_service_operator(FlatSimService::new(supports_start_after, entries))
+    }
+
+    fn flat_sim_service_operator(service: FlatSimService) -> Operator {
         Operator::from_parts(
             opendal::OperationContext::default(),
-            service as opendal::raw::Servicer,
+            Arc::new(service) as opendal::raw::Servicer,
         )
+    }
+
+    #[tokio::test]
+    async fn start_after_pages_skip_replayed_prefix_and_keep_cursor_progress() {
+        let files = [
+            "workspace/a.txt",
+            "workspace/b/nested.txt",
+            "workspace/b/second.txt",
+            "workspace/c.txt",
+            "workspace/d/nested.txt",
+            "workspace/e.txt",
+            "workspace/f/nested.txt",
+            "workspace/g.txt",
+        ];
+        for recursive in [false, true] {
+            let expected = if recursive {
+                files.to_vec()
+            } else {
+                vec![
+                    "workspace/a.txt",
+                    "workspace/b/",
+                    "workspace/c.txt",
+                    "workspace/d/",
+                    "workspace/e.txt",
+                    "workspace/f/",
+                    "workspace/g.txt",
+                ]
+            };
+            for behavior in [
+                FlatSimStartAfter::Exclusive,
+                FlatSimStartAfter::Inclusive,
+                FlatSimStartAfter::Ignored,
+            ] {
+                let mut service = FlatSimService::new(
+                    true,
+                    files.iter().map(|path| ((*path).to_string(), 1)).collect(),
+                );
+                service.start_after_behavior = behavior;
+                let op = flat_sim_service_operator(service);
+                let mut cursor = None;
+                let mut seen = 0;
+                for chunk in expected.chunks(2) {
+                    let page = list_entries_page(&op, "workspace/", 2, cursor, recursive, 72)
+                        .await
+                        .unwrap();
+                    let paths = page
+                        .entries
+                        .iter()
+                        .map(|entry| entry.path.as_str())
+                        .collect::<Vec<_>>();
+                    assert_eq!(paths, chunk);
+                    assert!(!page.truncated);
+                    seen += chunk.len();
+                    cursor = page.next_cursor;
+                    if seen < expected.len() {
+                        let encoded = cursor.as_ref().expect("the listing must advance");
+                        assert!(encoded.starts_with(LIST_CURSOR_PREFIX));
+                        let state =
+                            decode_page_cursor(encoded, "workspace/", recursive, 72, usize::MAX)
+                                .unwrap();
+                        assert_eq!(state.scanned, seen);
+                        assert_eq!(state.position.as_deref(), chunk.last().copied());
+                    } else {
+                        assert!(cursor.is_none(), "the final page must terminate");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inclusive_start_after_preserves_filtered_scan_budget() {
+        for recursive in [false, true] {
+            let mut entries = (0..2 * MIN_PAGE_SCAN_BUDGET + 1)
+                .map(|index| (format!("denied-{index:04}.txt"), 1))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            entries.insert("z-allowed.txt".to_string(), 1);
+            let mut service = FlatSimService::new(true, entries);
+            service.start_after_behavior = FlatSimStartAfter::Inclusive;
+            let op = flat_sim_service_operator(service);
+            let filtered = std::sync::atomic::AtomicUsize::new(0);
+            let mut cursor = None;
+            for page_number in 1..=2 {
+                let page =
+                    list_entries_page_with_filter(&op, "/", 1, cursor, recursive, 73, |path| {
+                        filtered.fetch_add(1, Ordering::SeqCst);
+                        Ok(path == "z-allowed.txt")
+                    })
+                    .await
+                    .unwrap();
+                assert!(page.entries.is_empty());
+                assert!(page.truncated);
+                cursor = page.next_cursor;
+                let state =
+                    decode_page_cursor(cursor.as_ref().unwrap(), "/", recursive, 73, usize::MAX)
+                        .unwrap();
+                assert_eq!(state.scanned, page_number * MIN_PAGE_SCAN_BUDGET);
+                assert_eq!(filtered.load(Ordering::SeqCst), state.scanned);
+                assert_eq!(
+                    state.position,
+                    Some(format!("denied-{:04}.txt", state.scanned - 1))
+                );
+            }
+            let last = list_entries_page_with_filter(&op, "/", 1, cursor, recursive, 73, |path| {
+                Ok(path == "z-allowed.txt")
+            })
+            .await
+            .unwrap();
+            assert_eq!(last.entries.len(), 1);
+            assert_eq!(last.entries[0].path, "z-allowed.txt");
+            assert!(!last.truncated);
+            assert!(last.next_cursor.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn inclusive_start_after_counts_new_entries_toward_recursive_scan_ceiling() {
+        let entries = (0..=MAX_PAGE_TOTAL_SCANNED)
+            .map(|index| (format!("entry-{index:05}.txt"), 1))
+            .collect();
+        let mut service = FlatSimService::new(true, entries);
+        service.start_after_behavior = FlatSimStartAfter::Inclusive;
+        let op = flat_sim_service_operator(service);
+        let last_allowed = format!("entry-{:05}.txt", MAX_PAGE_TOTAL_SCANNED - 1);
+        let scan_budget = page_scan_budget(MAX_LIST_LIMIT);
+        let pages = MAX_PAGE_TOTAL_SCANNED.div_ceil(scan_budget);
+        let mut cursor = None;
+        for page_number in 1..=pages {
+            let page =
+                list_entries_page_with_filter(&op, "/", MAX_LIST_LIMIT, cursor, true, 75, |path| {
+                    Ok(path == last_allowed)
+                })
+                .await
+                .unwrap();
+            assert!(page.truncated);
+            cursor = page.next_cursor;
+            if page_number < pages {
+                assert!(page.entries.is_empty());
+                let state = decode_page_cursor(
+                    cursor.as_ref().unwrap(),
+                    "/",
+                    true,
+                    75,
+                    MAX_PAGE_TOTAL_SCANNED,
+                )
+                .unwrap();
+                assert_eq!(state.scanned, page_number * scan_budget);
+            } else {
+                assert_eq!(page.entries.len(), 1);
+                assert_eq!(page.entries[0].path, last_allowed);
+                assert!(
+                    cursor.is_none(),
+                    "the cumulative scan ceiling must terminate"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ignored_start_after_fails_with_bounded_work_instead_of_repeating_cursor() {
+        for recursive in [false, true] {
+            let entries = (0..2 * MIN_PAGE_SCAN_BUDGET)
+                .map(|index| (format!("entry-{index:04}.txt"), 1))
+                .collect();
+            let mut service = FlatSimService::new(true, entries);
+            service.start_after_behavior = FlatSimStartAfter::Ignored;
+            let listed_entries = service.listed_entries.clone();
+            let op = flat_sim_service_operator(service);
+            let first = list_entries_page(
+                &op,
+                "/",
+                (MIN_PAGE_SCAN_BUDGET + 1) as u32,
+                None,
+                recursive,
+                74,
+            )
+            .await
+            .unwrap();
+            assert_eq!(first.entries.len(), MIN_PAGE_SCAN_BUDGET + 1);
+            let cursor = first.next_cursor.expect("a second page must exist");
+            listed_entries.store(0, Ordering::SeqCst);
+            let error = list_entries_page(&op, "/", 1, Some(cursor), recursive, 74)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                crate::models::CoreError::Storage(ref error)
+                    if error.kind() == ErrorKind::Unexpected
+            ));
+            assert_eq!(
+                listed_entries.load(Ordering::SeqCst),
+                MIN_PAGE_SCAN_BUDGET + 1
+            );
+        }
     }
 
     #[tokio::test]
