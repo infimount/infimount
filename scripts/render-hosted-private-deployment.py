@@ -99,8 +99,8 @@ def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secre
         require_name(name)
     if not IMAGE.fullmatch(image) or image.rsplit(":", 1)[1] in {character * 64 for character in "0123456789abcdef"}:
         raise ValueError("a real private-registry image reference pinned by sha256 digest is required")
-    if not (1 <= replicas <= 4):
-        raise ValueError("the bounded shared-state deployment supports one to four replicas")
+    if replicas != 1:
+        raise ValueError("only one replica is supported until distributed locking and fencing are qualified")
     if not ingress_labels:
         raise ValueError("an explicit ingress pod selector is required")
     if len(dict(ingress_labels)) != len(ingress_labels):
@@ -129,8 +129,6 @@ def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secre
         raise ValueError("each dependency hostname needs explicit private CIDRs, with no unused mappings")
     environment = secret_refs(config)
     shared = config.get("state", {}).get("mode") == "shared_filesystem"
-    if replicas > 1 and not shared:
-        raise ValueError("multiple replicas require shared_filesystem state")
     if shared:
         if not state_pvc or config["state"].get("root") != "/data/state":
             raise ValueError("shared state requires an existing PVC and root /data/state")
@@ -194,7 +192,7 @@ def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secre
          "data": {"ca.pem": ca_bundle}},
         {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": metadata("infimount-hosted"),
          "spec": {"replicas": replicas, "selector": {"matchLabels": labels},
-                  "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1}} if shared else {"type": "Recreate"},
+                  "strategy": {"type": "Recreate"},
                   "template": {"metadata": {"labels": labels, "annotations": {
                       "infimount.io/config-sha256": hashlib.sha256(config_text.encode()).hexdigest(),
                       "infimount.io/ca-sha256": hashlib.sha256(ca_bundle.encode()).hexdigest()}},
@@ -239,7 +237,7 @@ def main():
     parser.add_argument("--ingress-namespace", required=True)
     parser.add_argument("--ingress-label", action="append", type=label_pair, required=True)
     parser.add_argument("--dependency", action="append", required=True, help="exact dependency hostname=private-CIDR, repeat for every issuer/S3/webhook/collector host")
-    parser.add_argument("--replicas", type=int, default=1)
+    parser.add_argument("--replicas", type=int, default=1, help="must be 1 until distributed locking and fencing are qualified")
     parser.add_argument("--state-pvc")
     parser.add_argument("--dns-namespace", default="kube-system")
     parser.add_argument("--dns-label", action="append", type=label_pair)

@@ -967,8 +967,14 @@ def exercise(args, backend, report):
             read = fixture.tool(alice, "read_file", {"path": race_path})
             assert base64.b64decode(read["content"], validate=True) == race_payloads[winners[0]]
             prove_staging_quota_recovered(fixture, alice)
-            link = fixture.tool(alice, "create_download", {"path": ALICE + "/chart.png", "ttl_seconds": 1})
-            time.sleep(1.1)
+            # Leave time for snapshot preparation even on a busy native runner.
+            # Expiry is checked against the issued deadline, not a fixed sleep
+            # from the request start, so a slow issuance cannot mask the test.
+            link = fixture.tool(alice, "create_download", {"path": ALICE + "/chart.png", "ttl_seconds": 5})
+            expiry = link["expires_at_unix_seconds"]
+            assert 0 < expiry - time.time() <= 5, "download was not live at issuance"
+            while time.time() <= expiry:
+                time.sleep(0.05)
             assert fixture.request("GET", link["url"], alice)[0] == 404
             link = fixture.tool(alice, "create_download", {"path": ALICE + "/chart.png"})
             status, headers, body = fixture.request("GET", link["url"], alice, headers={"Range": "bytes=1-7"})

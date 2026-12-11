@@ -186,6 +186,10 @@ def controlled_storage(module):
             self.head_started = threading.Event()
             self.head_release = threading.Event()
             self.head_timed_out = threading.Event()
+            self.hold_get_key = None
+            self.get_started = threading.Event()
+            self.get_release = threading.Event()
+            self.get_timed_out = threading.Event()
             self.concurrent_requests = False
             self.backend_lock = threading.Lock()
 
@@ -223,6 +227,12 @@ def controlled_storage(module):
         def dispatch(self, environ, start_response):
             path = environ.get("PATH_INFO", "")
             method = environ["REQUEST_METHOD"]
+            if method == "GET" and self.hold_get_key and path.endswith("/" + self.hold_get_key):
+                self.get_started.set()
+                if not self.get_release.wait(timeout=45):
+                    self.get_timed_out.set()
+                    start_response("503 Service Unavailable", [("Content-Length", "0")])
+                    return [b""]
             if method == "HEAD" and self.hold_head_key and path.endswith("/" + self.hold_head_key):
                 self.head_started.set()
                 if not self.head_release.wait(timeout=45):
@@ -402,6 +412,7 @@ class Cluster:
     def close(self):
         self.storage.release.set()
         self.storage.head_release.set()
+        self.storage.get_release.set()
         self.stop(tuple(self.services))
         self.webhook.close()
         self.fixture.close()
@@ -570,6 +581,114 @@ def interrupted_upload(cluster, report):
     report.append("created and partially received uploads survive replica replacement, retry from byte zero and release their reservation")
 
 
+def unrelated_progress(cluster, label):
+    started = time.monotonic()
+    assert cluster.endpoints["b"].request("GET", "/health/ready")[0] == 200, \
+        "an unrelated transfer made the other replica unready"
+    probe = cluster.upload("b", f"general/{label}-progress.bin", b"x")
+    cluster.tool("b", "abort_upload", {"id": probe["upload_id"]})
+    assert time.monotonic() - started < 4, "unrelated metadata waited for a transfer's global lock"
+
+
+def slow_upload_isolation(args, module, report):
+    with tempfile.TemporaryDirectory(prefix="infimount-shared-slow-upload-") as temporary:
+        cluster = Cluster(args, Path(temporary), module, limits={
+            "request_timeout_seconds": 30, "max_grants_per_principal": 2,
+        })
+        connection = None
+        try:
+            cluster.start()
+            content = bytes(range(256)) * 8
+            grant = cluster.upload("a", "general/slow-upload.bin", content)
+            identifier = grant["upload_id"]
+            connection = http.client.HTTPConnection("127.0.0.1", cluster.ports["a"], timeout=15)
+            connection.putrequest("PUT", urllib.parse.urlsplit(grant["url"]).path, skip_host=True)
+            connection.putheader("Host", urllib.parse.urlsplit(cluster.fixture.origin).netloc)
+            connection.putheader("Authorization", "Bearer " + cluster.token)
+            connection.putheader("Content-Type", "application/octet-stream")
+            connection.putheader("Content-Length", str(len(content)))
+            connection.endheaders()
+            connection.send(content[:512])
+            stage = cluster.state / "staging" / identifier
+            eventually(lambda: stage.exists() and stage.stat().st_size == 512,
+                       "slow upload never acquired and wrote its stage", timeout=5)
+            time.sleep(5.5)
+            unrelated_progress(cluster, "slow-upload")
+            assert cluster.tool("b", "abort_upload", {"id": identifier}, error=True) == {"error": "conflict"}
+            assert cluster.endpoints["b"].request("PUT", grant["url"], cluster.token, content,
+                                                 {"Content-Type": "application/octet-stream"})[0] == 409
+            probe = cluster.upload("b", "general/slow-upload-second-slot.bin", b"x")
+            assert cluster.tool("b", "create_upload", {
+                "path": TENANT_PATH + "general/slow-upload-over-budget.bin", "size": 1,
+                "sha256": module.sha(b"x"), "mode": "proxy",
+            }, error=True) == {"error": "limit_exceeded"}, "active upload released its quota early"
+            cluster.tool("b", "abort_upload", {"id": probe["upload_id"]})
+            assert cluster.manifest()["reservations"][identifier]["size_bytes"] == len(content)
+            assert stage.read_bytes() == content[:512], "competing operation modified a live stage"
+            connection.send(content[512:])
+            response = connection.getresponse()
+            assert response.status == 200 and json.loads(response.read())["state"] == "ready"
+            connection.close()
+            connection = None
+            validate_receipt(cluster.complete("b", grant), content)
+            assert cluster.read_backend("tenants/general/slow-upload.bin") == content
+            report.append("a partial upload stalled beyond the five-second lock timeout preserves its stage and quota while another replica stays ready and serves unrelated metadata")
+        finally:
+            if connection is not None:
+                connection.close()
+            cluster.close()
+
+
+def stalled_transfer_reads(args, module, report):
+    with tempfile.TemporaryDirectory(prefix="infimount-shared-stalled-transfer-") as temporary:
+        cluster = Cluster(args, Path(temporary), module, limits={"request_timeout_seconds": 30})
+        try:
+            cluster.storage.stop()
+            cluster.storage.start(concurrent=True)
+            cluster.start()
+            content = b"provider-get-must-not-own-the-manifest"
+            key = "tenants/general/stalled-get.bin"
+            grant = cluster.upload("a", key.removeprefix("tenants/"), content)
+            cluster.put("a", grant, content)
+            for operation in ("completion", "download"):
+                cluster.storage.hold_get_key = key
+                cluster.storage.get_started.clear()
+                cluster.storage.get_release.clear()
+                cluster.storage.get_timed_out.clear()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    if operation == "completion":
+                        pending = pool.submit(cluster.complete, "a", grant)
+                    else:
+                        pending = pool.submit(cluster.tool, "a", "create_download", {
+                            "path": TENANT_PATH + key.removeprefix("tenants/"), "mode": "proxy",
+                        })
+                    try:
+                        assert cluster.storage.get_started.wait(timeout=5), \
+                            f"{operation} did not reach provider GET fault injection"
+                        time.sleep(5.5)
+                        unrelated_progress(cluster, operation)
+                        assert not pending.done() and not cluster.storage.get_timed_out.is_set(), \
+                            "provider wait ended before proving metadata availability"
+                        if operation == "completion":
+                            assert cluster.manifest()["reservations"][grant["upload_id"]]["phase"] == "publishing"
+                        else:
+                            assert any(row["kind"] == "download" and row["data"]["status"] == "preparing"
+                                       for row in cluster.manifest()["grants"].values())
+                    finally:
+                        cluster.storage.hold_get_key = None
+                        cluster.storage.get_release.set()
+                    result = pending.result(timeout=10)
+                if operation == "completion":
+                    validate_receipt(result, content)
+                    assert cluster.read_backend(key) == content
+                else:
+                    status, _, body = cluster.endpoints["b"].request("GET", result["url"], cluster.token)
+                    assert status == 200 and body == content
+            report.append("stalled provider reads during publication rehash and download preparation leave unrelated metadata and readiness available, then deliver exact bytes after release")
+        finally:
+            cluster.close()
+
+
 def crash_recovery(cluster, report):
     content = b"published-before-lost-provider-response"
     key = "tenants/general/crash-recovery.bin"
@@ -604,6 +723,190 @@ def crash_recovery(cluster, report):
     assert grant["upload_id"] in cluster.manifest()["receipts"]
     assert grant["upload_id"] not in cluster.manifest()["reservations"]
     report.append("SIGKILL after backend publication reconciles one object, receipt and event without releasing uncertain quota")
+
+
+def denied_transfer_audit(args, module, report):
+    with tempfile.TemporaryDirectory(prefix="infimount-shared-denied-audit-") as temporary:
+        cluster = Cluster(args, Path(temporary), module)
+        try:
+            cluster.start()
+            content = b"denied-transfer-content-never-log"
+            path = TENANT_PATH + "audit-denials/private-object.bin"
+            attribution = "owned-denied-transfer"
+            grant = cluster.upload("a", "audit-denials/private-object.bin", content, attribution)
+            read_only = cluster.fixture.token(
+                "platform-service", tenant_id="platform", client_id="platform-gateway",
+                scope="infimount:read", exp=int(time.time()) + 1800,
+            )
+            endpoint = cluster.endpoints["a"]
+            status, _, body = endpoint.request("PUT", grant["url"], read_only, content)
+            assert status == 403 and json.loads(body) == {"error": "forbidden"}
+            status, _, body = endpoint.request("PUT", grant["url"], cluster.peer_token, content)
+            assert status == 404 and json.loads(body) == {"error": "not_found"}
+            assert cluster.tool("a", "complete_upload", {"id": grant["upload_id"]}, error=True) \
+                == {"error": "conflict"}, "completion before PUT changed its error contract"
+
+            stage = cluster.state / "staging" / grant["upload_id"]
+            with stage.open("a+b") as held:
+                stage.chmod(0o600)
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                status, _, body = endpoint.request("PUT", grant["url"], cluster.token, content)
+                assert status == 409 and json.loads(body) == {"error": "conflict"}
+            cluster.put("a", grant, content)
+            with stage.open("r+b") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert cluster.tool("a", "complete_upload", {"id": grant["upload_id"]}, error=True) \
+                    == {"error": "conflict"}, "busy completion did not return its bounded conflict"
+
+            # MCP rejects missing create scope before transfer lookup. Its
+            # outer audit must not inherit a grant's attribution at that point.
+            assert endpoint.tool(read_only, "complete_upload", {"id": grant["upload_id"]}, error=True) \
+                == {"error": "forbidden"}
+            assert endpoint.tool(cluster.peer_token, "complete_upload", {"id": grant["upload_id"]}, error=True) \
+                == {"error": "not_found"}
+            validate_receipt(cluster.complete("a", grant), content)
+            cluster.stop()
+
+            logs = "\n".join(service.log.read_text() for service in cluster.services.values())
+            audit = [json.loads(row["fields"]["event"]) for line in logs.splitlines() if line.strip()
+                     if (row := json.loads(line)).get("target") == "infimount_hosted::audit"]
+            path_hash = module.sha(path.encode())
+            for operation, errors in (("artifact_upload", ["forbidden", "conflict"]),
+                                      ("artifact_commit", ["conflict", "conflict"])):
+                rows = [row for row in audit if row["operation"] == operation]
+                assert len(rows) == len(errors) + 1, \
+                    "an owned transfer attempt missed its audit or emitted duplicate events while waiting"
+                assert [row["error_code"] for row in rows] == errors + [None], \
+                    "denied transfer audit replaced the actual error with a cancellation fallback"
+                for row in rows:
+                    assert row["issuer"] == cluster.config["auth"]["issuer"]
+                    assert row["subject"] == "platform-service" and row["tenant"] == "platform"
+                    assert row["client_id"] == "platform-gateway" and row["acting_for"] == attribution
+                    assert row["path_sha256"] == path_hash
+                    expected = ("allowed", len(content)) if row["error_code"] is None else ("denied", 0)
+                    assert (row["decision"], row["bytes"]) == expected
+            unowned = [row for row in audit if row["operation"] == "complete_upload"
+                       and row["error_code"] in ("forbidden", "not_found")]
+            assert len(unowned) == 2
+            assert all(row["acting_for"] is None and row["path_sha256"] is None
+                       and row["decision"] == "denied" and row["bytes"] == 0 for row in unowned), \
+                "a scope or ownership denial inherited private transfer metadata"
+            for secret in (cluster.token, cluster.peer_token, read_only, cluster.webhook.secret,
+                           module.S3_SECRET, grant["upload_id"], path, content.decode()):
+                assert secret not in logs, "denied transfer audit disclosed private request data"
+            report.append("owned denied uploads and completions emit exactly one correctly classified, attributed audit event, while scope and ownership denials disclose no transfer metadata")
+        finally:
+            cluster.close()
+
+
+def audit_policy_restart(args, module, report):
+    with tempfile.TemporaryDirectory(prefix="infimount-shared-audit-policy-") as temporary:
+        cluster = Cluster(args, Path(temporary), module, limits={"max_grants_per_principal": 8})
+        try:
+            cluster.start()
+            content = b"stored-audit-attribution-is-not-authority"
+            ready = cluster.upload("a", "audit/ready.bin", content, "audit-ready")
+            cluster.put("b", ready, content)
+            aborting = cluster.upload("b", "audit/abort.bin", b"abort", "audit-abort")
+            cluster.put("a", aborting, b"abort")
+            inherited_abort = cluster.upload("a", "audit/abort-inherited.bin", b"abort", "audit-abort-inherited")
+            cluster.write("a", "audit/download.bin", content)
+            download = cluster.tool("b", "create_download", {
+                "path": TENANT_PATH + "audit/download.bin", "mode": "proxy", "acting_for": "audit-download",
+            })
+            recovering = cluster.upload("a", "audit/recovery.bin", content, "audit-recovery")
+            cluster.put("b", recovering, content)
+            fingerprint = cluster.manifest()["fingerprint"]
+            cluster.stop(("b",))
+            cluster.storage.hold_key = "tenants/audit/recovery.bin"
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(cluster.complete, "a", recovering)
+                try:
+                    assert cluster.storage.published.wait(timeout=10), "audit recovery fixture never published"
+                    assert cluster.manifest()["reservations"][recovering["upload_id"]]["phase"] == "publishing"
+                    cluster.stop(("a",), kill=True)
+                finally:
+                    cluster.storage.hold_key = None
+                    cluster.storage.release.set()
+                try:
+                    pending.result(timeout=10)
+                except (AssertionError, OSError, http.client.HTTPException):
+                    pass
+                else:
+                    raise AssertionError("killed attributed publisher unexpectedly completed")
+            cluster.config["audit"]["acting_for_clients"] = []
+            for service in cluster.services.values():
+                service.config["audit"]["acting_for_clients"] = []
+            cluster.start()
+            assert cluster.manifest()["fingerprint"] == fingerprint, "audit-only change altered stored authority"
+            validate_receipt(cluster.tool("b", "complete_upload", {
+                "id": ready["upload_id"], "acting_for": "audit-ready",
+            }), content)
+            validate_receipt(cluster.complete("b", ready), content)
+            rejected = "new-attribution-after-removal"
+            read_only = cluster.fixture.token(
+                "platform-service", tenant_id="platform", client_id="platform-gateway",
+                scope="infimount:read", exp=int(time.time()) + 1800,
+            )
+            for operation, grant, attribution in (
+                ("complete_upload", ready, "audit-ready"),
+                ("abort_upload", aborting, "audit-abort"),
+            ):
+                arguments = {"id": grant["upload_id"], "acting_for": attribution}
+                assert cluster.endpoints["b"].tool(cluster.peer_token, operation, arguments, error=True) \
+                    == {"error": "not_found"}, "repeated attribution bypassed grant ownership"
+                assert cluster.endpoints["a"].tool(read_only, operation, arguments, error=True) \
+                    == {"error": "forbidden"}, "repeated attribution bypassed current scopes"
+                assert cluster.tool("a", operation, {**arguments, "acting_for": rejected}, error=True) \
+                    == {"error": "invalid_request"}, "allowlist removal allowed relabeling an owned grant"
+                assert cluster.tool("a", operation, {**arguments, "acting_for": None}, error=True) \
+                    == {"error": "invalid_request"}, "lifecycle attribution skipped syntax validation"
+            assert cluster.tool("a", "abort_upload", {
+                "id": aborting["upload_id"], "acting_for": "audit-abort",
+            })["state"] == "aborted"
+            assert cluster.tool("b", "abort_upload", {"id": inherited_abort["upload_id"]})["state"] == "aborted"
+            unattributed = cluster.upload("a", "audit/unattributed.bin", b"none")
+            for operation in ("complete_upload", "abort_upload"):
+                assert cluster.tool("b", operation, {
+                    "id": unattributed["upload_id"], "acting_for": rejected,
+                }, error=True) == {"error": "invalid_request"}, "lifecycle call added attribution to an unlabelled grant"
+            assert cluster.tool("a", "abort_upload", {"id": unattributed["upload_id"]})["state"] == "aborted"
+            status, _, body = cluster.endpoints["a"].request("GET", download["url"], cluster.token)
+            assert status == 200 and body == content
+            eventually(lambda: recovering["upload_id"] in cluster.manifest()["receipts"],
+                       "audit allowlist change blocked an accepted publication's background recovery", timeout=10)
+            validate_receipt(cluster.tool("a", "complete_upload", {
+                "id": recovering["upload_id"], "acting_for": "audit-recovery",
+            }), content)
+            assert cluster.read_backend("tenants/audit/recovery.bin") == content
+            assert cluster.read_backend("tenants/audit/ready.bin") == content
+            assert cluster.tool("b", "stat_path", {
+                "path": TENANT_PATH + "audit/ready.bin", "acting_for": rejected,
+            }, error=True) == {"error": "forbidden"}
+            assert cluster.tool("b", "create_upload", {
+                "path": TENANT_PATH + "audit/new-assertion.bin", "size": 1,
+                "sha256": module.sha(b"x"), "mode": "proxy", "acting_for": rejected,
+            }, error=True) == {"error": "forbidden"}, "a lifecycle repeat exception admitted a new assertion"
+            cluster.stop()
+            logs = "\n".join(service.log.read_text() for service in cluster.services.values())
+            audit = [json.loads(row["fields"]["event"]) for line in logs.splitlines() if line.strip()
+                     if (row := json.loads(line)).get("target") == "infimount_hosted::audit"]
+            for operation, attribution in (("artifact_commit", "audit-ready"), ("artifact_abort", "audit-abort"),
+                                           ("artifact_abort", "audit-abort-inherited"),
+                                           ("artifact_download", "audit-download"), ("artifact_recovery", "audit-recovery")):
+                assert any(row["operation"] == operation and row["acting_for"] == attribution
+                           and row["decision"] == "allowed" for row in audit), \
+                    f"stored attribution was lost from {operation} after policy change"
+            denied_lifecycle = [row for row in audit if row["operation"] in ("complete_upload", "abort_upload")
+                                and row["error_code"] in ("forbidden", "not_found")]
+            assert len(denied_lifecycle) == 4
+            assert all(row["acting_for"] is None and row["path_sha256"] is None
+                       for row in denied_lifecycle), "an unowned or out-of-scope repeat disclosed stored attribution"
+            for secret in (cluster.token, cluster.peer_token, read_only, cluster.webhook.secret, module.S3_SECRET, rejected):
+                assert secret not in logs, "audit policy regression fixture leaked rejected input or a credential"
+            report.append("removing the audit allowlist across restart preserves inherited or exactly repeated lifecycle attribution, download and accepted-intent recovery, while rejecting new assertions, relabeling, wrong owners and missing scopes")
+        finally:
+            cluster.close()
 
 
 def retention(cluster, report):
@@ -836,7 +1139,39 @@ def maintenance_isolation(args, module, report):
             assert denied == {"error": "limit_exceeded"}, "uncertain publication released its quota"
             eventually(lambda: cluster.endpoints["a"].request("GET", "/health/ready")[0] == 503,
                        "unresolved maintenance failure was hidden from readiness", timeout=5)
-            report.append("conflicted publication retains quota and unhealthy readiness while unrelated expired stages and exact-version retention finish")
+            # Leave UUID-shaped invalid entries in the stage directory. Their
+            # errors must not stop independent publication or retention work.
+            cluster.write("a", "retention/runs/stray-stage/artifact.bin", b"def")
+            stray_retained = cluster.objects("tenants/retention/runs/stray-stage/")[0]
+            bad_directory = cluster.state / "staging" / str(uuid.uuid4())
+            bad_directory.mkdir(mode=0o700)
+            sentinel = cluster.directory / "stage-symlink-sentinel"
+            sentinel.write_bytes(b"do-not-touch")
+            bad_symlink = cluster.state / "staging" / str(uuid.uuid4())
+            bad_symlink.symlink_to(sentinel)
+            # The normal configuration uses proxy delivery. This is an expired
+            # zero-byte retention probe in the production private-key format.
+            assert cluster.config.get("delivery", {}).get("mode", "proxy") == "proxy"
+            probe_key = f".infimount-hosted-staging/{1:020d}/{uuid.uuid4()}"
+            probe_version = cluster.client.put_object(Bucket=cluster.bucket, Key=probe_key, Body=b"")["VersionId"]
+            conflict_key = "tenants/race/conflict.bin"
+            conflict_version = cluster.client.head_object(Bucket=cluster.bucket, Key=conflict_key)["VersionId"]
+            cluster.client.delete_object(Bucket=cluster.bucket, Key=conflict_key, VersionId=conflict_version)
+
+            def isolated_work_finished():
+                return (conflict["upload_id"] in cluster.manifest()["receipts"]
+                        and not cluster.objects("tenants/retention/runs/stray-stage/")
+                        and cluster.version_absent(stray_retained["path"], stray_retained["version"])
+                        and cluster.version_absent(probe_key, probe_version))
+
+            eventually(isolated_work_finished,
+                       "stray stage entry blocked publication recovery, retention or proxy-mode probe cleanup", timeout=15)
+            assert cluster.read_backend(conflict_key) == content
+            assert bad_directory.is_dir() and bad_symlink.is_symlink()
+            assert sentinel.read_bytes() == b"do-not-touch", "cleanup followed an invalid stage symlink"
+            assert cluster.endpoints["a"].request("GET", "/health/ready")[0] == 503, \
+                "invalid stage entries stopped surfacing a maintenance failure"
+            report.append("conflicts and stray staging directories or symlinks do not stop independent publication recovery, exact-version retention or expired retention-probe cleanup with proxy delivery")
         finally:
             cluster.close()
 
@@ -974,6 +1309,9 @@ def main():
     print("PASS " + report[-1], flush=True)
     stalled_maintenance(args, module, report)
     print("PASS " + report[-1], flush=True)
+    for scenario in (slow_upload_isolation, stalled_transfer_reads, denied_transfer_audit, audit_policy_restart):
+        scenario(args, module, report)
+        print("PASS " + report[-1], flush=True)
     evidence = {"target": "two production-binary processes", "passed": report,
                 "fixture_scope": "shared POSIX filesystem, localhost private-CA HTTPS gateway and webhook, versioned Moto S3; no presigned signature or distributed filesystem qualification"}
     if args.report:

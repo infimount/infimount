@@ -42,6 +42,8 @@ class DeploymentBoundaryTests(unittest.TestCase):
         deployment = next(item for item in result["items"] if item["kind"] == "Deployment")
         policy = next(item for item in result["items"] if item["kind"] == "NetworkPolicy")
         pod = deployment["spec"]["template"]["spec"]
+        self.assertEqual(deployment["spec"]["replicas"], 1)
+        self.assertEqual(deployment["spec"]["strategy"], {"type": "Recreate"})
         self.assertEqual(pod["containers"][0]["image"], self.arguments["image"])
         self.assertFalse(pod["automountServiceAccountToken"])
         self.assertEqual(pod["containers"][0]["securityContext"]["capabilities"]["drop"], ["ALL"])
@@ -72,15 +74,22 @@ class DeploymentBoundaryTests(unittest.TestCase):
             self.render()
         self.render(dependency_cidrs=self.arguments["dependency_cidrs"] + ["events.internal=10.14.0.5/32"])
 
-    def test_multiple_replicas_require_private_shared_state(self):
-        with self.assertRaises(ValueError):
-            self.render(replicas=2)
+    def test_rejects_multiple_replicas_even_with_shared_state(self):
+        for shared in (False, True):
+            if shared:
+                self.config["state"] = {"mode": "shared_filesystem", "root": "/data/state", "quotas": [], "retention": []}
+            for replicas in (0, 2, 4):
+                with self.subTest(shared=shared, replicas=replicas), self.assertRaises(ValueError):
+                    self.render(replicas=replicas, state_pvc="hosted-state" if shared else None)
+
+    def test_single_replica_shared_state_preserves_private_volume_without_rollout_overlap(self):
         self.config["state"] = {"mode": "shared_filesystem", "root": "/data/state", "quotas": [], "retention": []}
         with self.assertRaises(ValueError):
-            self.render(replicas=2)
-        result = self.render(replicas=2, state_pvc="hosted-state")
+            self.render()
+        result = self.render(state_pvc="hosted-state")
         deployment = next(item for item in result["items"] if item["kind"] == "Deployment")
-        self.assertEqual(deployment["spec"]["strategy"]["type"], "RollingUpdate")
+        self.assertEqual(deployment["spec"]["replicas"], 1)
+        self.assertEqual(deployment["spec"]["strategy"], {"type": "Recreate"})
         pod = deployment["spec"]["template"]["spec"]
         state = next(mount for mount in pod["containers"][0]["volumeMounts"] if mount["name"] == "state")
         self.assertEqual(state["subPath"], "infimount")

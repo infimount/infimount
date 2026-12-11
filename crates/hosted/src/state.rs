@@ -1,9 +1,9 @@
 //! Optional durable coordination on an operator-owned shared POSIX filesystem.
 //!
 //! A deployment must provide coherent advisory file locks, atomic rename, and
-//! durable fsync semantics across every replica. The lock remains attached to
-//! the transaction, including across asynchronous publication. This bounded
-//! implementation deliberately trades write throughput for simple fencing.
+//! durable fsync semantics across every replica. The manifest lock serializes
+//! short metadata transactions. Transfer I/O retains a separate stage inode
+//! lock. Advisory locking does not fence a writer after distributed lock loss.
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -477,15 +477,8 @@ impl SharedState {
 }
 
 impl StateTransaction {
-    /// Duplicates the locked open-file description. On Linux the advisory lock
-    /// survives cancellation and dropping this transaction while a worker owns
-    /// this duplicate. No caller may explicitly unlock either descriptor.
-    pub(crate) fn retain_io_lock(&self) -> Result<File> {
-        self._lock.try_clone().map_err(|_| HostedError::Unavailable)
-    }
-
-    /// Persist a complete bounded snapshot. The lock is deliberately retained
-    /// so a caller can save `Publishing`, perform I/O, then save its receipt.
+    /// Persist a complete bounded snapshot. Callers drop the transaction before
+    /// transfer I/O, then acquire a fresh transaction to record its outcome.
     pub fn commit(&mut self) -> Result<()> {
         self.document.validate()?;
         self.document.generation = self
@@ -555,11 +548,25 @@ impl StateTransaction {
         if record.phase != ReservationPhase::Reserved
             || record.size_bytes > limits.transfer_bytes as u64
             || self.document.reservations.len() >= limits.max_grants.min(MAX_TRANSIENT)
-            || self.document.objects.len() + self.document.reservations.len() >= MAX_OBJECTS
-            || self.document.receipts.len() + self.document.reservations.len() >= MAX_TRANSIENT
-            || self.document.events.len() + self.document.reservations.len() >= MAX_TRANSIENT
         {
             return Err(HostedError::Limit);
+        }
+        // Only uploads become objects, receipts and events. A full publication
+        // ledger must not prevent downloading an existing artifact, and a
+        // download must not consume space reserved for a future publication.
+        if record.kind == ReservationKind::Upload {
+            let pending_uploads = self
+                .document
+                .reservations
+                .values()
+                .filter(|item| item.kind == ReservationKind::Upload)
+                .count();
+            if self.document.objects.len() + pending_uploads >= MAX_OBJECTS
+                || self.document.receipts.len() + pending_uploads >= MAX_TRANSIENT
+                || self.document.events.len() + pending_uploads >= MAX_TRANSIENT
+            {
+                return Err(HostedError::Limit);
+            }
         }
         let all_bytes = sum_sizes(
             self.document
@@ -783,10 +790,14 @@ impl StateTransaction {
             .receipts
             .retain(|_, receipt| receipt.expires_at > now);
         self.document.events.retain(|_, event| {
-            // Exhausted events remain durable until an operator investigates
-            // them. Only positively acknowledged notifications age out.
+            // Terminal failures remain inspectable for the same bounded window
+            // as successful notifications. Never age out pending or leased work.
+            if event.lease_id.is_some() && event.leased_until > now {
+                return true;
+            }
             event
                 .delivered_at
+                .or(event.failed_at)
                 .is_none_or(|terminal| terminal.saturating_add(TERMINAL_EVENT_SECONDS) > now)
         });
         self.document.grants.retain(|id, grant| {
@@ -834,13 +845,21 @@ impl ReservationRecord {
 
 impl StateDocument {
     fn validate(&self) -> Result<()> {
+        // Completed grants retain owner-bound receipt responses for 24 hours.
+        // Their capacity is independent of active uploads and downloads.
+        let completed_grants = self
+            .grants
+            .values()
+            .filter(|grant| grant.kind == "completed")
+            .count();
         if self.schema_version != SCHEMA_VERSION
             || self.cursor_key.0.iter().all(|byte| *byte == 0)
             || ((self.initialized || !self.fingerprint.is_empty())
                 && !valid_hash(&self.fingerprint))
             || self.objects.len() > MAX_OBJECTS
+            || completed_grants > MAX_TRANSIENT
+            || self.grants.len() - completed_grants > MAX_TRANSIENT
             || [
-                self.grants.len(),
                 self.cursors.len(),
                 self.reservations.len(),
                 self.receipts.len(),
@@ -1244,6 +1263,249 @@ mod tests {
             transaction.reserve(&over, reservation("tenants/two/new", 1), &limits),
             Err(HostedError::Limit)
         );
+        transaction.commit().unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_publication_collections_do_not_block_downloads() {
+        for collection in ["objects", "receipts", "events"] {
+            let root = root();
+            let config = configuration(root.path(), u64::MAX, u64::MAX);
+            let state = initialized(&config).await;
+            let mut transaction = state.lock().await.unwrap();
+            let id = Uuid::new_v4().to_string();
+            let principal = crate::auth::Principal {
+                issuer: "https://issuer.example".into(),
+                subject: "alice".into(),
+                tenant: "alpha".into(),
+                client_id: "artifact-agent".into(),
+                scopes: Default::default(),
+                expires_at: 200,
+            };
+            let audit_identity = serde_json::json!({
+                "issuer": principal.issuer,
+                "subject": principal.subject,
+                "tenant": principal.tenant,
+                "client_id": principal.client_id,
+            });
+            let mut pending_upload = reservation("tenants/one/file", 1);
+            pending_upload.owner = principal.owner_key();
+            transaction
+                .reserve(&id, pending_upload, &Limits::default())
+                .unwrap();
+            transaction.begin_publication(&id).unwrap();
+            let object = transaction
+                .complete_publication(&id, None, None, 100, true)
+                .unwrap();
+            let receipt = transaction.document.receipts[&id].clone();
+            let event = transaction.document.events.values().next().unwrap().clone();
+            let completed_grant = GrantRecord {
+                owner: receipt.owner.clone(),
+                canonical: "/Artifacts/tenants/one/file".into(),
+                acting_for: None,
+                expires_at: receipt.expires_at,
+                kind: "completed".into(),
+                data: serde_json::json!({
+                    "audit_identity": audit_identity,
+                    "size": 1,
+                    "sha256": receipt.sha256,
+                    "content_type": null,
+                    "stage_key": null,
+                    "status": "committed",
+                    "identity": null,
+                    "receipt": {"upload_id": id, "state": "committed", "path": "/Artifacts/tenants/one/file", "written_bytes": 1, "sha256": receipt.sha256, "content_type": "application/octet-stream", "overwrite": false}
+                }),
+            };
+            transaction
+                .document
+                .grants
+                .insert(id, completed_grant.clone());
+            let capacity = if collection == "objects" {
+                MAX_OBJECTS
+            } else {
+                MAX_TRANSIENT
+            };
+            for index in 1..capacity {
+                let id = Uuid::new_v4().to_string();
+                match collection {
+                    "objects" => {
+                        let mut object = object.clone();
+                        object.publication_id = id;
+                        object.path = format!("tenants/one/file-{index}");
+                        transaction
+                            .document
+                            .objects
+                            .insert(object_key(&object.storage_id, &object.path), object);
+                    }
+                    "receipts" => {
+                        transaction
+                            .document
+                            .receipts
+                            .insert(id.clone(), receipt.clone());
+                        let mut grant = completed_grant.clone();
+                        grant.data["receipt"]["upload_id"] = serde_json::json!(id);
+                        transaction.document.grants.insert(id, grant);
+                    }
+                    "events" => {
+                        let mut event = event.clone();
+                        event.payload.event_id = id.clone();
+                        transaction.document.events.insert(id, event);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            transaction.document.validate().unwrap();
+            let mut download = reservation("tenants/one/file", 1);
+            download.owner = principal.owner_key();
+            download.kind = ReservationKind::Download;
+            let download_id = Uuid::new_v4().to_string();
+            transaction
+                .reserve(&download_id, download.clone(), &Limits::default())
+                .unwrap_or_else(|error| {
+                    panic!("{collection} capacity blocked a download: {error}")
+                });
+            transaction.document.grants.insert(
+                download_id.clone(),
+                GrantRecord {
+                    owner: download.owner.clone(),
+                    canonical: "/Artifacts/tenants/one/file".into(),
+                    acting_for: None,
+                    expires_at: download.expires_at,
+                    kind: "download".into(),
+                    data: serde_json::json!({
+                        "audit_identity": audit_identity,
+                        "size": 1,
+                        "sha256": download.sha256,
+                        "content_type": null,
+                        "stage_key": null,
+                        "status": "ready",
+                        "identity": {"size": 1, "version": null, "etag": null, "local": null},
+                        "receipt": null
+                    }),
+                },
+            );
+            // Exercise the durable commit too: a full set of completed grants
+            // must leave room for the newly admitted active download grant.
+            transaction.commit().unwrap();
+            assert_eq!(
+                transaction.reserve(
+                    &Uuid::new_v4().to_string(),
+                    reservation("tenants/one/new", 1),
+                    &Limits::default(),
+                ),
+                Err(HostedError::Limit),
+                "{collection} capacity must still block uploads",
+            );
+            assert_eq!(
+                transaction.reserve(
+                    &Uuid::new_v4().to_string(),
+                    download,
+                    &Limits {
+                        max_grants: 1,
+                        ..Limits::default()
+                    },
+                ),
+                Err(HostedError::Limit),
+                "downloads must still obey the transfer reservation budget",
+            );
+            if collection == "receipts" {
+                transaction
+                    .document
+                    .grants
+                    .insert(Uuid::new_v4().to_string(), completed_grant);
+                assert_eq!(
+                    transaction.document.validate(),
+                    Err(HostedError::Unavailable),
+                    "completed grant history remains bounded"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_download_does_not_consume_the_last_publication_slot() {
+        let root = root();
+        let config = configuration(root.path(), u64::MAX, u64::MAX);
+        let state = initialized(&config).await;
+        let mut transaction = state.lock().await.unwrap();
+        let id = Uuid::new_v4().to_string();
+        transaction
+            .reserve(&id, reservation("tenants/one/file", 1), &Limits::default())
+            .unwrap();
+        transaction.begin_publication(&id).unwrap();
+        transaction
+            .complete_publication(&id, None, None, 100, false)
+            .unwrap();
+        let receipt = transaction.document.receipts[&id].clone();
+        for _ in 1..MAX_TRANSIENT - 1 {
+            transaction
+                .document
+                .receipts
+                .insert(Uuid::new_v4().to_string(), receipt.clone());
+        }
+        let mut download = reservation("tenants/one/file", 1);
+        download.kind = ReservationKind::Download;
+        transaction
+            .reserve(&Uuid::new_v4().to_string(), download, &Limits::default())
+            .unwrap();
+        transaction
+            .reserve(
+                &Uuid::new_v4().to_string(),
+                reservation("tenants/one/new", 1),
+                &Limits::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            transaction.reserve(
+                &Uuid::new_v4().to_string(),
+                reservation("tenants/one/over", 1),
+                &Limits::default()
+            ),
+            Err(HostedError::Limit)
+        );
+        transaction.commit().unwrap();
+    }
+
+    #[tokio::test]
+    async fn outbox_pruning_expires_only_terminal_results() {
+        let root = root();
+        let config = configuration(root.path(), u64::MAX, u64::MAX);
+        let state = initialized(&config).await;
+        let mut transaction = state.lock().await.unwrap();
+        let id = Uuid::new_v4().to_string();
+        transaction
+            .reserve(&id, reservation("tenants/one/file", 1), &Limits::default())
+            .unwrap();
+        transaction.begin_publication(&id).unwrap();
+        transaction
+            .complete_publication(&id, None, None, 100, true)
+            .unwrap();
+        let pending_id = transaction.document.events.keys().next().unwrap().clone();
+        let pending = transaction.document.events[&pending_id].clone();
+        let mut ids = Vec::new();
+        for terminal in ["delivered", "failed", "leased"] {
+            let mut event = pending.clone();
+            let id = Uuid::new_v4().to_string();
+            event.payload.event_id = id.clone();
+            match terminal {
+                "delivered" => event.delivered_at = Some(100),
+                "failed" => event.failed_at = Some(100),
+                "leased" => {
+                    event.lease_id = Some(Uuid::new_v4().to_string());
+                    event.leased_until = 100 + TERMINAL_EVENT_SECONDS + 10;
+                }
+                _ => unreachable!(),
+            }
+            transaction.document.events.insert(id.clone(), event);
+            ids.push(id);
+        }
+        transaction.prune(99 + TERMINAL_EVENT_SECONDS);
+        assert_eq!(transaction.document.events.len(), 4);
+        transaction.prune(100 + TERMINAL_EVENT_SECONDS);
+        assert!(!transaction.document.events.contains_key(&ids[0]));
+        assert!(!transaction.document.events.contains_key(&ids[1]));
+        assert!(transaction.document.events.contains_key(&pending_id));
+        assert!(transaction.document.events.contains_key(&ids[2]));
         transaction.commit().unwrap();
     }
 
