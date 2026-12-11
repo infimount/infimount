@@ -106,6 +106,23 @@ class DeploymentBoundaryTests(unittest.TestCase):
                 config["storages"][0]["credentials"]["accessKeyId"] = reference
                 MODULE.render(config, self.ca, **self.arguments)
 
+    def test_sqlite_needs_only_private_local_state_and_no_database_egress(self):
+        self.config["state"] = {"mode": "sqlite", "root": "/data/state"}
+        with self.assertRaises(ValueError):
+            self.render()
+        result = self.render(state_pvc="hosted-state")
+        deployment = next(item for item in result["items"] if item["kind"] == "Deployment")
+        policy = next(item for item in result["items"] if item["kind"] == "NetworkPolicy")
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertEqual(deployment["spec"]["replicas"], 1)
+        self.assertEqual(deployment["spec"]["strategy"], {"type": "Recreate"})
+        self.assertTrue(any(mount["name"] == "state" for mount in pod["containers"][0]["volumeMounts"]))
+        self.assertFalse(any(port["port"] == 5432 for rule in policy["spec"]["egress"] for port in rule["ports"]))
+        with self.assertRaises(ValueError):
+            self.render(state_pvc="hosted-state", postgres_endpoint="postgresql://db.internal:5432")
+        with self.assertRaises(ValueError):
+            self.render(state_pvc="hosted-state", replicas=2)
+
     def test_postgres_keeps_local_staging_and_explicit_private_database_egress(self):
         self.config["state"] = {"mode": "postgres", "root": "/data/state",
             "connection": {"kind": "env", "name": "INFIMOUNT_POSTGRES_URL"},

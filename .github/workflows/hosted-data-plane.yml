@@ -23,6 +23,7 @@ on:
       - "scripts/qualify-hosted-presign.py"
       - "scripts/qualify-hosted-shared.py"
       - "scripts/qualify-hosted-postgres.py"
+      - "scripts/qualify-hosted-sqlite.py"
       - "scripts/render-hosted-private-deployment.py"
       - "scripts/test-render-hosted-private-deployment.py"
       - "scripts/publish-hosted-images.sh"
@@ -32,6 +33,7 @@ on:
       - "docs/hosted-presigned-provider-profile.md"
       - "docs/hosted-shared-state.md"
       - "docs/hosted-postgres-state.md"
+      - "docs/hosted-sqlite-state.md"
   push:
     branches: ["main"]
     paths:
@@ -48,6 +50,7 @@ on:
       - "scripts/qualify-hosted-presign.py"
       - "scripts/qualify-hosted-shared.py"
       - "scripts/qualify-hosted-postgres.py"
+      - "scripts/qualify-hosted-sqlite.py"
       - "scripts/render-hosted-private-deployment.py"
       - "scripts/test-render-hosted-private-deployment.py"
       - "scripts/publish-hosted-images.sh"
@@ -57,6 +60,7 @@ on:
       - "docs/hosted-presigned-provider-profile.md"
       - "docs/hosted-shared-state.md"
       - "docs/hosted-postgres-state.md"
+      - "docs/hosted-sqlite-state.md"
   workflow_dispatch:
 
 permissions:
@@ -131,6 +135,9 @@ jobs:
       - name: Qualify PostgreSQL transfers, restart recovery and offline migration
         run: |
           python scripts/qualify-hosted-postgres.py --binary target/debug/infimount-hosted --report hosted-postgres-acceptance.json
+      - name: Qualify bundled SQLite, crash recovery and PostgreSQL replacement
+        run: |
+          python scripts/qualify-hosted-sqlite.py --binary target/debug/infimount-hosted --report hosted-sqlite-acceptance.json
       - name: Qualify real Keycloak client-credentials tokens
         run: |
           set -euo pipefail
@@ -167,6 +174,7 @@ jobs:
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-local.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-s3.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-shared-s3.json
+          cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-sqlite-s3.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-postgres-s3.json
 
   container:
@@ -243,10 +251,21 @@ jobs:
             --mount type=bind,src="$PWD/isolated-evidence",dst=/evidence \
             "infimount-hosted:isolated-$IMAGE_ARCH" --binary /usr/local/bin/infimount-hosted \
             --private-s3-tls --require-no-egress --report /evidence/acceptance.json
+      - name: Qualify bundled SQLite in the exact isolated native image
+        env:
+          IMAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          docker run --rm --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+            --mount type=bind,src="$PWD/isolated-evidence",dst=/evidence \
+            --entrypoint /opt/qualification-venv/bin/python \
+            "infimount-hosted:isolated-$IMAGE_ARCH" /opt/qualification/scripts/qualify-hosted-sqlite.py \
+            --binary /usr/local/bin/infimount-hosted --sqlite-only --require-no-egress \
+            --report /evidence/sqlite-acceptance.json
       - uses: actions/upload-artifact@v6
         with:
           name: hosted-isolated-${{ matrix.arch }}
-          path: isolated-evidence/acceptance.json
+          path: isolated-evidence/*.json
           if-no-files-found: error
       - name: Preserve the exact qualified release image
         if: inputs.release_tag != ''

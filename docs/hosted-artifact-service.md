@@ -35,7 +35,11 @@ available. These changes do not enable the separate live-provider execution pilo
 | H8, private deployment | Digest-pinned renderer, CA trust, restricted NetworkPolicy and OS-isolated process qualification |
 | H9, notifications | Durable event IDs, fixed HTTPS destination with optional bearer authentication, bounded retries and 24-hour terminal-event retention |
 
-See [shared-state configuration](../deploy/hosted/example-shared-s3.json), the
+New standalone durable deployments can use [bundled SQLite](hosted-sqlite-state.md)
+without an external database. PostgreSQL remains an optional backend with a
+documented offline migration path. Existing omitted state stays disabled.
+
+See [SQLite state configuration](../deploy/hosted/example-sqlite-s3.json), the
 [provider contract](hosted-presigned-provider-profile.md) and the
 [private deployment guide](hosted-private-deployment.md) for exact prerequisites
 and limits. Implementation and automated evidence do not substitute for the

@@ -234,7 +234,10 @@ pub(crate) fn state_fingerprints(
         "quotas":config.state.quotas(),"retention":config.state.retention(),
         "delivery":config.delivery,"events":config.events});
     if include_backend {
-        if let crate::state::StateConfig::Postgres { capacities, .. } = &config.state {
+        if let Some(capacities) = config.state.capacities() {
+            // Keep the original key for fingerprint compatibility. Both indexed
+            // backends enforce the same policy, so switching engines does not
+            // silently reinterpret reservations or require a new policy hash.
             policy["postgres_capacities"] =
                 serde_json::to_value(capacities).map_err(|_| HostedError::Internal)?;
         }
@@ -366,9 +369,9 @@ impl StoragePlane {
             }
             return self.install_cursor_key(cursor_key);
         }
-        // The PostgreSQL process holds the local lifetime lock. Release its
+        // Indexed backends hold the local lifetime lock. Release their
         // metadata transaction before querying the object provider.
-        if shared.config().is_postgres() {
+        if shared.config().is_postgres() || shared.config().is_sqlite() {
             drop(transaction.take());
         }
         let mut prefixes = self

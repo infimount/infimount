@@ -1,7 +1,7 @@
 //! Durable hosted accounting with local Linux staging and selectable metadata.
 //!
-//! Filesystem metadata uses bounded snapshots. PostgreSQL metadata uses indexed
-//! records. Both retain local stage inode locks through detached transfer I/O,
+//! Filesystem metadata uses bounded snapshots. SQLite and PostgreSQL use indexed
+//! records. All retain local stage inode locks through detached transfer I/O,
 //! and require atomic rename and durable fsync. One replica is supported.
 //! Advisory locking does not fence a writer after distributed lock loss.
 use std::collections::BTreeMap;
@@ -19,10 +19,15 @@ use uuid::Uuid;
 use crate::config::{canonical_prefix, valid_identity, Limits};
 use crate::error::{HostedError, Result};
 
+mod migration;
 mod postgres;
 mod postgres_local;
+mod record_validation;
+mod sqlite;
+mod sqlite_local;
 pub mod store;
 pub use postgres_local::migrate_to_postgres;
+pub use sqlite_local::migrate_to_sqlite;
 pub use store::{StoreMetadata, StoreTransaction};
 
 /// Per-record transactions used by hosted authorization, transfers and outbox
@@ -54,6 +59,15 @@ pub enum StateConfig {
         #[serde(default)]
         retention: Vec<RetentionRule>,
     },
+    Sqlite {
+        root: PathBuf,
+        #[serde(default)]
+        quotas: Vec<PrefixQuota>,
+        #[serde(default)]
+        retention: Vec<RetentionRule>,
+        #[serde(default)]
+        capacities: StateCapacities,
+    },
     Postgres {
         root: PathBuf,
         connection: crate::config::SecretRef,
@@ -64,19 +78,23 @@ pub enum StateConfig {
         #[serde(default)]
         retention: Vec<RetentionRule>,
         #[serde(default)]
-        capacities: PostgresCapacities,
+        capacities: StateCapacities,
     },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
-pub struct PostgresCapacities {
+pub struct StateCapacities {
     pub max_objects: u64,
     pub max_receipts: u64,
     pub max_events: u64,
 }
 
-impl Default for PostgresCapacities {
+/// Preserve the original PostgreSQL configuration API while sharing capacities
+/// with the embedded backend. Serialized configuration is unchanged.
+pub type PostgresCapacities = StateCapacities;
+
+impl Default for StateCapacities {
     fn default() -> Self {
         Self {
             max_objects: 1_000_000,
@@ -113,10 +131,23 @@ impl StateConfig {
         matches!(self, Self::Postgres { .. })
     }
 
+    pub fn is_sqlite(&self) -> bool {
+        matches!(self, Self::Sqlite { .. })
+    }
+
+    pub fn capacities(&self) -> Option<&StateCapacities> {
+        match self {
+            Self::Sqlite { capacities, .. } | Self::Postgres { capacities, .. } => Some(capacities),
+            Self::Disabled | Self::SharedFilesystem { .. } => None,
+        }
+    }
+
     pub fn root(&self) -> Option<&Path> {
         match self {
             Self::Disabled => None,
-            Self::SharedFilesystem { root, .. } | Self::Postgres { root, .. } => Some(root),
+            Self::SharedFilesystem { root, .. }
+            | Self::Sqlite { root, .. }
+            | Self::Postgres { root, .. } => Some(root),
         }
     }
 
@@ -129,7 +160,6 @@ impl StateConfig {
         if let Self::Postgres {
             connection,
             ca_cert,
-            capacities,
             ..
         } = self
         {
@@ -137,20 +167,25 @@ impl StateConfig {
             if ca_cert
                 .as_ref()
                 .is_some_and(|path| !path.is_absolute() || path.as_os_str().len() > 4096)
-                || [
-                    capacities.max_objects,
-                    capacities.max_receipts,
-                    capacities.max_events,
-                ]
-                .into_iter()
-                .any(|value| !(1..=10_000_000).contains(&value))
+            {
+                return Err(HostedError::Config(
+                    "PostgreSQL TLS configuration is invalid",
+                ));
+            }
+        }
+        if let Some(capacities) = self.capacities() {
+            if [
+                capacities.max_objects,
+                capacities.max_receipts,
+                capacities.max_events,
+            ]
+            .into_iter()
+            .any(|value| !(1..=10_000_000).contains(&value))
                 || quotas.iter().any(|quota| {
                     quota.max_bytes > i64::MAX as u64 || quota.max_objects > i64::MAX as u64
                 })
             {
-                return Err(HostedError::Config(
-                    "PostgreSQL state capacities or TLS configuration are invalid",
-                ));
+                return Err(HostedError::Config("durable state capacities are invalid"));
             }
         }
         if !root.is_absolute()
@@ -195,16 +230,18 @@ impl StateConfig {
     pub fn quotas(&self) -> &[PrefixQuota] {
         match self {
             Self::Disabled => &[],
-            Self::SharedFilesystem { quotas, .. } | Self::Postgres { quotas, .. } => quotas,
+            Self::SharedFilesystem { quotas, .. }
+            | Self::Sqlite { quotas, .. }
+            | Self::Postgres { quotas, .. } => quotas,
         }
     }
 
     pub fn retention(&self) -> &[RetentionRule] {
         match self {
             Self::Disabled => &[],
-            Self::SharedFilesystem { retention, .. } | Self::Postgres { retention, .. } => {
-                retention
-            }
+            Self::SharedFilesystem { retention, .. }
+            | Self::Sqlite { retention, .. }
+            | Self::Postgres { retention, .. } => retention,
         }
     }
 }
@@ -394,6 +431,7 @@ struct StateRoot {
     root: PathBuf,
     directory: File,
     postgres: tokio::sync::OnceCell<postgres_local::LocalPostgres>,
+    sqlite: tokio::sync::OnceCell<sqlite_local::LocalSqlite>,
 }
 
 pub struct StateTransaction {
@@ -445,6 +483,7 @@ impl SharedState {
                 root: root.to_owned(),
                 directory,
                 postgres: tokio::sync::OnceCell::new(),
+                sqlite: tokio::sync::OnceCell::new(),
             }),
         }))
     }
@@ -486,9 +525,9 @@ impl SharedState {
     }
 
     pub async fn lock(&self) -> Result<StateTransaction> {
-        if self.config().is_postgres() {
+        if self.config().is_postgres() || self.config().is_sqlite() {
             return Err(HostedError::Config(
-                "PostgreSQL state requires per-record transactions",
+                "database state requires per-record transactions",
             ));
         }
         let deadline = Instant::now() + LOCK_TIMEOUT;
@@ -502,6 +541,13 @@ impl SharedState {
                 }
                 Err(_) => return Err(HostedError::Unavailable),
             }
+        }
+        if postgres_local::exists(&self.inner.root.join("sqlite-state.json"))?
+            || postgres_local::exists(&self.inner.root.join("postgres-state.json"))?
+        {
+            return Err(HostedError::Config(
+                "local state belongs to a database backend or migration",
+            ));
         }
         let manifest = self.inner.root.join("state.json");
         let document = match open_regular(&manifest, false, false) {
@@ -579,6 +625,10 @@ impl StateStore for SharedState {
                 Ok(StoreTransaction::Postgres(
                     self.postgres_store().await?.transaction(true).await?,
                 ))
+            } else if self.config().is_sqlite() {
+                Ok(StoreTransaction::Sqlite(
+                    self.sqlite_store().await?.transaction(true).await?,
+                ))
             } else {
                 Ok(StoreTransaction::Filesystem(self.lock().await?))
             }
@@ -590,6 +640,10 @@ impl StateStore for SharedState {
             if self.config().is_postgres() {
                 Ok(StoreTransaction::Postgres(
                     self.postgres_store().await?.transaction(false).await?,
+                ))
+            } else if self.config().is_sqlite() {
+                Ok(StoreTransaction::Sqlite(
+                    self.sqlite_store().await?.transaction(false).await?,
                 ))
             } else {
                 Ok(StoreTransaction::Filesystem(self.lock().await?))
@@ -1272,6 +1326,23 @@ mod tests {
         transaction.commit().unwrap();
         drop(transaction);
         state
+    }
+
+    #[tokio::test]
+    async fn filesystem_refuses_database_markers_even_with_a_restored_manifest() {
+        let directory = root();
+        let config = configuration(directory.path(), 10, 10);
+        let state = initialized(&config).await;
+        let manifest = directory.path().join("state.json");
+        let original = std::fs::read(&manifest).unwrap();
+        for name in ["sqlite-state.json", "postgres-state.json"] {
+            let marker = directory.path().join(name);
+            std::fs::write(&marker, b"recorded database migration").unwrap();
+            assert!(matches!(state.lock().await, Err(HostedError::Config(_))));
+            assert_eq!(std::fs::read(&manifest).unwrap(), original);
+            std::fs::remove_file(marker).unwrap();
+        }
+        assert!(state.lock().await.is_ok());
     }
 
     #[tokio::test]

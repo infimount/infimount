@@ -9,20 +9,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::Duration;
 
-use serde::{de::DeserializeOwned, Serialize};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode};
 use sqlx::types::Json;
 use sqlx::{ConnectOptions, PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use super::record_validation::Record;
 use super::store::{EventLease, StoreMetadata};
 use super::{
-    object_key, pattern_matches, valid_canonical, valid_hash, validate_id, within, CommittedObject,
-    CursorKey, CursorRecord, GrantRecord, ObjectReference, OutboxEvent, PublicationReceipt,
-    PublishEvent, ReservationKind, ReservationPhase, ReservationRecord, StateConfig, StateDocument,
-    MAX_EVENT_BYTES, MAX_TRANSIENT, RECEIPT_SECONDS, TERMINAL_EVENT_SECONDS,
+    object_key, pattern_matches, valid_hash, validate_id, within, CommittedObject, CursorKey,
+    CursorRecord, GrantRecord, ObjectReference, OutboxEvent, PublicationReceipt, PublishEvent,
+    ReservationKind, ReservationPhase, ReservationRecord, StateConfig, StateDocument,
+    MAX_TRANSIENT, RECEIPT_SECONDS, TERMINAL_EVENT_SECONDS,
 };
-use crate::config::{canonical_prefix, valid_identity, Limits};
+use crate::config::Limits;
 use crate::error::{HostedError, Result};
 
 const SCHEMA: &str = include_str!("postgres_schema.sql");
@@ -370,6 +370,206 @@ impl PgStore {
             cursor_key: document.cursor_key.clone(),
         };
         validate_capacity(&transaction.usage, &self.config, self.emit_events)?;
+        sqlx::query("UPDATE infimount_state.metadata SET migration_hash=$1 WHERE singleton")
+            .bind(source_sha256)
+            .execute(transaction.connection()?)
+            .await
+            .map_err(db_error)?;
+        transaction.commit().await
+    }
+
+    /// Reject populated targets before the local SQLite source is fenced.
+    pub(super) async fn ensure_empty_import_target(&self) -> Result<()> {
+        let mut transaction = self.transaction(false).await?;
+        if transaction.metadata.initialized
+            || !transaction.metadata.fingerprint.is_empty()
+            || !transaction.usage.empty()
+            || self.migration_hash().await?.is_some()
+        {
+            return Err(HostedError::Conflict);
+        }
+        let populated: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM infimount_state.grants) OR EXISTS(SELECT 1 FROM infimount_state.reservations) OR EXISTS(SELECT 1 FROM infimount_state.objects) OR EXISTS(SELECT 1 FROM infimount_state.receipts) OR EXISTS(SELECT 1 FROM infimount_state.cursors) OR EXISTS(SELECT 1 FROM infimount_state.events) OR EXISTS(SELECT 1 FROM infimount_state.target_claims) OR EXISTS(SELECT 1 FROM infimount_state.principal_usage)")
+            .fetch_one(transaction.connection()?).await.map_err(db_error)?;
+        if populated {
+            return Err(HostedError::Conflict);
+        }
+        transaction.commit().await
+    }
+
+    /// Import the bounded SQLite transfer format in one database transaction.
+    /// The local migration marker already fences the stopped source engine.
+    pub(super) async fn import_snapshot(
+        &self,
+        mut source: super::migration::SnapshotReader,
+        source_sha256: &str,
+    ) -> Result<()> {
+        use super::migration::SnapshotRecord;
+        if !valid_hash(source_sha256) {
+            return Err(HostedError::InvalidRequest);
+        }
+        let mut transaction = self.transaction(true).await?;
+        let hash: Option<String> = sqlx::query_scalar(
+            "SELECT migration_hash FROM infimount_state.metadata WHERE singleton",
+        )
+        .fetch_one(transaction.connection()?)
+        .await
+        .map_err(db_error)?;
+        if let Some(hash) = hash {
+            if hash != source_sha256 {
+                return Err(HostedError::Conflict);
+            }
+            return source.verify();
+        }
+        if transaction.metadata.initialized
+            || !transaction.metadata.fingerprint.is_empty()
+            || !transaction.usage.empty()
+        {
+            return Err(HostedError::Conflict);
+        }
+        let populated: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM infimount_state.grants) OR EXISTS(SELECT 1 FROM infimount_state.reservations) OR EXISTS(SELECT 1 FROM infimount_state.objects) OR EXISTS(SELECT 1 FROM infimount_state.receipts) OR EXISTS(SELECT 1 FROM infimount_state.cursors) OR EXISTS(SELECT 1 FROM infimount_state.events) OR EXISTS(SELECT 1 FROM infimount_state.target_claims) OR EXISTS(SELECT 1 FROM infimount_state.principal_usage)")
+            .fetch_one(transaction.connection()?).await.map_err(db_error)?;
+        if populated {
+            return Err(HostedError::Conflict);
+        }
+        let mut principal_usage: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
+        let mut quota_usage = BTreeMap::new();
+        for quota in self.config.quotas() {
+            quota_usage.insert((quota.storage_id.clone(), quota.prefix.clone()), (0, 0));
+        }
+        while let Some(record) = source.next()? {
+            match record {
+                SnapshotRecord::Header { .. } => return Err(HostedError::Unavailable),
+                SnapshotRecord::Grant { id, payload } => {
+                    transaction.put_grant(&id, payload).await?;
+                }
+                SnapshotRecord::Reservation { id, payload } => {
+                    let grant = transaction
+                        .grant(&id)
+                        .await?
+                        .ok_or(HostedError::Unavailable)?;
+                    if grant.owner != payload.owner || grant.kind != kind(payload.kind) {
+                        return Err(HostedError::Unavailable);
+                    }
+                    let principal = principal_usage.entry(payload.owner.clone()).or_default();
+                    bump(&mut principal.0, 1)?;
+                    bump(&mut principal.1, integer(payload.size_bytes)?)?;
+                    bump(&mut transaction.usage.reservations, 1)?;
+                    bump(
+                        &mut transaction.usage.reserved_bytes,
+                        integer(payload.size_bytes)?,
+                    )?;
+                    if payload.kind == ReservationKind::Upload {
+                        bump(&mut transaction.usage.pending_uploads, 1)?;
+                        add_import_quota(
+                            &mut quota_usage,
+                            &payload.storage_id,
+                            &payload.path,
+                            payload.size_bytes,
+                        )?;
+                        transaction
+                            .claim_target(&id, &payload.storage_id, &payload.path)
+                            .await?;
+                    }
+                    insert_record(
+                        transaction.connection()?,
+                        "INSERT INTO infimount_state.reservations(id,payload) VALUES($1,$2)",
+                        &id,
+                        &payload,
+                    )
+                    .await?;
+                }
+                SnapshotRecord::Object { id, payload } => {
+                    if id != object_key(&payload.storage_id, &payload.path) {
+                        return Err(HostedError::Unavailable);
+                    }
+                    add_import_quota(
+                        &mut quota_usage,
+                        &payload.storage_id,
+                        &payload.path,
+                        payload.size_bytes,
+                    )?;
+                    transaction
+                        .claim_target(&payload.publication_id, &payload.storage_id, &payload.path)
+                        .await?;
+                    insert_record(
+                        transaction.connection()?,
+                        "INSERT INTO infimount_state.objects(object_key,payload) VALUES($1,$2)",
+                        &id,
+                        &payload,
+                    )
+                    .await?;
+                    bump(&mut transaction.usage.objects, 1)?;
+                }
+                SnapshotRecord::Receipt { id, payload } => {
+                    let grant = transaction
+                        .grant(&id)
+                        .await?
+                        .ok_or(HostedError::Unavailable)?;
+                    if grant.kind != "completed" || grant.owner != payload.owner {
+                        return Err(HostedError::Unavailable);
+                    }
+                    insert_record(
+                        transaction.connection()?,
+                        "INSERT INTO infimount_state.receipts(id,payload) VALUES($1,$2)",
+                        &id,
+                        &payload,
+                    )
+                    .await?;
+                    bump(&mut transaction.usage.receipts, 1)?;
+                }
+                SnapshotRecord::Cursor { id, payload } => {
+                    bump(
+                        &mut principal_usage.entry(payload.owner.clone()).or_default().2,
+                        1,
+                    )?;
+                    insert_record(
+                        transaction.connection()?,
+                        "INSERT INTO infimount_state.cursors(id,payload) VALUES($1,$2)",
+                        &id,
+                        &payload,
+                    )
+                    .await?;
+                    bump(&mut transaction.usage.cursors, 1)?;
+                }
+                SnapshotRecord::Event { id, payload } => {
+                    if id != payload.payload.event_id {
+                        return Err(HostedError::Unavailable);
+                    }
+                    insert_record(
+                        transaction.connection()?,
+                        "INSERT INTO infimount_state.events(id,payload) VALUES($1,$2)",
+                        &id,
+                        &payload,
+                    )
+                    .await?;
+                    bump(&mut transaction.usage.events, 1)?;
+                }
+            }
+            // Admission bounds also keep temporary principal/quota maps bounded.
+            validate_capacity(&transaction.usage, &self.config, self.emit_events)?;
+        }
+        let invalid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM infimount_state.grants g LEFT JOIN infimount_state.reservations r ON r.id=g.id LEFT JOIN infimount_state.receipts c ON c.id=g.id WHERE (g.kind='completed' AND (c.id IS NULL OR r.id IS NOT NULL)) OR (g.kind<>'completed' AND (r.id IS NULL OR c.id IS NOT NULL)))")
+            .fetch_one(transaction.connection()?).await.map_err(db_error)?;
+        if invalid {
+            return Err(HostedError::Unavailable);
+        }
+        for (owner, (count, bytes, cursors)) in principal_usage {
+            sqlx::query("INSERT INTO infimount_state.principal_usage(owner,reservation_count,reserved_bytes,cursor_count) VALUES($1,$2,$3,$4)")
+                .bind(owner).bind(count).bind(bytes).bind(cursors).execute(transaction.connection()?).await.map_err(db_error)?;
+        }
+        for ((storage, prefix), (bytes, objects)) in quota_usage {
+            let affected = sqlx::query("UPDATE infimount_state.quota_usage SET bytes=$3,objects=$4 WHERE storage_id=$1 AND prefix_key=$2")
+                .bind(&storage).bind(object_key(&storage, &prefix)).bind(bytes).bind(objects)
+                .execute(transaction.connection()?).await.map_err(db_error)?.rows_affected();
+            if affected != 1 {
+                return Err(HostedError::Unavailable);
+            }
+        }
+        transaction.metadata = StoreMetadata {
+            initialized: source.header.initialized,
+            fingerprint: source.header.fingerprint,
+            cursor_key: source.header.cursor_key,
+        };
         sqlx::query("UPDATE infimount_state.metadata SET migration_hash=$1 WHERE singleton")
             .bind(source_sha256)
             .execute(transaction.connection()?)
@@ -1501,10 +1701,6 @@ fn db_error(error: sqlx::Error) -> HostedError {
     }
 }
 
-trait Record: Serialize + DeserializeOwned {
-    fn validate_record(&self) -> Result<()>;
-}
-
 async fn get_record<T: Record>(
     connection: &mut PgConnection,
     query: &'static str,
@@ -1623,123 +1819,6 @@ pub(super) fn connection_options(
         options = options.ssl_root_cert(ca_cert);
     }
     Ok(options)
-}
-
-impl Record for GrantRecord {
-    fn validate_record(&self) -> Result<()> {
-        if !valid_hash(&self.owner)
-            || !valid_canonical(&self.canonical)
-            || self.expires_at == 0
-            || !matches!(self.kind.as_str(), "upload" | "download" | "completed")
-            || self.acting_for.as_ref().is_some_and(|value| {
-                value.is_empty()
-                    || value.len() > 128
-                    || !value
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-            })
-            || serde_json::to_vec(&self.data).map_or(true, |bytes| bytes.len() > 64 * 1024)
-        {
-            return Err(HostedError::Unavailable);
-        }
-        integer(self.expires_at)?;
-        Ok(())
-    }
-}
-
-impl Record for ReservationRecord {
-    fn validate_record(&self) -> Result<()> {
-        self.validate()?;
-        integer(self.size_bytes)?;
-        integer(self.expires_at)?;
-        Ok(())
-    }
-}
-
-impl Record for CommittedObject {
-    fn validate_record(&self) -> Result<()> {
-        validate_id(&self.publication_id)?;
-        if !valid_hash(&self.owner)
-            || !valid_identity(&self.storage_id)
-            || !canonical_prefix(&self.path)
-            || !valid_hash(&self.sha256)
-            || self.version.as_ref().is_some_and(|v| v.len() > 2048)
-            || self.etag.as_ref().is_some_and(|v| v.len() > 2048)
-        {
-            return Err(HostedError::Unavailable);
-        }
-        integer(self.size_bytes)?;
-        integer(self.committed_at)?;
-        if let Some(expiry) = self.expires_at {
-            integer(expiry)?;
-        }
-        Ok(())
-    }
-}
-
-impl Record for PublicationReceipt {
-    fn validate_record(&self) -> Result<()> {
-        if !valid_hash(&self.owner) || !valid_hash(&self.object_key) || !valid_hash(&self.sha256) {
-            return Err(HostedError::Unavailable);
-        }
-        integer(self.size_bytes)?;
-        integer(self.committed_at)?;
-        integer(self.expires_at)?;
-        Ok(())
-    }
-}
-
-impl Record for CursorRecord {
-    fn validate_record(&self) -> Result<()> {
-        if !valid_hash(&self.owner)
-            || !valid_canonical(&self.canonical)
-            || self.expires_at == 0
-            || self
-                .backend
-                .as_ref()
-                .is_some_and(|backend| backend.len() > 64 * 1024)
-        {
-            return Err(HostedError::Unavailable);
-        }
-        integer(self.expires_at)?;
-        Ok(())
-    }
-}
-
-impl Record for OutboxEvent {
-    fn validate_record(&self) -> Result<()> {
-        let payload = &self.payload;
-        validate_id(&payload.event_id)?;
-        if payload.schema_version != 1
-            || payload.event_type != "artifact.published"
-            || !valid_identity(&payload.object.storage_id)
-            || !canonical_prefix(&payload.object.path)
-            || !valid_hash(&payload.object.sha256)
-            || self.attempts > 16
-            || self
-                .lease_id
-                .as_deref()
-                .is_some_and(|id| validate_id(id).is_err())
-            || serde_json::to_vec(payload).map_or(true, |bytes| bytes.len() > MAX_EVENT_BYTES)
-        {
-            return Err(HostedError::Unavailable);
-        }
-        for number in [
-            payload.published_at,
-            payload.object.size_bytes,
-            self.next_attempt_at,
-            self.leased_until,
-        ] {
-            integer(number)?;
-        }
-        if let Some(time) = self.delivered_at {
-            integer(time)?;
-        }
-        if let Some(time) = self.failed_at {
-            integer(time)?;
-        }
-        Ok(())
-    }
 }
 
 fn add_import_quota(

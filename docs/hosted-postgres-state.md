@@ -1,7 +1,8 @@
 # PostgreSQL metadata with durable local staging
 
-Use `state.mode: "postgres"` when retained artifact history outgrows the bounded
-JSON ledger. The [complete example](../deploy/hosted/example-postgres-s3.json)
+Use `state.mode: "postgres"` to keep indexed metadata in an operated PostgreSQL
+service. New standalone installations can use [bundled SQLite](hosted-sqlite-state.md)
+without an external database. The [complete example](../deploy/hosted/example-postgres-s3.json)
 keeps the existing identity, grants, S3, retention and event contract. This is
 published artifact storage and sandbox exchange. The platform still owns mutable
 workspace files and agent checkpoints.
@@ -83,6 +84,9 @@ capacity and an independently selectable capability matrix remain part of the
 open follow-up in [#270](https://github.com/infimount/infimount/issues/270).
 
 ## Offline migration from the JSON ledger
+
+For a SQLite source, follow the [SQLite to PostgreSQL migration](hosted-sqlite-state.md#offline-migration-from-sqlite-to-postgresql).
+It uses the same `migrate-state` command and preserves the local staging root.
 
 1. Stop the service and confirm all workers have stopped. Back up the state
    directory, staged bytes and corresponding S3 object versions consistently.

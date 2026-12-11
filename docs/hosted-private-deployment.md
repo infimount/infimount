@@ -17,7 +17,7 @@ configuration with the production executable before writing them.
 | Registry access | An existing namespace image-pull Secret, and registry CA trust configured on cluster nodes |
 | Ingress | Namespace and pod labels for the gateway or TLS ingress that may reach port 8080 |
 | Egress | Exact dependency hostnames mapped to operator-verified RFC1918 or IPv6 ULA CIDRs |
-| Durable state | For `shared_filesystem` or `postgres` mode, a persistent PVC with a local Linux filesystem and `state.root: "/data/state"`, used by one replica |
+| Durable state | For `sqlite`, `shared_filesystem` or `postgres` mode, a persistent PVC with a local Linux filesystem and `state.root: "/data/state"`, used by one replica |
 
 Use the digest from the qualified mirrored artifact. Do not substitute a tag or
 invent a digest. Kubernetes image digests identify fixed image content, while
@@ -87,6 +87,12 @@ match the connection secret. It contains no user, password or database name.
 The database connection secret uses the same file or environment reference
 mechanism. Set `state.ca_cert` to `/run/private-ca/ca.pem` when using the private
 bundle. See the [PostgreSQL deployment and migration guide](hosted-postgres-state.md).
+
+For a new standalone installation, start with the
+[bundled SQLite configuration](../deploy/hosted/example-sqlite-s3.json). It needs
+the same durable local PVC but no database server, connection secret or database
+egress. The [SQLite guide](hosted-sqlite-state.md) includes offline upgrade to
+PostgreSQL. Existing configuration is not automatically converted.
 
 ## Shared volume and replica behavior
 

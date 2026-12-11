@@ -1,7 +1,7 @@
 # Durable hosted state, quotas, retention and publish events
 
 [ADR 0015](adr/0015-hosted-platform-completion.md) accepts this opt-in extension.
-The [complete S3 configuration](../deploy/hosted/example-shared-s3.json) combines
+The [complete SQLite S3 configuration](../deploy/hosted/example-sqlite-s3.json) combines
 one trusted platform identity, tenant-prefix quotas, run-artifact retention and
 publish events. Proxy delivery remains its default. This is artifact publication
 and coordination, not the platform's mutable agent workspace.
@@ -10,13 +10,15 @@ and coordination, not the platform's mutable agent workspace.
 
 | Backend | Use case | Metadata storage |
 | --- | --- | --- |
-| `shared_filesystem` | Bounded pilots and small retained histories | One bounded JSON snapshot on the staging volume |
-| `postgres` | Larger artifact histories and publication volume | Indexed PostgreSQL records with transactional counters |
+| `sqlite` | Recommended new standalone durable deployment | Bundled SQLite with indexed records and transactional counters |
+| `postgres` | Platforms with an operated PostgreSQL service | Indexed PostgreSQL records with transactional counters |
+| `shared_filesystem` | Existing bounded pilots and small retained histories | One bounded JSON snapshot on the staging volume |
 
-Both use one replica and durable local Linux staging. The
-[PostgreSQL guide](hosted-postgres-state.md) covers configuration, capacities,
-offline migration and database recovery. Authentication and artifact semantics
-are the same for both.
+All use one replica and durable local Linux staging. The
+[SQLite guide](hosted-sqlite-state.md) covers the packaged backend and offline
+upgrade to PostgreSQL. The [PostgreSQL guide](hosted-postgres-state.md) covers
+external database configuration and recovery. Authentication and artifact
+semantics are the same. Existing omitted or disabled state stays disabled.
 
 ## Deployment contract
 
@@ -28,7 +30,7 @@ fencing token to prevent a stale writer from replacing newer state. Production
 multi-replica support remains deferred until those guarantees are implemented
 and tested. The private deployment renderer enforces one replica and `Recreate`.
 
-Both durable state modes require a dedicated, existing, canonical
+All durable state modes require a dedicated, existing, canonical
 absolute directory owned by the service UID, with mode 0700. Use a local Linux
 filesystem on node-local storage or a block volume attached to one node. A
 CSI-provisioned block volume can meet this contract when it is formatted and
@@ -49,14 +51,16 @@ All processes in a qualification test must mount the same directory.
 Shared mode supports S3 artifact storage. Local artifact storage retains the
 existing single-process mode when state is omitted or disabled.
 
-The global cross-process lock protects manifest transitions only. Each transfer
-holds its own stage inode lock during upload, hashing, download preparation and
-publication. Detached filesystem workers retain that transfer lock until their
-work actually ends, including after request cancellation. Slow transfer I/O
-therefore does not hold the global manifest lock. Contending metadata operations
-can still return `unavailable` after a bounded wait. HTTP request concurrency
-limits remain per process. Transfer reservations and staged-byte limits are
-shared through the manifest.
+In `shared_filesystem` mode, the global cross-process lock protects manifest
+transitions only. SQLite and PostgreSQL instead use per-record database
+transactions. Every durable backend retains a transfer's stage inode lock during
+upload, hashing, download preparation and publication. Detached filesystem
+workers retain that transfer lock until their work actually ends, including
+after request cancellation. Slow transfer I/O therefore does not hold the global
+metadata lock. Contending metadata operations can still return `unavailable`
+after a bounded wait. HTTP request concurrency limits remain per process.
+Transfer reservations and staged-byte limits are persisted in the selected
+metadata backend.
 
 The service fingerprints state-relevant storage, identity, grants, limits,
 delivery, quota and event configuration. A process with different policy fails
@@ -193,7 +197,7 @@ on managed run prefixes, with volume comfortably below both the daily receipt
 limit and the total object limit. There is no hosted administrative delete or
 outbox-management API. Do not delete S3 objects or edit the manifest to evade a
 limit. Preserve the state and follow coordinated operator recovery when needed.
-Use the PostgreSQL backend for larger publication and retained-object capacity.
+Use SQLite or PostgreSQL for larger publication and retained-object capacity.
 Dynamic policy changes and administration APIs remain separate work.
 
 ## Filesystem cost at growing state sizes

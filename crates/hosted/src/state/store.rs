@@ -1,4 +1,4 @@
-//! Typed metadata transactions shared by the legacy filesystem and PostgreSQL.
+//! Typed metadata transactions shared by filesystem, SQLite and PostgreSQL.
 //!
 //! The filesystem backend retains its bounded snapshot format. Production
 //! callers use this interface so PostgreSQL never needs to materialize that
@@ -28,6 +28,7 @@ pub struct EventLease {
 pub enum StoreTransaction {
     Filesystem(StateTransaction),
     Postgres(super::postgres::PgTransaction),
+    Sqlite(super::sqlite::SqliteTransaction),
 }
 
 impl StoreTransaction {
@@ -39,6 +40,7 @@ impl StoreTransaction {
                 cursor_key: tx.document.cursor_key.clone(),
             }),
             Self::Postgres(tx) => tx.metadata().await,
+            Self::Sqlite(tx) => tx.metadata().await,
         }
     }
 
@@ -53,6 +55,7 @@ impl StoreTransaction {
                 Ok(())
             }
             Self::Postgres(tx) => tx.initialize(fingerprint).await,
+            Self::Sqlite(tx) => tx.initialize(fingerprint).await,
         }
     }
 
@@ -66,6 +69,7 @@ impl StoreTransaction {
                 Ok(())
             }
             Self::Postgres(tx) => tx.set_fingerprint(fingerprint).await,
+            Self::Sqlite(tx) => tx.set_fingerprint(fingerprint).await,
         }
     }
 
@@ -73,6 +77,7 @@ impl StoreTransaction {
         match self {
             Self::Filesystem(tx) => Ok(tx.document.grants.get(id).cloned()),
             Self::Postgres(tx) => tx.grant(id).await,
+            Self::Sqlite(tx) => tx.grant(id).await,
         }
     }
 
@@ -80,6 +85,7 @@ impl StoreTransaction {
         match self {
             Self::Filesystem(tx) => Ok(tx.document.reservations.get(id).cloned()),
             Self::Postgres(tx) => tx.reservation(id).await,
+            Self::Sqlite(tx) => tx.reservation(id).await,
         }
     }
 
@@ -87,6 +93,7 @@ impl StoreTransaction {
         match self {
             Self::Filesystem(tx) => Ok(tx.document.receipts.get(id).cloned()),
             Self::Postgres(tx) => tx.receipt(id).await,
+            Self::Sqlite(tx) => tx.receipt(id).await,
         }
     }
 
@@ -102,6 +109,7 @@ impl StoreTransaction {
                 .get(&object_key(storage_id, path))
                 .cloned()),
             Self::Postgres(tx) => tx.object(storage_id, path).await,
+            Self::Sqlite(tx) => tx.object(storage_id, path).await,
         }
     }
 
@@ -113,6 +121,7 @@ impl StoreTransaction {
                 Ok(())
             }
             Self::Postgres(tx) => tx.put_grant(id, grant).await,
+            Self::Sqlite(tx) => tx.put_grant(id, grant).await,
         }
     }
 
@@ -130,6 +139,7 @@ impl StoreTransaction {
                 Ok(())
             }
             Self::Postgres(tx) => tx.update_reservation_digest(id, sha256).await,
+            Self::Sqlite(tx) => tx.update_reservation_digest(id, sha256).await,
         }
     }
 
@@ -142,6 +152,7 @@ impl StoreTransaction {
         match self {
             Self::Filesystem(tx) => tx.reserve(id, record, limits),
             Self::Postgres(tx) => tx.reserve(id, record, limits).await,
+            Self::Sqlite(tx) => tx.reserve(id, record, limits).await,
         }
     }
 
@@ -149,6 +160,7 @@ impl StoreTransaction {
         match self {
             Self::Filesystem(tx) => tx.begin_publication(id),
             Self::Postgres(tx) => tx.begin_publication(id).await,
+            Self::Sqlite(tx) => tx.begin_publication(id).await,
         }
     }
 
@@ -166,6 +178,10 @@ impl StoreTransaction {
                 tx.complete_publication(id, version, etag, now, emit_event)
                     .await
             }
+            Self::Sqlite(tx) => {
+                tx.complete_publication(id, version, etag, now, emit_event)
+                    .await
+            }
         }
     }
 
@@ -173,6 +189,7 @@ impl StoreTransaction {
         match self {
             Self::Filesystem(tx) => tx.release_reservation(id),
             Self::Postgres(tx) => tx.release_reservation(id).await,
+            Self::Sqlite(tx) => tx.release_reservation(id).await,
         }
     }
 
@@ -180,6 +197,7 @@ impl StoreTransaction {
         match self {
             Self::Filesystem(tx) => tx.finish_deletion(object),
             Self::Postgres(tx) => tx.finish_deletion(object).await,
+            Self::Sqlite(tx) => tx.finish_deletion(object).await,
         }
     }
 
@@ -200,6 +218,7 @@ impl StoreTransaction {
                     .and_then(|object| object.expires_at))
             }
             Self::Postgres(tx) => tx.ensure_object_live(storage_id, path, now).await,
+            Self::Sqlite(tx) => tx.ensure_object_live(storage_id, path, now).await,
         }
     }
 
@@ -216,6 +235,7 @@ impl StoreTransaction {
                 .cloned()
                 .collect()),
             Self::Postgres(tx) => tx.hidden_paths(storage_id, paths, now).await,
+            Self::Sqlite(tx) => tx.hidden_paths(storage_id, paths, now).await,
         }
     }
 
@@ -242,6 +262,7 @@ impl StoreTransaction {
                 tx.document.cursors.remove(id).ok_or(HostedError::NotFound)
             }
             Self::Postgres(tx) => tx.claim_cursor(id, owner, canonical, revision, now).await,
+            Self::Sqlite(tx) => tx.claim_cursor(id, owner, canonical, revision, now).await,
         }
     }
 
@@ -276,6 +297,7 @@ impl StoreTransaction {
                 Ok(())
             }
             Self::Postgres(tx) => tx.insert_cursor(id, cursor, limits, now).await,
+            Self::Sqlite(tx) => tx.insert_cursor(id, cursor, limits, now).await,
         }
     }
 
@@ -290,6 +312,7 @@ impl StoreTransaction {
                 Ok(())
             }
             Self::Postgres(tx) => tx.prune(now, batch).await,
+            Self::Sqlite(tx) => tx.prune(now, batch).await,
         }
     }
 
@@ -323,6 +346,7 @@ impl StoreTransaction {
                 Ok(round_robin(ids, after, limit))
             }
             Self::Postgres(tx) => tx.reclaim_candidates(now, after, limit).await,
+            Self::Sqlite(tx) => tx.reclaim_candidates(now, after, limit).await,
         }
     }
 
@@ -343,6 +367,7 @@ impl StoreTransaction {
                 Ok(round_robin(ids, after, limit))
             }
             Self::Postgres(tx) => tx.publishing_candidates(after, limit).await,
+            Self::Sqlite(tx) => tx.publishing_candidates(after, limit).await,
         }
     }
 
@@ -378,6 +403,7 @@ impl StoreTransaction {
                     .collect())
             }
             Self::Postgres(tx) => tx.mark_expired_objects(now, after, limit).await,
+            Self::Sqlite(tx) => tx.mark_expired_objects(now, after, limit).await,
         }
     }
 
@@ -389,6 +415,7 @@ impl StoreTransaction {
                 .cloned()
                 .collect()),
             Self::Postgres(tx) => tx.reserved_ids(ids).await,
+            Self::Sqlite(tx) => tx.reserved_ids(ids).await,
         }
     }
 
@@ -432,6 +459,10 @@ impl StoreTransaction {
                 Ok(EventLease { payload, changed })
             }
             Self::Postgres(tx) => {
+                tx.lease_event(now, lease_id, lease_seconds, max_attempts)
+                    .await
+            }
+            Self::Sqlite(tx) => {
                 tx.lease_event(now, lease_id, lease_seconds, max_attempts)
                     .await
             }
@@ -489,6 +520,17 @@ impl StoreTransaction {
                 )
                 .await
             }
+            Self::Sqlite(tx) => {
+                tx.acknowledge_event(
+                    event_id,
+                    lease_id,
+                    delivered,
+                    observed_at,
+                    max_attempts,
+                    retry_seconds,
+                )
+                .await
+            }
         }
     }
 
@@ -496,6 +538,7 @@ impl StoreTransaction {
         match self {
             Self::Filesystem(tx) => tx.commit(),
             Self::Postgres(tx) => tx.commit().await,
+            Self::Sqlite(tx) => tx.commit().await,
         }
     }
 }

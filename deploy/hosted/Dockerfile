@@ -16,9 +16,12 @@ LABEL org.opencontainers.image.source="https://github.com/infimount/infimount" \
 RUN apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
     && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /data/artifacts /run/infimount /run/secrets/infimount \
-    && chown -R 65532:65532 /data/artifacts
+    && mkdir -p /data/artifacts /data/state /run/infimount /run/secrets/infimount \
+    && chown -R 65532:65532 /data/artifacts /data/state \
+    && chmod 0700 /data/state
 COPY --from=build /source/target/release/infimount-hosted /usr/local/bin/infimount-hosted
+COPY deploy/hosted/example-sqlite-s3.json /usr/share/infimount/examples/hosted-sqlite-s3.json
+COPY deploy/hosted/example-postgres-s3.json /usr/share/infimount/examples/hosted-postgres-s3.json
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/infimount-hosted"]
@@ -36,7 +39,11 @@ RUN apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
     && /opt/qualification-venv/bin/pip install --no-cache-dir 'moto[server,s3]==5.2.6' \
     && rm -rf /var/lib/apt/lists/*
 COPY scripts/qualify-hosted-process.py /opt/qualification/scripts/qualify-hosted-process.py
+COPY scripts/qualify-hosted-shared.py /opt/qualification/scripts/qualify-hosted-shared.py
+COPY scripts/qualify-hosted-postgres.py /opt/qualification/scripts/qualify-hosted-postgres.py
+COPY scripts/qualify-hosted-sqlite.py /opt/qualification/scripts/qualify-hosted-sqlite.py
 COPY deploy/hosted/example-local.json /opt/qualification/deploy/hosted/example-local.json
+COPY deploy/hosted/example-s3.json /opt/qualification/deploy/hosted/example-s3.json
 USER 65532:65532
 ENTRYPOINT ["/opt/qualification-venv/bin/python", "/opt/qualification/scripts/qualify-hosted-process.py"]
 CMD ["--binary", "/usr/local/bin/infimount-hosted", "--private-s3-tls", "--require-no-egress"]

@@ -43,8 +43,13 @@ async fn run() -> Result<(), HostedError> {
         return Ok(());
     }
     if command == "migrate-state" {
-        infimount_hosted::state::migrate_to_postgres(&config).await?;
-        println!("Hosted state migrated to PostgreSQL. No listener started.");
+        if config.state.is_sqlite() {
+            infimount_hosted::state::migrate_to_sqlite(&config).await?;
+            println!("Hosted state migrated to SQLite. No listener started.");
+        } else {
+            infimount_hosted::state::migrate_to_postgres(&config).await?;
+            println!("Hosted state migrated to PostgreSQL. No listener started.");
+        }
         return Ok(());
     }
     infimount_hosted::transport::serve(config).await

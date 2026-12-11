@@ -1387,7 +1387,7 @@ fn decode(grant: &GrantRecord) -> Result<TransferData> {
 }
 // Runtime and offline migration share the same grant-to-ledger checks. Stored
 // acting_for remains audit data and is never rechecked against current policy.
-fn validate_transfer_pair(
+pub(crate) fn validate_transfer_pair(
     config: &crate::config::HostedConfig,
     id: &str,
     grant: &GrantRecord,

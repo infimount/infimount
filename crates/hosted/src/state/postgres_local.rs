@@ -2,6 +2,7 @@
 //!
 //! Retiring state.json before the database import is committed prevents older
 //! filesystem-backed binaries from restarting against stale quota accounting.
+use super::record_validation::Record;
 use super::*;
 use crate::config::HostedConfig;
 
@@ -23,6 +24,14 @@ enum Phase {
     Active,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum SourceKind {
+    #[default]
+    Json,
+    Sqlite,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Marker {
@@ -32,6 +41,8 @@ struct Marker {
     phase: Phase,
     source_sha256: Option<String>,
     fingerprint: Option<String>,
+    #[serde(default)]
+    source_kind: SourceKind,
 }
 
 impl Marker {
@@ -50,6 +61,7 @@ impl Marker {
             || self.source_sha256.is_some() != self.fingerprint.is_some()
             || (self.phase == Phase::Migrating && self.source_sha256.is_none())
             || (self.phase == Phase::Fresh && self.source_sha256.is_some())
+            || (self.source_kind == SourceKind::Sqlite && self.source_sha256.is_none())
         {
             return Err(HostedError::Unavailable);
         }
@@ -70,10 +82,15 @@ impl SharedState {
                     ));
                 }
                 let target = target_identity(self.config())?;
+                let sqlite_present = exists(&self.root().join(super::sqlite_local::MARKER))?
+                    || exists(&self.root().join("state.sqlite3"))?
+                    || exists(&self.root().join("state.sqlite3-wal"))?
+                    || exists(&self.root().join("state.sqlite3-shm"))?;
                 let mut marker = match read_marker(self)? {
                     Some(marker) => marker,
                     None => {
-                        if lock.metadata().map_err(|_| HostedError::Unavailable)?.len() != 0
+                        if sqlite_present
+                            || lock.metadata().map_err(|_| HostedError::Unavailable)?.len() != 0
                             || exists(&self.root().join(ARCHIVE))?
                             || std::fs::read_dir(self.root().join("staging"))
                                 .map_err(|_| HostedError::Unavailable)?
@@ -91,6 +108,7 @@ impl SharedState {
                             phase: Phase::Fresh,
                             source_sha256: None,
                             fingerprint: None,
+                            source_kind: SourceKind::Json,
                         };
                         write_marker(self, &marker)?;
                         marker
@@ -100,6 +118,16 @@ impl SharedState {
                     return Err(HostedError::Config(
                         "PostgreSQL target differs from the local state binding",
                     ));
+                }
+                if sqlite_present && marker.source_kind != SourceKind::Sqlite {
+                    return Err(HostedError::Config(
+                        "SQLite state requires an explicit offline PostgreSQL migration",
+                    ));
+                }
+                if marker.source_kind == SourceKind::Sqlite
+                    && super::sqlite_local::active_binding(self)? != marker.binding
+                {
+                    return Err(HostedError::Unavailable);
                 }
                 if marker.phase == Phase::Migrating {
                     return Err(HostedError::Config(
@@ -145,10 +173,24 @@ pub async fn migrate_to_postgres(config: &HostedConfig) -> Result<()> {
     let mut lock = lifetime_lock(&state).await?;
     let target = target_identity(&config.state)?;
     let (fingerprint, _) = crate::storage::state_fingerprints(config, true)?;
+    if exists(&state.root().join(super::sqlite_local::MARKER))?
+        || read_marker(&state)?.is_some_and(|marker| marker.source_kind == SourceKind::Sqlite)
+    {
+        return migrate_sqlite_to_postgres(&state, config, &mut lock, target, fingerprint).await;
+    }
+    if exists(&state.root().join("state.sqlite3"))?
+        || exists(&state.root().join("state.sqlite3-wal"))?
+        || exists(&state.root().join("state.sqlite3-shm"))?
+    {
+        return Err(HostedError::Config(
+            "SQLite source has no durable local binding",
+        ));
+    }
     let mut stages = None;
     let mut marker = match read_marker(&state)? {
         Some(marker) => {
             if marker.target != target
+                || marker.source_kind != SourceKind::Json
                 || marker.fingerprint.as_ref() != Some(&fingerprint)
                 || marker.source_sha256.is_none()
                 || marker.phase == Phase::Fresh
@@ -177,6 +219,7 @@ pub async fn migrate_to_postgres(config: &HostedConfig) -> Result<()> {
                 phase: Phase::Migrating,
                 source_sha256: Some(source_sha256),
                 fingerprint: Some(fingerprint.clone()),
+                source_kind: SourceKind::Json,
             };
             // Both files remain durable if interrupted before retirement.
             write_marker(&state, &marker)?;
@@ -240,7 +283,113 @@ pub async fn migrate_to_postgres(config: &HostedConfig) -> Result<()> {
     Ok(())
 }
 
-fn validate_source(document: &StateDocument, config: &HostedConfig) -> Result<()> {
+async fn migrate_sqlite_to_postgres(
+    state: &SharedState,
+    config: &HostedConfig,
+    lock: &mut File,
+    target: String,
+    fingerprint: String,
+) -> Result<()> {
+    use super::migration::{export_sqlite, lock_export_stages, SnapshotReader, SQLITE_EXPORT};
+    if exists(&state.root().join("state.json"))? || exists(&state.root().join(ARCHIVE))? {
+        return Err(HostedError::Config(
+            "SQLite migration has conflicting legacy source files",
+        ));
+    }
+    let binding = super::sqlite_local::active_binding(state)?;
+    let mut stages = None;
+    let mut prepared_target = None;
+    let mut marker = match read_marker(state)? {
+        Some(marker) => {
+            if marker.source_kind != SourceKind::Sqlite
+                || marker.binding != binding
+                || marker.target != target
+                || marker.fingerprint.as_ref() != Some(&fingerprint)
+                || marker.source_sha256.is_none()
+                || marker.phase == Phase::Fresh
+            {
+                return Err(HostedError::Config(
+                    "SQLite migration source, target or policy differs from its marker",
+                ));
+            }
+            marker
+        }
+        None => {
+            let store = super::sqlite_local::source_store(state, config).await?;
+            let export = export_sqlite(state, &store, &binding, &fingerprint, config).await;
+            store.close().await;
+            let prepared = export?;
+            // Verify an available, empty target before fencing an otherwise
+            // usable source. A failed connection leaves SQLite authoritative.
+            let target_store =
+                postgres::PgStore::connect(&config.state, &binding, true, config.events.enabled())
+                    .await?;
+            target_store.ensure_empty_import_target().await?;
+            let marker = Marker {
+                schema_version: 1,
+                binding,
+                target,
+                phase: Phase::Migrating,
+                source_sha256: Some(prepared.hash),
+                fingerprint: Some(fingerprint.clone()),
+                source_kind: SourceKind::Sqlite,
+            };
+            // Every SQLite startup refuses this marker, including after a
+            // crash before or after the target transaction commits.
+            write_marker(state, &marker)?;
+            stages = Some(prepared._stages);
+            prepared_target = Some(target_store);
+            marker
+        }
+    };
+    let hash = marker
+        .source_sha256
+        .as_deref()
+        .ok_or(HostedError::Unavailable)?;
+    if marker.phase != Phase::Active && stages.is_none() {
+        stages = Some(lock_export_stages(
+            state,
+            hash,
+            &marker.binding,
+            &fingerprint,
+        )?);
+    }
+    let _stages = stages;
+    fence_legacy(lock)?;
+    let store = match prepared_target {
+        Some(store) => store,
+        None => {
+            postgres::PgStore::connect(
+                &config.state,
+                &marker.binding,
+                marker.phase != Phase::Active,
+                config.events.enabled(),
+            )
+            .await?
+        }
+    };
+    let source = SnapshotReader::open(
+        &state.root().join(SQLITE_EXPORT),
+        hash,
+        &marker.binding,
+        &fingerprint,
+    )?;
+    if marker.phase == Phase::Active {
+        source.verify()?;
+        if store.migration_hash().await?.as_deref() != Some(hash) {
+            return Err(HostedError::Unavailable);
+        }
+        return Ok(());
+    }
+    store.import_snapshot(source, hash).await?;
+    if store.migration_hash().await?.as_deref() != Some(hash) {
+        return Err(HostedError::Unavailable);
+    }
+    marker.phase = Phase::Active;
+    write_marker(state, &marker)
+}
+
+pub(super) fn validate_source(document: &StateDocument, config: &HostedConfig) -> Result<()> {
     document.validate()?;
     let (current, legacy) = crate::storage::state_fingerprints(config, false)?;
     if !document.initialized || (document.fingerprint != current && document.fingerprint != legacy)
@@ -249,10 +398,55 @@ fn validate_source(document: &StateDocument, config: &HostedConfig) -> Result<()
             "filesystem state policy differs from the migration configuration",
         ));
     }
-    crate::shared_transfers::validate_import_pairs(document, config)
+    crate::shared_transfers::validate_import_pairs(document, config)?;
+    // Validate the target engine's record representation and capacity before
+    // binding the source hash or retiring the legacy manifest. An undersized
+    // target must leave an otherwise valid source usable with its old config.
+    for record in document.grants.values() {
+        record.validate_record()?;
+    }
+    for record in document.reservations.values() {
+        record.validate_record()?;
+    }
+    for record in document.objects.values() {
+        record.validate_record()?;
+    }
+    for record in document.receipts.values() {
+        record.validate_record()?;
+    }
+    for record in document.cursors.values() {
+        record.validate_record()?;
+    }
+    for record in document.events.values() {
+        record.validate_record()?;
+    }
+    if let Some(capacities) = config.state.capacities() {
+        let pending = document
+            .reservations
+            .values()
+            .filter(|record| record.kind == ReservationKind::Upload)
+            .count() as u64;
+        let completed = document
+            .grants
+            .values()
+            .filter(|record| record.kind == "completed")
+            .count() as u64;
+        if document.objects.len() as u64 + pending > capacities.max_objects
+            || document.receipts.len() as u64 + pending > capacities.max_receipts
+            || completed + pending > capacities.max_receipts
+            || document.events.len() as u64 > capacities.max_events
+            || (config.events.enabled()
+                && document.events.len() as u64 + pending > capacities.max_events)
+        {
+            return Err(HostedError::Config(
+                "migration target capacities are smaller than the source accounting",
+            ));
+        }
+    }
+    Ok(())
 }
 
-fn lock_stages(state: &SharedState, document: &StateDocument) -> Result<Vec<File>> {
+pub(super) fn lock_stages(state: &SharedState, document: &StateDocument) -> Result<Vec<File>> {
     let mut locked = Vec::new();
     let mut found = std::collections::BTreeSet::new();
     for entry in
@@ -293,7 +487,7 @@ fn lock_stages(state: &SharedState, document: &StateDocument) -> Result<Vec<File
     Ok(locked)
 }
 
-async fn lifetime_lock(state: &SharedState) -> Result<File> {
+pub(super) async fn lifetime_lock(state: &SharedState) -> Result<File> {
     let lock = open_regular(&state.root().join("state.lock"), false, false)?;
     require_private_file(&lock)?;
     let deadline = Instant::now() + LOCK_TIMEOUT;
@@ -312,16 +506,16 @@ async fn lifetime_lock(state: &SharedState) -> Result<File> {
     }
 }
 
-fn fence_legacy(lock: &mut File) -> Result<()> {
+pub(super) fn fence_legacy(lock: &mut File) -> Result<()> {
     if lock.metadata().map_err(|_| HostedError::Unavailable)?.len() == 0 {
-        lock.write_all(b"infimount-postgres-state-v1\n")
+        lock.write_all(b"infimount-durable-state-v1\n")
             .and_then(|()| lock.sync_all())
             .map_err(|_| HostedError::Unavailable)?;
     }
     Ok(())
 }
 
-fn exists(path: &Path) -> Result<bool> {
+pub(super) fn exists(path: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -329,7 +523,7 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn read_document(path: &Path) -> Result<(StateDocument, String)> {
+pub(super) fn read_document(path: &Path) -> Result<(StateDocument, String)> {
     let bytes = read_private(path, MAX_STATE_BYTES)?;
     let document: StateDocument =
         serde_json::from_slice(&bytes).map_err(|_| HostedError::Unavailable)?;
@@ -337,7 +531,7 @@ fn read_document(path: &Path) -> Result<(StateDocument, String)> {
     Ok((document, format!("{:x}", Sha256::digest(bytes))))
 }
 
-fn read_private(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn read_private(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let file = open_regular(path, false, false)?;
     require_private_file(&file)?;
     if file.metadata().map_err(|_| HostedError::Unavailable)?.len() > limit as u64 {

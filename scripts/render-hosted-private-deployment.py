@@ -142,13 +142,13 @@ def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secre
     if set(mappings) != {host for host, _ in dependencies}:
         raise ValueError("each dependency hostname needs explicit private CIDRs, with no unused mappings")
     environment = secret_refs(config)
-    shared = config.get("state", {}).get("mode") in ("shared_filesystem", "postgres")
+    shared = config.get("state", {}).get("mode") in ("shared_filesystem", "sqlite", "postgres")
     if shared:
         if not state_pvc or config["state"].get("root") != "/data/state":
             raise ValueError("shared state requires an existing PVC and root /data/state")
         require_name(state_pvc)
     elif state_pvc:
-        raise ValueError("a state PVC is only used by shared_filesystem or postgres mode")
+        raise ValueError("a state PVC is only used by shared_filesystem, sqlite or postgres mode")
     config_text = json.dumps(config, sort_keys=True, separators=(",", ":"))
     labels = {"app.kubernetes.io/name": "infimount-hosted"}
     metadata = lambda name: {"name": name, "namespace": namespace}
