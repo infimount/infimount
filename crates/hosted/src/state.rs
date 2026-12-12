@@ -26,9 +26,11 @@ mod record_validation;
 mod sqlite;
 mod sqlite_local;
 pub mod store;
+mod workspace;
 pub use postgres_local::migrate_to_postgres;
 pub use sqlite_local::migrate_to_sqlite;
 pub use store::{StoreMetadata, StoreTransaction};
+pub use workspace::{WorkspaceHead, WorkspaceMutation, WorkspaceObjectRef};
 
 /// Per-record transactions used by hosted authorization, transfers and outbox
 /// delivery. The filesystem implementation retains its bounded snapshot format.

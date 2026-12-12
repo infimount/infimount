@@ -1,11 +1,11 @@
--- Version 1. Tables are always qualified. The local staging binding and the
+-- Version 2. Tables are always qualified. The local staging binding and the
 -- singleton metadata row are the coordination boundary for this single-node
 -- backend. PostgreSQL does not fence local stage I/O or enable replicas.
 CREATE SCHEMA IF NOT EXISTS infimount_state;
 
 CREATE TABLE IF NOT EXISTS infimount_state.metadata (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    schema_version integer NOT NULL CHECK (schema_version = 1),
+    schema_version integer NOT NULL CHECK (schema_version = 2),
     binding text NOT NULL,
     fingerprint text NOT NULL,
     initialized boolean NOT NULL,
@@ -111,3 +111,18 @@ CREATE TABLE IF NOT EXISTS infimount_state.quota_usage (
     objects bigint NOT NULL DEFAULT 0 CHECK (objects >= 0),
     PRIMARY KEY(storage_id, prefix_key)
 );
+
+
+-- Current workspace heads pin an accounted object. Deletions retain tombstones.
+-- C collation keeps path keysets and directory ranges byte ordered on all hosts.
+CREATE TABLE IF NOT EXISTS infimount_state.workspace_heads (
+    head_key text PRIMARY KEY,
+    payload jsonb NOT NULL CHECK (octet_length(payload::text) <= 32768),
+    scope_key text GENERATED ALWAYS AS (payload->>'scope_key') STORED NOT NULL,
+    path text COLLATE "C" GENERATED ALWAYS AS (payload->>'path') STORED NOT NULL,
+    object_key text UNIQUE REFERENCES infimount_state.objects(object_key),
+    UNIQUE(scope_key, path),
+    CHECK ((object_key IS NULL) = (payload->'object' = 'null'::jsonb))
+);
+CREATE INDEX IF NOT EXISTS workspace_live_paths ON infimount_state.workspace_heads(scope_key, path)
+    WHERE object_key IS NOT NULL;
