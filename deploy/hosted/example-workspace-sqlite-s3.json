@@ -101,7 +101,7 @@
   },
   "state": {
     "mode": "sqlite",
-    "root": "/data/workspace-state",
+    "root": "/data/state",
     "quotas": [],
     "retention": []
   },

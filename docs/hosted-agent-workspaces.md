@@ -16,7 +16,10 @@ Start from [the SQLite workspace example](../deploy/hosted/example-workspace-sql
 Use a fresh dedicated state directory and an empty private S3 prefix. The service
 checks the prefix before initializing accounting. Configure the actual Keycloak
 realm, service-account subject, client ID, allowed workspace tenant and secrets.
-The example uses a Keycloak service profile and proxy uploads.
+The example uses a Keycloak service profile and proxy uploads. For the private
+deployment renderer, use a separate namespace and fresh state PVC. Its container
+mount stays `/data/state`, while the underlying volume is dedicated to this
+workspace service.
 
 State and staging require a local Linux filesystem with standard Linux flock
 semantics. Use a local disk or attached block volume. Do not place SQLite,
@@ -61,6 +64,11 @@ Infimount authenticates the gateway token and requires all of the following:
 - A dedicated `infimount:workspace:read` or `infimount:workspace:write` scope.
 - Corresponding read/write permission on that configured delegate.
 - The configured end-user issuer and explicitly allowed workspace tenant.
+
+Use client-credentials tokens for the listed gateway service account. Disable
+legacy token exchange and impersonation for that account, as required by the
+[Keycloak service profile](hosted-artifact-service.md). The profile continues to
+reject ID tokens and ordinary user tokens presented as the trusted service.
 
 The gateway service tenant may be `platform` while the workspace tenant is a
 customer tenant. Each allowed owner tenant needs an explicit delegate entry.
@@ -171,7 +179,9 @@ new operation.
 A null expected revision means the path has never existed. A deleted path has a
 tombstone revision, which must be supplied to recreate it. The server generates
 revision IDs independently of caller operation IDs. Reusing a client retry ID
-cannot recreate an old revision token.
+cannot recreate an old revision token. Repeating a deletion returns the same
+result while its tombstone is current. After another write replaces that
+tombstone, the old deletion returns Conflict and leaves the newer file intact.
 
 Lists and multi-file sandbox snapshots are not transactional whole-workspace
 snapshots. Each file read is pinned to its returned revision. If a head changes
