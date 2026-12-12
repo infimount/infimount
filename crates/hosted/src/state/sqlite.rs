@@ -506,11 +506,16 @@ impl SqliteTransaction {
             if head.operation_id == mutation.operation_id
                 && head.previous_revision == mutation.expected_revision
             {
-                return if head.object.as_ref() == Some(&reference) {
-                    Ok(true)
-                } else {
-                    Err(HostedError::Conflict)
-                };
+                if head.object.as_ref() == Some(&reference) {
+                    return Ok(true);
+                }
+                // An operation ID can collide with a metadata-only deletion.
+                // The bytes are already published, so commit their retirement
+                // and a conflict receipt instead of stranding Publishing intent.
+                // A different record for the same physical key still fails
+                // closed in retire_workspace_object while that key is pinned.
+                self.retire_workspace_object(&reference, retire_at).await?;
+                return Ok(false);
             }
         }
         if !mutation.matches(current.as_ref())
@@ -3095,6 +3100,86 @@ mod tests {
         // provider deletion has been confirmed by the maintenance caller.
         assert_eq!(transaction.usage.objects, 9);
         for (_, object) in due {
+            transaction.finish_deletion(&object).await.unwrap();
+        }
+        assert_eq!(transaction.usage.objects, 2);
+        transaction.commit().await.unwrap();
+
+        // An upload may already be in Publishing when another mutation reuses
+        // its operation ID. Even if the request layer rejects that reuse, a
+        // durable replay collision must finish accounting for published bytes.
+        let base = workspace_mutation("operation-collision", None);
+        assert!(
+            publish_workspace(&store, &base, "revisions/collision-base", 1100)
+                .await
+                .0
+        );
+        let pending = workspace_mutation("operation-collision", Some(&base.revision));
+        admit(&store, &pending.operation_id, "revisions/collision-upload", 3)
+            .await
+            .unwrap();
+        let mut transaction = store.transaction(true).await.unwrap();
+        transaction
+            .begin_publication(&pending.operation_id)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        let mut deletion = workspace_mutation("operation-collision", Some(&base.revision));
+        deletion.operation_id = pending.operation_id.clone();
+        let mut transaction = store.transaction(true).await.unwrap();
+        assert!(transaction.delete_workspace(&deletion, 1110, 1210).await.unwrap());
+        transaction.commit().await.unwrap();
+
+        let mut transaction = store.transaction(true).await.unwrap();
+        let published = transaction
+            .complete_publication(
+                &pending.operation_id,
+                Some("exact-version".into()),
+                Some("etag".into()),
+                1120,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !transaction
+                .finalize_workspace(&pending, &published, Some("text/plain"), 1120, 1220)
+                .await
+                .unwrap()
+        );
+        let mut receipt = completed_grant("revisions/collision-upload", 1120);
+        receipt.data["receipt"] = serde_json::json!({"state":"conflict"});
+        transaction
+            .put_grant(&pending.operation_id, receipt)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        let mut transaction = store.transaction(true).await.unwrap();
+        assert!(transaction.reservation(&pending.operation_id).await.unwrap().is_none());
+        assert!(transaction.receipt(&pending.operation_id).await.unwrap().is_some());
+        assert_eq!(
+            transaction
+                .workspace_head(OWNER, "operation-collision")
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            deletion.revision
+        );
+        assert_eq!(
+            transaction
+                .object("storage", "revisions/collision-upload")
+                .await
+                .unwrap()
+                .unwrap()
+                .expires_at,
+            Some(1220)
+        );
+        let retired = transaction.mark_expired_objects(1220, None, 100).await.unwrap();
+        assert_eq!(retired.len(), 2);
+        for (_, object) in retired {
             transaction.finish_deletion(&object).await.unwrap();
         }
         assert_eq!(transaction.usage.objects, 2);
