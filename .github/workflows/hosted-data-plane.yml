@@ -155,6 +155,11 @@ jobs:
         run: |
           cargo +1.94.0 build -p infimount_hosted --locked
           python scripts/qualify-hosted-process.py --binary target/debug/infimount-hosted --report hosted-process-acceptance.json
+      - name: Qualify scoped workspace backend and trusted sandbox handoff
+        run: |
+          pip install 'deepagents==0.7.49'
+          python scripts/test-deepagents-workspace.py
+          python scripts/qualify-hosted-workspace.py --binary target/debug/infimount-hosted --require-adapter --report hosted-workspace-acceptance.json
       - name: Qualify durable two-replica transfers, retention, quotas and events
         run: |
           python scripts/qualify-hosted-shared.py --binary target/debug/infimount-hosted --report hosted-shared-acceptance.json
@@ -164,11 +169,6 @@ jobs:
       - name: Qualify bundled SQLite, crash recovery and PostgreSQL replacement
         run: |
           python scripts/qualify-hosted-sqlite.py --binary target/debug/infimount-hosted --report hosted-sqlite-acceptance.json
-      - name: Qualify scoped workspace backend and trusted sandbox handoff
-        run: |
-          pip install 'deepagents==0.7.49'
-          python scripts/test-deepagents-workspace.py
-          python scripts/qualify-hosted-workspace.py --binary target/debug/infimount-hosted --require-adapter --report hosted-workspace-acceptance.json
       - name: Qualify real Keycloak client-credentials tokens
         run: |
           set -euo pipefail
