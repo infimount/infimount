@@ -312,6 +312,44 @@ class WorkspaceClientTests(unittest.TestCase):
         with self.assertRaises(WorkspaceError):
             commit(TestClient(self.service, user="other"), sandbox, snapshot, ["/output"])
 
+    def test_new_sandbox_output_reconciles_lost_response_and_tombstone_recreation(self):
+        class LostCompletionClient(TestClient):
+            def __init__(self, service):
+                super().__init__(service)
+                self.lose_completion = True
+
+            def _exchange(self, method, url, body, headers):
+                result = super()._exchange(method, url, body, headers)
+                if (self.lose_completion and method == "POST"
+                        and json.loads(body)["operation"] == "complete_upload"):
+                    self.lose_completion = False
+                    raise WorkspaceError("unavailable")
+                return result
+
+        for prior_tombstone in (False, True):
+            with self.subTest(prior_tombstone=prior_tombstone):
+                path = "/recreated-output" if prior_tombstone else "/new-output"
+                if prior_tombstone:
+                    prior = self.client.write(path, b"previous", expected_revision=None)
+                    self.client.delete(path, expected_revision=prior.revision)
+                client = LostCompletionClient(self.service)
+                sandbox = FakeSandbox()
+                snapshot = materialize(client, sandbox, [])
+                sandbox.files["/workspace" + path] = b"completed output"
+                first = commit(client, sandbox, snapshot, [path])[0]
+                self.assertEqual((first.status, first.error), ("error", "unavailable"))
+                self.assertEqual(self.client.read(path).content, b"completed output")
+                puts = sum(call[0] == "PUT" for call in self.service.calls)
+                replay = commit(client, sandbox, snapshot, [path])[0]
+                self.assertEqual(replay.status, "unchanged")
+                self.assertEqual(sum(call[0] == "PUT" for call in self.service.calls), puts)
+
+                current = self.client.stat(path)
+                self.client.write(path, b"another writer", expected_revision=current.revision)
+                conflict = commit(client, sandbox, snapshot, [path])[0]
+                self.assertEqual((conflict.status, conflict.error), ("error", "conflict"))
+                self.assertEqual(self.client.read(path).content, b"another writer")
+
     def test_sandbox_unchanged_missing_and_explicit_delete(self):
         self.client.write("/file", b"keep", expected_revision=None)
         sandbox = FakeSandbox()

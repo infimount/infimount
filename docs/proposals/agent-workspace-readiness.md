@@ -24,7 +24,7 @@ storage-service deployment is still one process with local Linux staging.
 | Conversation and graph recovery | Platform LangGraph checkpointer | Separate from file persistence |
 | Multiple storage-service replicas | Deployment guard stays enabled | Cross-host ownership and recovery qualification missing |
 
-See [the operating and integration guide](../agent-workspaces.md) and
+See [the operating and integration guide](../hosted-agent-workspaces.md) and
 [ADR 0016](../adr/0016-scoped-agent-workspaces.md) for the accepted contract.
 The existing artifact MCP tools remain create-only. The workspace API supplies
 the separately authorized mutable file contract.

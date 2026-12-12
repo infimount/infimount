@@ -138,20 +138,26 @@ def commit(
         try:
             if path in failed_materializations:
                 raise WorkspaceError("conflict")
-            base = bases.get(path)
-            if base is None:
-                # This path is selected by trusted orchestration as a new output.
-                # It cannot overwrite an existing file absent from the manifest.
-                current = client.stat(path)
-                if current.exists:
-                    raise WorkspaceError("conflict")
-                base = SnapshotFile(path, current.revision, False, None)
             source = _sandbox_path(snapshot.sandbox_root, path)
             item = _response(sandbox.download_files([source]), source)
             content = getattr(item, "content", None)
             if not isinstance(content, bytes):
                 raise WorkspaceError("invalid_response")
             digest = hashlib.sha256(content).hexdigest()
+            base = bases.get(path)
+            if base is None:
+                # The first commit of a newly selected output may have succeeded
+                # before its HTTP response was lost. Its original absent or
+                # tombstone base is not in this snapshot. Reconcile only exact
+                # content using the service's verified size and SHA-256. Never
+                # overwrite a different existing file to make a retry succeed.
+                current = client.stat(path)
+                if current.exists:
+                    if current.size_bytes == len(content) and current.sha256 == digest:
+                        outcomes.append(SandboxOutcome(path, "unchanged", current.revision))
+                        continue
+                    raise WorkspaceError("conflict")
+                base = SnapshotFile(path, current.revision, False, None)
             if base.exists and digest == base.sha256:
                 outcomes.append(SandboxOutcome(path, "unchanged", base.revision))
                 continue

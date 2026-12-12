@@ -367,6 +367,67 @@ def competing_commits(cluster, report):
     record(report, "two concurrent completions have one CAS winner, stable retry results and no lost update")
 
 
+def delete_upload_operation_collisions(cluster, report):
+    scope = cluster.scope("operation-kind")
+    before = cluster.manifest()["accounting"]["totals"]
+    reserved_before = (before["reservation_count"], before["reserved_bytes"])
+
+    base, _, _ = cluster.write_workspace(scope, "same-operation.txt", b"original")
+    shared_id = operation_id()
+    pending, arguments = cluster.upload(
+        scope, "same-operation.txt", b"pending replacement", base["revision"], op=shared_id
+    )
+    cluster.put_workspace(pending, b"pending replacement")
+    cluster.delete_workspace(
+        scope, "same-operation.txt", base["revision"], op=shared_id,
+        expected=409, error="conflict",
+    )
+    assert cluster.stat(scope, "same-operation.txt") == base
+    committed = cluster.complete_workspace(scope, pending)
+    assert cluster.read_workspace(scope, "same-operation.txt") == b"pending replacement"
+    assert cluster.complete_workspace(scope, pending) == committed
+    cluster.delete_workspace(
+        scope, "same-operation.txt", base["revision"], op=shared_id,
+        expected=409, error="conflict",
+    )
+
+    other_base, _, _ = cluster.write_workspace(scope, "different-operation.txt", b"original")
+    losing, _ = cluster.upload(
+        scope, "different-operation.txt", b"losing replacement", other_base["revision"]
+    )
+    cluster.put_workspace(losing, b"losing replacement")
+    tombstone = cluster.delete_workspace(scope, "different-operation.txt", other_base["revision"])
+    Cluster.validate_absent(tombstone, "different-operation.txt", tombstone=True)
+    cluster.complete_workspace(scope, losing, expected=409, error="conflict")
+    assert cluster.stat(scope, "different-operation.txt") == tombstone
+
+    def settled():
+        manifest = cluster.manifest()
+        totals = manifest["accounting"]["totals"]
+        return (
+            shared_id not in manifest["reservations"]
+            and losing["upload_id"] not in manifest["reservations"]
+            and (totals["reservation_count"], totals["reserved_bytes"]) == reserved_before
+        )
+
+    SHARED.eventually(settled, "upload/delete collision left a publication reservation or staging quota")
+    cluster.stop(kill=True)
+    cluster.start()
+    assert cluster.complete_workspace(scope, pending) == committed
+    replay = cluster.call(scope, "create_upload", **arguments)
+    assert replay["state"] == "committed" and replay["revision"] == committed["revision"]
+    cluster.delete_workspace(
+        scope, "same-operation.txt", base["revision"], op=shared_id,
+        expected=409, error="conflict",
+    )
+    cluster.complete_workspace(scope, losing, expected=409, error="conflict")
+    assert cluster.read_workspace(scope, "same-operation.txt") == b"pending replacement"
+    assert cluster.stat(scope, "different-operation.txt") == tombstone
+    cluster.call(scope, "read", path="different-operation.txt", expected=404, error="not_found")
+    SHARED.eventually(settled, "restart revived a terminal upload/delete publication reservation")
+    record(report, "upload operation IDs cannot authorize deletion, and independent deletion wins with terminal conflict and no leaked reservations")
+
+
 def operation_replay_and_tombstones(cluster, report):
     scope = cluster.scope("replay")
     path = "reused.txt"
@@ -575,6 +636,7 @@ def run_backend(args, report, *, admin_url=None):
             canonical_paths(cluster, results)
             pagination_and_empty_files(cluster, results)
             competing_commits(cluster, results)
+            delete_upload_operation_collisions(cluster, results)
             operation_replay_and_tombstones(cluster, results)
             hierarchy_conflicts(cluster, results)
             restart_and_pending_upload(cluster, results)

@@ -355,6 +355,14 @@ async fn execute(
                 revision: Uuid::new_v4().to_string(),
             };
             let mut tx = shared.transaction().await?;
+            // Upload operation IDs already bind durable publication intent.
+            // A delete must not reuse one and replace its accepted outcome.
+            if tx.grant(&mutation.operation_id).await?.is_some()
+                || tx.receipt(&mutation.operation_id).await?.is_some()
+                || tx.reservation(&mutation.operation_id).await?.is_some()
+            {
+                return Err(HostedError::Conflict);
+            }
             let head = tx
                 .workspace_head(&mutation.scope_key, &mutation.path)
                 .await?
