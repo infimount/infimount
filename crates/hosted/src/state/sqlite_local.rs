@@ -171,7 +171,7 @@ pub(super) fn active_binding(state: &SharedState) -> Result<String> {
 }
 
 /// Open an already stopped SQLite source while the caller owns state.lock.
-/// PostgreSQL's target configuration supplies the unchanged policy/capacities.
+/// PostgreSQL's target configuration supplies the unchanged artifact policy.
 pub(super) async fn source_store(
     state: &SharedState,
     config: &HostedConfig,
@@ -223,8 +223,11 @@ pub async fn migrate_to_sqlite(config: &HostedConfig) -> Result<()> {
     let mut stages = None;
     let mut marker = match read_marker(&state)? {
         Some(marker) => {
-            if marker.fingerprint.as_ref() != Some(&fingerprint)
-                || marker.source_sha256.is_none()
+            if !crate::storage::accepted_state_fingerprint(
+                config,
+                true,
+                marker.fingerprint.as_deref().unwrap_or(""),
+            )? || marker.source_sha256.is_none()
                 || marker.phase == Phase::Fresh
             {
                 return Err(HostedError::Config(
@@ -303,7 +306,7 @@ pub async fn migrate_to_sqlite(config: &HostedConfig) -> Result<()> {
             }
             return Ok(());
         }
-        document.fingerprint = fingerprint;
+        document.fingerprint = marker.fingerprint.clone().ok_or(HostedError::Unavailable)?;
         store.import(&document, &hash).await?;
         if store.migration_hash().await?.as_ref() != Some(&hash) {
             return Err(HostedError::Unavailable);
@@ -314,4 +317,94 @@ pub async fn migrate_to_sqlite(config: &HostedConfig) -> Result<()> {
     .await;
     store.close().await;
     result
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn interrupted_legacy_capacity_import_replays_its_recorded_fingerprint() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config: HostedConfig = serde_json::from_str(include_str!(
+            "../../../../deploy/hosted/example-sqlite-s3.json"
+        ))
+        .unwrap();
+        let StateConfig::Sqlite { root, .. } = &mut config.state else {
+            unreachable!();
+        };
+        *root = directory.path().to_owned();
+        let source_config = StateConfig::SharedFilesystem {
+            root: directory.path().to_owned(),
+            quotas: config.state.quotas().to_vec(),
+            retention: config.state.retention().to_vec(),
+        };
+        let source_key = {
+            let state = SharedState::open(&source_config).unwrap().unwrap();
+            let mut tx = state.lock().await.unwrap();
+            tx.document.initialized = true;
+            tx.document.fingerprint = crate::storage::state_fingerprints(&config, false)
+                .unwrap()
+                .0;
+            tx.commit().unwrap();
+            *tx.document.cursor_key.as_bytes()
+        };
+        let (canonical, old_fingerprint) =
+            crate::storage::state_fingerprints(&config, true).unwrap();
+        assert_ne!(canonical, old_fingerprint);
+        {
+            let state = SharedState::open(&config.state).unwrap().unwrap();
+            let (_, hash) = read_document(&state.root().join("state.json")).unwrap();
+            write_marker(
+                &state,
+                &Marker {
+                    schema_version: 1,
+                    binding: Uuid::new_v4().to_string(),
+                    phase: Phase::Migrating,
+                    source_sha256: Some(hash),
+                    fingerprint: Some(old_fingerprint.clone()),
+                },
+            )
+            .unwrap();
+        }
+
+        // Simulate a binary upgrade after the old import marker was persisted.
+        // Both completion and replay must preserve that immutable decision.
+        migrate_to_sqlite(&config).await.unwrap();
+        migrate_to_sqlite(&config).await.unwrap();
+        let state = SharedState::open(&config.state).unwrap().unwrap();
+        let store = state.sqlite_store().await.unwrap();
+        let mut tx = store.transaction(false).await.unwrap();
+        let metadata = tx.metadata().await.unwrap();
+        assert_eq!(metadata.fingerprint, old_fingerprint);
+        assert_eq!(metadata.cursor_key.as_bytes(), &source_key);
+        assert!(
+            crate::storage::accepted_state_fingerprint(&config, true, &metadata.fingerprint)
+                .unwrap()
+        );
+        drop(tx);
+
+        // A new export authenticates the old source, but uses the new target
+        // fingerprint. It does not mutate the source or its recorded import.
+        let binding = active_binding(&state).unwrap();
+        let snapshot =
+            super::super::migration::export_sqlite(&state, store, &binding, &canonical, &config)
+                .await
+                .unwrap();
+        super::super::migration::SnapshotReader::open(
+            &state.root().join(super::super::migration::SQLITE_EXPORT),
+            &snapshot.hash,
+            &binding,
+            &canonical,
+        )
+        .unwrap()
+        .verify()
+        .unwrap();
+        let mut tx = store.transaction(false).await.unwrap();
+        assert_eq!(tx.metadata().await.unwrap().fingerprint, old_fingerprint);
+        drop(tx);
+        store.close().await;
+    }
 }

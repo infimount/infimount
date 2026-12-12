@@ -808,9 +808,13 @@ mod tests {
         let mut changed = serde_json::to_value(sqlite).unwrap();
         changed["state"]["capacities"]["max_receipts"] = json!(100_001);
         let changed: HostedConfig = serde_json::from_value(changed).unwrap();
-        assert_ne!(
-            crate::storage::state_fingerprints(&changed, true).unwrap(),
-            crate::storage::state_fingerprints(&postgres, true).unwrap()
+        assert_eq!(
+            crate::storage::state_fingerprints(&changed, true)
+                .unwrap()
+                .0,
+            crate::storage::state_fingerprints(&postgres, true)
+                .unwrap()
+                .0
         );
         let mut legacy = serde_json::to_value(fixture(TempDir::new().unwrap().path())).unwrap();
         legacy.as_object_mut().unwrap().remove("state");

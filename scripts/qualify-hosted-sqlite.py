@@ -37,7 +37,6 @@ SPEC.loader.exec_module(PG)
 SHARED, PROCESS = PG.SHARED, PG.PROCESS
 TABLES = (("grants", "id"), ("reservations", "id"), ("objects", "object_key"),
           ("receipts", "id"), ("cursors", "id"), ("events", "id"))
-CAPACITIES = {"max_objects": 1000000, "max_receipts": 100000, "max_events": 100000}
 USAGE_FIELDS = ("reservation_count", "reserved_bytes", "pending_uploads", "object_count", "receipt_count",
                 "event_count", "cursor_count", "active_grant_count", "completed_grant_count")
 
@@ -62,7 +61,7 @@ class Cluster(SHARED.Cluster):
 
     def sqlite_config(self):
         state = copy.deepcopy(self.legacy_state)
-        state.update(mode="sqlite", capacities=copy.deepcopy(CAPACITIES))
+        state.update(mode="sqlite")
         return state
 
     def configure_state(self, state):
@@ -290,6 +289,7 @@ def run_transfers(args, report):
         cluster = Cluster(args, Path(temporary))
         try:
             cluster.start()
+            PG.optional_publication_capacities(cluster, report)
             PG.single_replica_transfers(cluster, report)
             PG.partial_upload(cluster, report)
             cursor_single_use(cluster, report)

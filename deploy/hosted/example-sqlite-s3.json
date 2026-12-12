@@ -121,32 +121,14 @@
   "state": {
     "mode": "sqlite",
     "root": "/data/state",
-    "quotas": [
-      {
-        "storage_id": "hosted-artifacts",
-        "prefix": "tenants/alpha",
-        "max_bytes": 1073741824,
-        "max_objects": 10000
-      },
-      {
-        "storage_id": "hosted-artifacts",
-        "prefix": "tenants/beta",
-        "max_bytes": 1073741824,
-        "max_objects": 10000
-      }
-    ],
+    "quotas": [],
     "retention": [
       {
         "storage_id": "hosted-artifacts",
         "prefix_pattern": "tenants/*/users/*/agents/*/runs/*",
         "seconds": 604800
       }
-    ],
-    "capacities": {
-      "max_objects": 1000000,
-      "max_receipts": 100000,
-      "max_events": 100000
-    }
+    ]
   },
   "delivery": {
     "mode": "proxy"

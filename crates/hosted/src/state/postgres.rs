@@ -17,9 +17,9 @@ use uuid::Uuid;
 use super::record_validation::Record;
 use super::store::{EventLease, StoreMetadata};
 use super::{
-    object_key, pattern_matches, valid_hash, validate_id, within, CommittedObject, CursorKey,
-    CursorRecord, GrantRecord, ObjectReference, OutboxEvent, PublicationReceipt, PublishEvent,
-    ReservationKind, ReservationPhase, ReservationRecord, StateConfig, StateDocument,
+    can_admit_count, object_key, pattern_matches, valid_hash, validate_id, within, CommittedObject,
+    CursorKey, CursorRecord, GrantRecord, ObjectReference, OutboxEvent, PublicationReceipt,
+    PublishEvent, ReservationKind, ReservationPhase, ReservationRecord, StateConfig, StateDocument,
     MAX_TRANSIENT, RECEIPT_SECONDS, TERMINAL_EVENT_SECONDS,
 };
 use crate::config::Limits;
@@ -158,7 +158,7 @@ impl PgStore {
             .ok_or(HostedError::Unavailable)?;
         validate_metadata(&row, binding)?;
         let usage = Usage::from_row(&row)?;
-        validate_capacity(&usage, config, emit_events)?;
+        validate_usage(&usage, emit_events)?;
         Ok(Self {
             pool,
             config: config.clone(),
@@ -188,7 +188,7 @@ impl PgStore {
             .ok_or(HostedError::Unavailable)?;
         let metadata = validate_metadata(&row, &self.binding)?;
         let usage = Usage::from_row(&row)?;
-        validate_capacity(&usage, &self.config, self.emit_events)?;
+        validate_usage(&usage, self.emit_events)?;
         Ok(PgTransaction {
             transaction: Some(transaction),
             config: self.config.clone(),
@@ -369,7 +369,7 @@ impl PgStore {
             fingerprint: document.fingerprint.clone(),
             cursor_key: document.cursor_key.clone(),
         };
-        validate_capacity(&transaction.usage, &self.config, self.emit_events)?;
+        validate_usage(&transaction.usage, self.emit_events)?;
         sqlx::query("UPDATE infimount_state.metadata SET migration_hash=$1 WHERE singleton")
             .bind(source_sha256)
             .execute(transaction.connection()?)
@@ -546,7 +546,7 @@ impl PgStore {
                 }
             }
             // Admission bounds also keep temporary principal/quota maps bounded.
-            validate_capacity(&transaction.usage, &self.config, self.emit_events)?;
+            validate_usage(&transaction.usage, self.emit_events)?;
         }
         let invalid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM infimount_state.grants g LEFT JOIN infimount_state.reservations r ON r.id=g.id LEFT JOIN infimount_state.receipts c ON c.id=g.id WHERE (g.kind='completed' AND (c.id IS NULL OR r.id IS NOT NULL)) OR (g.kind<>'completed' AND (r.id IS NULL OR c.id IS NOT NULL)))")
             .fetch_one(transaction.connection()?).await.map_err(db_error)?;
@@ -700,7 +700,7 @@ impl PgTransaction {
             },
             1,
         )?;
-        if active > MAX_TRANSIENT as i64 || completed > integer(capacities(&self.config).1)? {
+        if active > MAX_TRANSIENT as i64 {
             return Err(HostedError::Limit);
         }
         insert_record(self.connection()?, "INSERT INTO infimount_state.grants(id,payload) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET payload=EXCLUDED.payload", id, &record).await?;
@@ -823,28 +823,27 @@ impl PgTransaction {
             return Err(HostedError::Limit);
         }
         if record.kind == ReservationKind::Upload {
-            let (objects, receipts, events) = capacities(&self.config);
-            if self
-                .usage
-                .objects
-                .checked_add(self.usage.pending_uploads)
-                .is_none_or(|count| count >= integer(objects).unwrap_or(0))
-                || self
-                    .usage
-                    .receipts
-                    .checked_add(self.usage.pending_uploads)
-                    .is_none_or(|count| count >= integer(receipts).unwrap_or(0))
-                || self
-                    .usage
-                    .completed_grants
-                    .checked_add(self.usage.pending_uploads)
-                    .is_none_or(|count| count >= integer(receipts).unwrap_or(0))
-                || (self.emit_events
-                    && self
-                        .usage
-                        .events
-                        .checked_add(self.usage.pending_uploads)
-                        .is_none_or(|count| count >= integer(events).unwrap_or(0)))
+            let capacities = self.config.capacities().ok_or(HostedError::Internal)?;
+            // Capacity controls only admission. Later completion, recovery and
+            // reads remain available if an operator lowers a configured limit.
+            if !can_admit_count(
+                self.usage.objects,
+                self.usage.pending_uploads,
+                capacities.max_objects,
+            ) || !can_admit_count(
+                self.usage.receipts,
+                self.usage.pending_uploads,
+                capacities.max_receipts,
+            ) || !can_admit_count(
+                self.usage.completed_grants,
+                self.usage.pending_uploads,
+                capacities.max_receipts,
+            ) || (self.emit_events
+                && !can_admit_count(
+                    self.usage.events,
+                    self.usage.pending_uploads,
+                    capacities.max_events,
+                ))
             {
                 return Err(HostedError::Limit);
             }
@@ -980,10 +979,11 @@ impl PgTransaction {
         if record.kind != ReservationKind::Upload || record.phase != ReservationPhase::Publishing {
             return Err(HostedError::Conflict);
         }
-        let (objects, receipts, events) = capacities(&self.config);
-        if self.usage.objects >= integer(objects)?
-            || self.usage.receipts >= integer(receipts)?
-            || (emit_event && self.usage.events >= integer(events)?)
+        // Future records were reserved at admission. Completion only checks
+        // representability, so a subsequently lowered cap cannot strand intent.
+        if !can_admit_count(self.usage.objects, 0, None)
+            || !can_admit_count(self.usage.receipts, 0, None)
+            || (emit_event && !can_admit_count(self.usage.events, 0, None))
         {
             return Err(HostedError::Limit);
         }
@@ -1578,7 +1578,7 @@ impl PgTransaction {
 
     pub(crate) async fn commit(&mut self) -> Result<()> {
         if self.write {
-            validate_capacity(&self.usage, &self.config, self.emit_events)?;
+            validate_usage(&self.usage, self.emit_events)?;
             let metadata = &self.metadata;
             let usage = &self.usage;
             let query = sqlx::query("UPDATE infimount_state.metadata SET generation=generation+1,fingerprint=$1,initialized=$2,cursor_key=$3,reservation_count=$4,reserved_bytes=$5,pending_uploads=$6,object_count=$7,receipt_count=$8,event_count=$9,cursor_count=$10,active_grant_count=$11,completed_grant_count=$12 WHERE singleton")
@@ -1628,41 +1628,19 @@ fn validate_metadata(row: &PgRow, binding: &str) -> Result<StoreMetadata> {
     })
 }
 
-fn capacities(config: &StateConfig) -> (u64, u64, u64) {
-    match config {
-        StateConfig::Postgres { capacities, .. } => (
-            capacities.max_objects,
-            capacities.max_receipts,
-            capacities.max_events,
-        ),
-        _ => (0, 0, 0),
-    }
-}
-
-fn validate_capacity(usage: &Usage, config: &StateConfig, emit_events: bool) -> Result<()> {
-    let (objects, receipts, events) = capacities(config);
-    if usage
-        .objects
-        .checked_add(usage.pending_uploads)
-        .is_none_or(|n| n > integer(objects).unwrap_or(0))
-        || usage
-            .receipts
-            .checked_add(usage.pending_uploads)
-            .is_none_or(|n| n > integer(receipts).unwrap_or(0))
+/// Counter integrity is independent of optional admission policy. Existing
+/// records must remain readable and recoverable when that policy is tightened.
+fn validate_usage(usage: &Usage, emit_events: bool) -> Result<()> {
+    if usage.objects.checked_add(usage.pending_uploads).is_none()
+        || usage.receipts.checked_add(usage.pending_uploads).is_none()
         || usage
             .completed_grants
             .checked_add(usage.pending_uploads)
-            .is_none_or(|n| n > integer(receipts).unwrap_or(0))
-        || (emit_events
-            && usage
-                .events
-                .checked_add(usage.pending_uploads)
-                .is_none_or(|n| n > integer(events).unwrap_or(0)))
-        || usage.events > integer(events)?
+            .is_none()
+        || (emit_events && usage.events.checked_add(usage.pending_uploads).is_none())
         || usage.cursors > MAX_TRANSIENT as i64
         || usage.reservations > MAX_TRANSIENT as i64
         || usage.active_grants > MAX_TRANSIENT as i64
-        || usage.completed_grants > integer(receipts)?
     {
         return Err(HostedError::Limit);
     }
@@ -2279,7 +2257,7 @@ mod tests {
         {
             quotas.clear();
             retention.clear();
-            capacities.max_events = 1;
+            capacities.max_events = Some(1);
         }
         let store = PgStore::connect(&config, &binding, true, false)
             .await
@@ -2318,7 +2296,108 @@ mod tests {
             "point reads must retain an indexed plan"
         );
         store.pool.close().await;
+        for field in 0..3 {
+            reset_schema(&connection).await;
+            verify_admission_only_capacity(config.clone(), &binding, field).await;
+        }
         reset_schema(&connection).await;
+    }
+
+    fn set_publication_capacity(config: &mut StateConfig, field: usize, value: Option<u64>) {
+        let StateConfig::Postgres { capacities, .. } = config else {
+            unreachable!();
+        };
+        *capacities = PostgresCapacities::default();
+        match field {
+            0 => capacities.max_objects = value,
+            1 => capacities.max_receipts = value,
+            2 => capacities.max_events = value,
+            _ => unreachable!(),
+        }
+    }
+
+    async fn verify_admission_only_capacity(mut config: StateConfig, binding: &str, field: usize) {
+        set_publication_capacity(&mut config, field, Some(2));
+        let store = PgStore::connect(&config, binding, true, true)
+            .await
+            .unwrap();
+        initialize(&store).await;
+        let first = Uuid::new_v4().to_string();
+        let second = Uuid::new_v4().to_string();
+        let third = Uuid::new_v4().to_string();
+        admit(&store, &first, "capacity/first", 1).await.unwrap();
+        admit(&store, &second, "capacity/second", 1).await.unwrap();
+        assert_eq!(
+            admit(&store, &third, "capacity/third", 1).await,
+            Err(HostedError::Limit)
+        );
+        let mut transaction = store.transaction(true).await.unwrap();
+        transaction.begin_publication(&first).await.unwrap();
+        transaction.commit().await.unwrap();
+        publish(&store, &first, "capacity/first", 100)
+            .await
+            .unwrap();
+        let mut transaction = store.transaction(true).await.unwrap();
+        transaction.begin_publication(&second).await.unwrap();
+        transaction.commit().await.unwrap();
+        store.pool.close().await;
+
+        // A lower admission cap must not make reads, an accepted publication,
+        // durable events or housekeeping unavailable after restart.
+        set_publication_capacity(&mut config, field, Some(1));
+        let store = PgStore::connect(&config, binding, false, true)
+            .await
+            .unwrap();
+        let mut transaction = store.transaction(false).await.unwrap();
+        assert!(transaction
+            .object("storage", "capacity/first")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(transaction.receipt(&first).await.unwrap().is_some());
+        assert_eq!(
+            transaction.publishing_candidates(None, 10).await.unwrap(),
+            vec![second.clone()]
+        );
+        transaction.commit().await.unwrap();
+        publish(&store, &second, "capacity/second", 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            admit(&store, &third, "capacity/third", 1).await,
+            Err(HostedError::Limit)
+        );
+        let mut transaction = store.transaction(true).await.unwrap();
+        assert_eq!(transaction.usage.objects, 2);
+        assert_eq!(transaction.usage.receipts, 2);
+        assert_eq!(transaction.usage.completed_grants, 2);
+        assert_eq!(transaction.usage.events, 2);
+        for _ in 0..2 {
+            let lease = Uuid::new_v4().to_string();
+            let event = transaction
+                .lease_event(100, &lease, 30, 3)
+                .await
+                .unwrap()
+                .payload
+                .unwrap();
+            assert!(transaction
+                .acknowledge_event(&event.event_id, &lease, true, 100, 3, 1)
+                .await
+                .unwrap());
+        }
+        transaction.prune(100 + RECEIPT_SECONDS, 10).await.unwrap();
+        assert_eq!(transaction.usage.receipts, 0);
+        assert_eq!(transaction.usage.completed_grants, 0);
+        assert_eq!(transaction.usage.events, 0);
+        transaction.commit().await.unwrap();
+        store.pool.close().await;
+
+        set_publication_capacity(&mut config, field, None);
+        let store = PgStore::connect(&config, binding, false, true)
+            .await
+            .unwrap();
+        admit(&store, &third, "capacity/third", 1).await.unwrap();
+        store.pool.close().await;
     }
 
     async fn seed_history(store: &PgStore, objects: usize, receipts: usize) {

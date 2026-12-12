@@ -382,7 +382,7 @@ const MAX_CURSOR_BYTES: usize = 8 * 1024;
 const MIN_PAGE_SCAN_BUDGET: usize = 256;
 const MAX_PAGE_SCAN_BUDGET: usize = 4_096;
 // Cursor replay on backends without `start_after` is bounded by this signed total.
-// Keep this aligned with the product's 10k traversal cap for recursive listings.
+// Position-based recursive continuation does not need a cumulative scan cap.
 const MAX_PAGE_TOTAL_SCANNED: usize = MAX_RECURSIVE_ITEMS as usize;
 // Non-recursive listings on backends without `start_after` fall back to cursor
 // replay; this separate documented maximum bounds that replay. Backends with
@@ -756,13 +756,19 @@ where
             "list limit must be between 1 and {MAX_LIST_LIMIT}"
         )));
     }
-    let max_scanned = if recursive {
-        MAX_PAGE_TOTAL_SCANNED
-    } else if op.info().capability().list_with_start_after {
-        usize::MAX
+    let supports_start_after = op.info().capability().list_with_start_after;
+    // Position-based continuation advances without replaying the preceding
+    // history. Bound each page and replayed prefix below, rather than truncating
+    // the whole traversal. Providers without start_after retain a signed total
+    // ceiling because each subsequent request must replay earlier entries.
+    let scan_ceiling = if supports_start_after {
+        None
+    } else if recursive {
+        Some(MAX_PAGE_TOTAL_SCANNED)
     } else {
-        MAX_PAGE_NON_RECURSIVE_SCANNED
+        Some(MAX_PAGE_NON_RECURSIVE_SCANNED)
     };
+    let max_scanned = scan_ceiling.unwrap_or(usize::MAX);
     let cursor = match encoded_cursor.as_deref() {
         Some(cursor) => match cipher {
             Some(cipher) => decode_page_cursor_with_cipher(
@@ -783,17 +789,6 @@ where
             scanned: 0,
             position: None,
         },
-    };
-    let supports_start_after = op.info().capability().list_with_start_after;
-    // Recursive listings keep the cumulative 10k scan cap. Non-recursive
-    // listings continue past it via start_after when the backend supports it;
-    // otherwise cursor replay is bounded by a separate documented maximum.
-    let scan_ceiling = if recursive {
-        Some(MAX_PAGE_TOTAL_SCANNED)
-    } else if supports_start_after {
-        None
-    } else {
-        Some(MAX_PAGE_NON_RECURSIVE_SCANNED)
     };
     let resume_position = supports_start_after
         .then_some(cursor.position.as_deref())
@@ -4026,8 +4021,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filtered_recursive_pagination_stops_at_signed_total_scan_ceiling() {
+    async fn filtered_recursive_replay_stops_at_signed_total_scan_ceiling() {
         let op = create_test_operator().await;
+        assert!(!op.info().capability().list_with_start_after);
         for index in 0..=MAX_PAGE_TOTAL_SCANNED {
             op.write(&format!("denied-{index:05}.txt"), b"x".as_slice())
                 .await
@@ -5711,46 +5707,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inclusive_start_after_counts_new_entries_toward_recursive_scan_ceiling() {
-        let entries = (0..=MAX_PAGE_TOTAL_SCANNED)
-            .map(|index| (format!("entry-{index:05}.txt"), 1))
+    async fn inclusive_recursive_start_after_resumes_beyond_former_total_scan_ceiling() {
+        let scan_budget = page_scan_budget(MAX_LIST_LIMIT);
+        let full_pages = MAX_PAGE_TOTAL_SCANNED.div_ceil(scan_budget);
+        let last_index = full_pages * scan_budget + 1;
+        let entries = (0..=last_index)
+            .map(|index| (format!("workspace/nested/entry-{index:05}.txt"), 1))
             .collect();
         let mut service = FlatSimService::new(true, entries);
         service.start_after_behavior = FlatSimStartAfter::Inclusive;
         let op = flat_sim_service_operator(service);
-        let last_allowed = format!("entry-{:05}.txt", MAX_PAGE_TOTAL_SCANNED - 1);
-        let scan_budget = page_scan_budget(MAX_LIST_LIMIT);
-        let pages = MAX_PAGE_TOTAL_SCANNED.div_ceil(scan_budget);
+        let last_allowed = format!("workspace/nested/entry-{last_index:05}.txt");
         let mut cursor = None;
-        for page_number in 1..=pages {
-            let page =
-                list_entries_page_with_filter(&op, "/", MAX_LIST_LIMIT, cursor, true, 75, |path| {
-                    Ok(path == last_allowed)
-                })
-                .await
-                .unwrap();
+        for page_number in 1..=full_pages {
+            let page = list_entries_page_with_filter(
+                &op,
+                "workspace/",
+                MAX_LIST_LIMIT,
+                cursor,
+                true,
+                75,
+                |path| Ok(path == last_allowed),
+            )
+            .await
+            .unwrap();
             assert!(page.truncated);
+            assert!(page.entries.is_empty());
             cursor = page.next_cursor;
-            if page_number < pages {
-                assert!(page.entries.is_empty());
-                let state = decode_page_cursor(
-                    cursor.as_ref().unwrap(),
-                    "/",
-                    true,
-                    75,
-                    MAX_PAGE_TOTAL_SCANNED,
-                )
-                .unwrap();
-                assert_eq!(state.scanned, page_number * scan_budget);
-            } else {
-                assert_eq!(page.entries.len(), 1);
-                assert_eq!(page.entries[0].path, last_allowed);
-                assert!(
-                    cursor.is_none(),
-                    "the cumulative scan ceiling must terminate"
-                );
-            }
+            let state = decode_page_cursor(
+                cursor
+                    .as_ref()
+                    .expect("every bounded page must remain resumable"),
+                "workspace/",
+                true,
+                75,
+                usize::MAX,
+            )
+            .unwrap();
+            assert_eq!(state.scanned, page_number * scan_budget);
+            assert_eq!(
+                state.position,
+                Some(format!(
+                    "workspace/nested/entry-{:05}.txt",
+                    state.scanned - 1
+                ))
+            );
         }
+        let state =
+            decode_page_cursor(cursor.as_ref().unwrap(), "workspace/", true, 75, usize::MAX)
+                .unwrap();
+        assert!(state.scanned > MAX_PAGE_TOTAL_SCANNED);
+        let last = list_entries_page_with_filter(
+            &op,
+            "workspace/",
+            MAX_LIST_LIMIT,
+            cursor,
+            true,
+            75,
+            |path| Ok(path == last_allowed),
+        )
+        .await
+        .unwrap();
+        assert_eq!(last.entries.len(), 1);
+        assert_eq!(last.entries[0].path, last_allowed);
+        assert!(!last.truncated);
+        assert!(last.next_cursor.is_none());
     }
 
     #[tokio::test]
@@ -5792,37 +5813,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_recursive_simulator_reaches_entries_beyond_ten_thousand_with_start_after() {
-        let entries = (0..10_001_u32)
-            .map(|index| (format!("entry-{index:05}.txt"), 1u64))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let op = flat_sim_operator(true, entries);
+    async fn position_based_pages_reach_entries_beyond_ten_thousand() {
+        for recursive in [false, true] {
+            let prefix = if recursive { "nested/" } else { "" };
+            let entries = (0..10_001_u32)
+                .map(|index| (format!("{prefix}entry-{index:05}.txt"), 1u64))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let op = flat_sim_operator(true, entries);
+            let last_path = format!("{prefix}entry-10000.txt");
 
-        let mut cursor = None;
-        let mut seen = 0usize;
-        let mut saw_last = false;
-        let mut truncated_any = false;
-        loop {
-            let page = list_entries_page(&op, "/", MAX_LIST_LIMIT, cursor, false, 1)
-                .await
-                .unwrap();
-            seen += page.entries.len();
-            truncated_any |= page.truncated;
-            if page
-                .entries
-                .iter()
-                .any(|entry| entry.path == "entry-10000.txt")
-            {
-                saw_last = true;
+            let mut cursor = None;
+            let mut seen = 0usize;
+            let mut saw_last = false;
+            let mut truncated_any = false;
+            loop {
+                let page = list_entries_page(&op, "/", MAX_LIST_LIMIT, cursor, recursive, 1)
+                    .await
+                    .unwrap();
+                seen += page.entries.len();
+                truncated_any |= page.truncated;
+                saw_last |= page.entries.iter().any(|entry| entry.path == last_path);
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
             }
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
+            assert_eq!(seen, 10_001, "entries after 10,000 must remain reachable");
+            assert!(saw_last, "entry #10000 must be reachable via continuation");
+            assert!(!truncated_any, "no scan cap should truncate the listing");
         }
-        assert_eq!(seen, 10_001, "entries after 10,000 must remain reachable");
-        assert!(saw_last, "entry #10000 must be reachable via continuation");
-        assert!(!truncated_any, "no scan cap should truncate the listing");
     }
 
     #[tokio::test]

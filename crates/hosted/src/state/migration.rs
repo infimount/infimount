@@ -241,10 +241,15 @@ pub(super) async fn export_sqlite(
 ) -> Result<PreparedSnapshot> {
     let mut transaction = store.transaction(false).await?;
     let metadata = transaction.metadata().await?;
+    if !crate::storage::accepted_state_fingerprint(config, true, &metadata.fingerprint)? {
+        return Err(HostedError::Config(
+            "SQLite state policy differs from the migration configuration",
+        ));
+    }
     let header = SnapshotHeader {
         schema_version: 1,
         binding: binding.into(),
-        fingerprint: metadata.fingerprint,
+        fingerprint: fingerprint.into(),
         initialized: metadata.initialized,
         cursor_key: metadata.cursor_key,
     };

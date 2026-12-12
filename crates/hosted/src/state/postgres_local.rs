@@ -191,7 +191,11 @@ pub async fn migrate_to_postgres(config: &HostedConfig) -> Result<()> {
         Some(marker) => {
             if marker.target != target
                 || marker.source_kind != SourceKind::Json
-                || marker.fingerprint.as_ref() != Some(&fingerprint)
+                || !crate::storage::accepted_state_fingerprint(
+                    config,
+                    true,
+                    marker.fingerprint.as_deref().unwrap_or(""),
+                )?
                 || marker.source_sha256.is_none()
                 || marker.phase == Phase::Fresh
             {
@@ -273,7 +277,7 @@ pub async fn migrate_to_postgres(config: &HostedConfig) -> Result<()> {
         }
         return Ok(());
     }
-    document.fingerprint = fingerprint;
+    document.fingerprint = marker.fingerprint.clone().ok_or(HostedError::Unavailable)?;
     store.import(&document, &hash).await?;
     if store.migration_hash().await?.as_ref() != Some(&hash) {
         return Err(HostedError::Unavailable);
@@ -304,7 +308,11 @@ async fn migrate_sqlite_to_postgres(
             if marker.source_kind != SourceKind::Sqlite
                 || marker.binding != binding
                 || marker.target != target
-                || marker.fingerprint.as_ref() != Some(&fingerprint)
+                || !crate::storage::accepted_state_fingerprint(
+                    config,
+                    true,
+                    marker.fingerprint.as_deref().unwrap_or(""),
+                )?
                 || marker.source_sha256.is_none()
                 || marker.phase == Phase::Fresh
             {
@@ -342,6 +350,9 @@ async fn migrate_sqlite_to_postgres(
             marker
         }
     };
+    // An interrupted export is immutable and still contains its recorded
+    // historical policy hash. Authenticate it above, then resume exactly it.
+    let fingerprint = marker.fingerprint.clone().ok_or(HostedError::Unavailable)?;
     let hash = marker
         .source_sha256
         .as_deref()
@@ -399,9 +410,8 @@ pub(super) fn validate_source(document: &StateDocument, config: &HostedConfig) -
         ));
     }
     crate::shared_transfers::validate_import_pairs(document, config)?;
-    // Validate the target engine's record representation and capacity before
-    // binding the source hash or retiring the legacy manifest. An undersized
-    // target must leave an otherwise valid source usable with its old config.
+    // Validate representation before binding the source or retiring it.
+    // Optional admission caps apply to new reservations, not existing data.
     for record in document.grants.values() {
         record.validate_record()?;
     }
@@ -419,29 +429,6 @@ pub(super) fn validate_source(document: &StateDocument, config: &HostedConfig) -
     }
     for record in document.events.values() {
         record.validate_record()?;
-    }
-    if let Some(capacities) = config.state.capacities() {
-        let pending = document
-            .reservations
-            .values()
-            .filter(|record| record.kind == ReservationKind::Upload)
-            .count() as u64;
-        let completed = document
-            .grants
-            .values()
-            .filter(|record| record.kind == "completed")
-            .count() as u64;
-        if document.objects.len() as u64 + pending > capacities.max_objects
-            || document.receipts.len() as u64 + pending > capacities.max_receipts
-            || completed + pending > capacities.max_receipts
-            || document.events.len() as u64 > capacities.max_events
-            || (config.events.enabled()
-                && document.events.len() as u64 + pending > capacities.max_events)
-        {
-            return Err(HostedError::Config(
-                "migration target capacities are smaller than the source accounting",
-            ));
-        }
     }
     Ok(())
 }

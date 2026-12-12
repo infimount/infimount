@@ -2,8 +2,9 @@
 
 [ADR 0015](adr/0015-hosted-platform-completion.md) accepts this opt-in extension.
 The [complete SQLite S3 configuration](../deploy/hosted/example-sqlite-s3.json) combines
-one trusted platform identity, tenant-prefix quotas, run-artifact retention and
-publish events. Proxy delivery remains its default. This is artifact publication
+one trusted platform identity, run-artifact retention and publish events.
+Tenant-prefix quotas can be added explicitly. Proxy delivery remains the default.
+This is artifact publication
 and coordination, not the platform's mutable agent workspace.
 
 ## Backend choice
@@ -20,6 +21,13 @@ upgrade to PostgreSQL. The [PostgreSQL guide](hosted-postgres-state.md) covers
 external database configuration and recovery. Authentication and artifact
 semantics are the same. Existing omitted or disabled state stays disabled.
 
+SQLite and PostgreSQL have no default application ceiling on retained objects,
+publication receipts or outbox events. Optional count capacities and prefix
+quotas express operator policy. Request, staging and active-transfer budgets
+still bound concurrent resource use. There is no daily query quota or guaranteed
+write rate. The fixed history limits documented below apply to the legacy JSON
+backend only.
+
 ## Deployment contract
 
 **The supported deployment is one replica**, including when shared state is
@@ -29,6 +37,10 @@ recovery from a lost network filesystem lock are not qualified. There is no
 fencing token to prevent a stale writer from replacing newer state. Production
 multi-replica support remains deferred until those guarantees are implemented
 and tested. The private deployment renderer enforces one replica and `Recreate`.
+Multiple agents, sessions and sandboxes can share this service. SQLite provides
+durable local metadata for that process. Neither the SQLite backend nor the
+PostgreSQL backend currently supplies cross-host stage ownership and writer
+fencing required for multiple service replicas.
 
 All durable state modes require a dedicated, existing, canonical
 absolute directory owned by the service UID, with mode 0700. Use a local Linux
@@ -62,22 +74,45 @@ after a bounded wait. HTTP request concurrency limits remain per process.
 Transfer reservations and staged-byte limits are persisted in the selected
 metadata backend.
 
-The service fingerprints state-relevant storage, identity, grants, limits,
-delivery, quota and event configuration. A process with different policy fails
-startup. Changing those policies requires a coordinated, reviewed state migration
+## Policy fingerprints and upgrades
+
+The service fingerprints state-relevant storage, identity, grants, resource
+limits, delivery, quota, retention and event configuration. A process with
+different policy fails startup. Changing those policies requires a coordinated, reviewed state migration
 and restart. Audit-only `audit.acting_for_clients` is excluded from this
 fingerprint. Changing its allowlist affects new attribution assertions while
 previously accepted transfers retain their original attribution. Completion
 and abort may omit or exactly repeat that stored value after the change,
 subject to the current token scope and grant ownership checks.
 
-When upgrading an existing state directory from the earlier fingerprint format,
-first start the upgraded executable once with the **unchanged existing
-configuration**. It verifies and migrates the legacy fingerprint automatically.
-Only then change the audit allowlist and restart. Changing audit or other
-fingerprinted policy during that first upgrade fails closed because the legacy
-fingerprint no longer matches. Changing only the local listen address does not
-change authority.
+SQLite and PostgreSQL publication capacities are excluded from the current
+fingerprint. Once a store uses that fingerprint, operators can edit or remove
+`state.capacities` and restart. These are admission-only limits. Lowering them
+below current usage preserves existing reads, accepted transfers, recovery,
+event delivery and cleanup. New publications are denied until their admission
+checks can pass. Imported history may also exceed these optional capacities.
+This exception does not apply to tenant quotas or resource limits.
+
+An upgrade verifies the saved fingerprint before replacing it:
+
+- Historical default capacities can be omitted. The upgraded executable
+  reconstructs their exact previous defaults to authenticate the old policy.
+- Historical custom capacities must remain explicit and unchanged for the
+  first successful startup with the upgraded executable. Then change or remove
+  them and restart.
+- For an older fingerprint that included audit configuration, keep the audit
+  allowlist unchanged during that first startup. Change it only after the
+  fingerprint has been upgraded.
+- Storage, identity, grants, quotas, retention, resource limits, delivery and
+  events must remain unchanged throughout this upgrade. A mismatch fails closed.
+
+An interrupted migration retains its original marker and immutable source.
+Replay it with the original migration configuration, including historical custom
+capacities, even when using an upgraded executable. Do not rewrite a source or
+marker to match a new capacity setting. After migration, successful service
+startup upgrades the policy fingerprint before later capacity changes.
+
+Changing only the local listen address does not change authority.
 The cursor encryption key is random, private, persisted once and passed
 explicitly to the listing codec. Desktop callers retain their original codec.
 
@@ -116,6 +151,13 @@ The service reserves an object's bytes and one object before allocating an
 upload stage or returning a presigned PUT. Every applicable overlapping quota
 must admit it. Quota selection uses an operator-configured storage ID and
 canonical prefix, never a token-supplied path root or `acting_for`.
+
+Leave `state.quotas` empty when no tenant storage policy is required. To enable
+one, add a rule with `storage_id`, `prefix`, `max_bytes` and `max_objects`, choosing
+the positive byte and object ceilings from that tenant's allocation. These are
+administrative quotas, independent of the service's throughput or deployment
+size. The [legacy example](../deploy/hosted/example-shared-s3.json) illustrates
+explicit tenant-prefix rules.
 
 Each pending transfer also reserves twice its declared size against global and
 per-principal staging budgets. This accounts for its durable shared stage and
@@ -172,7 +214,7 @@ stage inode lock is no longer held. Live response bodies and detached filesystem
 workers retain their locks and HTTP resource leases until work actually ends,
 including after request cancellation.
 
-## Filesystem accounting limits
+## Legacy JSON accounting limits
 
 These filesystem-backend bounds are global to one state directory, in addition to configured
 tenant quotas and transfer limits. They are not configurable throughput targets.
@@ -197,7 +239,8 @@ on managed run prefixes, with volume comfortably below both the daily receipt
 limit and the total object limit. There is no hosted administrative delete or
 outbox-management API. Do not delete S3 objects or edit the manifest to evade a
 limit. Preserve the state and follow coordinated operator recovery when needed.
-Use SQLite or PostgreSQL for larger publication and retained-object capacity.
+Use SQLite or PostgreSQL to remove these fixed publication-history and
+retained-object count ceilings while retaining indexed metadata operations.
 Dynamic policy changes and administration APIs remain separate work.
 
 ## Filesystem cost at growing state sizes
@@ -225,7 +268,7 @@ the fixed limits. No new performance measurements are claimed here.
 
 The [PostgreSQL backend](hosted-postgres-state.md) implements per-record
 transactions, indexed reads and bounded maintenance, atomic quota counters,
-configurable publication capacities, and an offline JSON import. Transfer and
+optional publication capacities, and an offline JSON import. Transfer and
 provider I/O remains outside database transactions. The filesystem backend uses
 the same typed transaction interface while keeping its original snapshot format.
 

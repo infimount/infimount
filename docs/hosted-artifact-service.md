@@ -38,6 +38,15 @@ available. These changes do not enable the separate live-provider execution pilo
 New standalone durable deployments can use [bundled SQLite](hosted-sqlite-state.md)
 without an external database. PostgreSQL remains an optional backend with a
 documented offline migration path. Existing omitted state stays disabled.
+Both indexed backends leave publication-history count capacities unset by
+default. Operators can enable explicit capacities or prefix quotas when their
+policy requires them. Resource budgets for requests, transfers and staging
+remain active.
+
+Multiple agents, sessions and sandboxes can share published artifacts through
+one service. The platform/runtime still owns mutable workspace files, concurrent
+editing semantics and agent checkpoints. SQLite supplies embedded metadata
+durability. Neither database backend currently enables multiple service replicas.
 
 See [SQLite state configuration](../deploy/hosted/example-sqlite-s3.json), the
 [provider contract](hosted-presigned-provider-profile.md) and the
@@ -484,6 +493,13 @@ supported, and redemption still consumes the grant. Obtain a new grant for a
 second range or retry.
 
 ## Resource limits and operations
+
+The budgets below bound work in flight and memory or staging use. They are not
+daily query quotas, publication-history caps or estimates of production
+throughput. SQLite and PostgreSQL impose no default object, receipt or event
+count ceiling. Operators can separately configure those policies and tenant
+quotas. The legacy JSON backend retains its documented
+[accounting limits](hosted-shared-state.md#legacy-json-accounting-limits).
 
 | Limit | Default |
 | --- | --- |

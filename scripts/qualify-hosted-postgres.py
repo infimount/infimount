@@ -11,6 +11,7 @@ a timing threshold or a claim about production S3 throughput.
 from __future__ import annotations
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import copy
@@ -111,8 +112,7 @@ class Cluster(SHARED.Cluster):
 
     def postgres_config(self):
         state = copy.deepcopy(self.legacy_state)
-        state.update(mode="postgres", connection={"kind": "file", "path": str(self.connection_file)},
-                     capacities={"max_objects": 1000000, "max_receipts": 100000, "max_events": 100000})
+        state.update(mode="postgres", connection={"kind": "file", "path": str(self.connection_file)})
         return state
 
     def use_postgres(self):
@@ -167,6 +167,53 @@ def cli(cluster, config=None, *, success=True, expected_error=None):
 def record(report, message):
     report.append(message)
     print("PASS " + message, flush=True)
+
+
+def optional_publication_capacities(cluster, report):
+    """Exercise admission-only limits through real restarts and transfer requests."""
+    settings = [cluster.config, *(service.config for service in cluster.services.values())]
+    assert all("capacities" not in config["state"] for config in settings), \
+        "indexed qualification must exercise uncapped defaults"
+    existing = b"existing bytes remain readable after tightening admission"
+    accepted = b"accepted upload remains completable after tightening admission"
+    cluster.write("a", "capacity/existing.bin", existing)
+    ready = cluster.upload("a", "capacity/accepted.bin", accepted)
+    cluster.put("a", ready, accepted)
+    fingerprint = cluster.manifest()["fingerprint"]
+
+    cluster.stop()
+    for config in settings:
+        config["state"]["capacities"] = {"max_objects": 1, "max_receipts": 1, "max_events": 1}
+    cluster.start()
+    assert cluster.endpoints["a"].request("GET", "/health/ready")[0] == 200
+    read = cluster.tool("a", "read_file", {"path": SHARED.TENANT_PATH + "capacity/existing.bin"})
+    assert base64.b64decode(read["content"], validate=True) == existing
+    denied_arguments = {"path": SHARED.TENANT_PATH + "capacity/denied.bin", "size": 1,
+                        "sha256": PROCESS.sha(b"x"), "mode": "proxy"}
+    assert cluster.tool("a", "create_upload", denied_arguments, error=True) == {"error": "limit_exceeded"}
+    receipt = cluster.complete("a", ready)
+    SHARED.validate_receipt(receipt, accepted)
+    assert cluster.complete("a", ready) == receipt, "capacity change broke completion idempotency"
+    read = cluster.tool("a", "read_file", {"path": SHARED.TENANT_PATH + "capacity/accepted.bin"})
+    assert base64.b64decode(read["content"], validate=True) == accepted
+    assert cluster.tool("a", "create_upload", denied_arguments, error=True) == {"error": "limit_exceeded"}
+    document = cluster.manifest()
+    assert document["fingerprint"] == fingerprint, "admission caps changed persisted artifact authority"
+    assert ready["upload_id"] in document["receipts"] and ready["upload_id"] not in document["reservations"]
+    assert len(cluster.events("tenants/capacity/accepted.bin")) == 1
+
+    cluster.stop()
+    for config in settings:
+        config["state"].pop("capacities")
+    cluster.start()
+    assert cluster.endpoints["a"].request("GET", "/health/ready")[0] == 200
+    new_content = b"admission resumes when explicit capacity controls are removed"
+    new_grant = cluster.upload("a", "capacity/after-removal.bin", new_content)
+    cluster.put("a", new_grant, new_content)
+    SHARED.validate_receipt(cluster.complete("a", new_grant), new_content)
+    assert cluster.read_backend("tenants/capacity/after-removal.bin") == new_content
+    assert cluster.manifest()["fingerprint"] == fingerprint
+    record(report, "uncapped defaults and capacity changes preserve reads and accepted uploads while limiting only new admission")
 
 
 def single_replica_transfers(cluster, report):
@@ -666,6 +713,7 @@ def main():
         cluster = Cluster(args, Path(temporary), admin_url)
         try:
             cluster.start()
+            optional_publication_capacities(cluster, report)
             single_replica_transfers(cluster, report)
             partial_upload(cluster, report)
             for scenario in (SHARED.quotas, SHARED.crash_recovery, SHARED.retention, SHARED.events):
