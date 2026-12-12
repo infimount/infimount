@@ -9,20 +9,23 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from ._native import (
-    AlreadyExists,
-    BackendUnavailable,
-    ConfigurationError,
-    ConfirmationRequired,
-    InfimountError,
-    InvalidRequest,
-    LimitExceeded,
-    NativeClient,
-    NotFound,
-    PermissionDenied,
-    UnsupportedOperation,
-    __version__,
-)
+# Remote workspace modules do not need the native extension. Existing public
+# native names retain their import behavior when explicitly requested.
+_NATIVE_EXPORTS = {
+    "AlreadyExists", "BackendUnavailable", "ConfigurationError",
+    "ConfirmationRequired", "InfimountError", "InvalidRequest", "LimitExceeded",
+    "NativeClient", "NotFound", "PermissionDenied", "UnsupportedOperation",
+    "__version__",
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _NATIVE_EXPORTS:
+        from importlib import import_module
+        value = getattr(import_module("infimount._native"), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "Client", "InfimountError", "ConfigurationError", "InvalidRequest",
@@ -41,6 +44,7 @@ class Client:
     __slots__ = ("_client",)
 
     def __init__(self, config: Mapping[str, Any]) -> None:
+        from ._native import NativeClient
         self._client = NativeClient(json.dumps(config, allow_nan=False, separators=(",", ":")))
 
     @classmethod

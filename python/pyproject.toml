@@ -16,6 +16,9 @@ classifiers = [
   "Programming Language :: Rust",
 ]
 
+[project.optional-dependencies]
+deepagents = ["deepagents==0.7.49"]
+
 [tool.maturin]
 manifest-path = "../crates/python/Cargo.toml"
 python-source = "."
