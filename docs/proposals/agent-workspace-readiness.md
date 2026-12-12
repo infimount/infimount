@@ -49,6 +49,24 @@ or an independent authentication boundary for untrusted Python code.
 
 ## First iQ Studio integration
 
+The intended platform has distinct stores for editable files, execution state
+and published artifacts:
+
+```mermaid
+flowchart TD
+    K["Keycloak"] --> G["iQ Studio gateway"]
+    A["Agents and sessions"] --> G
+    S["Sandboxes"] <--> G
+    G --> W["Mutable workspace store"]
+    G --> C["LangGraph checkpoints"]
+    G --> I["Infimount artifact service"]
+    I --> M["SQLite or PostgreSQL metadata"]
+    I --> O["S3 artifact bytes"]
+```
+
+The workspace store, checkpointer and platform adapters still require integration
+and end-to-end qualification. This diagram describes their responsibilities.
+
 Keep the current responsibility boundary explicit:
 
 | Component | Responsibility |

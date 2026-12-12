@@ -312,18 +312,20 @@ impl TransferManager {
             .lock()
             .map_err(|_| HostedError::Internal)?;
         let used = budget.owners.get(&owner).copied().unwrap_or_default();
+        let total_bytes = budget.bytes.checked_add(bytes).ok_or(HostedError::Limit)?;
+        let principal_bytes = used.0.checked_add(bytes).ok_or(HostedError::Limit)?;
         if budget.count >= limits.max_grants
             || used.1 >= limits.max_grants_per_principal
-            || budget.bytes.saturating_add(bytes) > limits.staging_bytes
-            || used.0.saturating_add(bytes) > limits.principal_staging_bytes
+            || total_bytes > limits.staging_bytes
+            || principal_bytes > limits.principal_staging_bytes
         {
             return Err(HostedError::Limit);
         }
         budget.count += 1;
-        budget.bytes += bytes;
+        budget.bytes = total_bytes;
         budget
             .owners
-            .insert(owner.clone(), (used.0 + bytes, used.1 + 1));
+            .insert(owner.clone(), (principal_bytes, used.1 + 1));
         Ok(Reservation {
             owner,
             bytes,
@@ -1862,6 +1864,65 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn large_streamed_reservations_retain_global_and_principal_budgets() {
+        let gib = 1024 * 1024 * 1024;
+        let limits = Limits {
+            transfer_bytes: 2 * gib,
+            principal_staging_bytes: 4 * gib,
+            staging_bytes: 6 * gib,
+            ..Limits::default()
+        };
+        let (_root, _, manager, alice, bob) = fixture_with(limits, false);
+        // Admission records sizes without allocating or writing those bytes.
+        let alice_first = manager.reserve(&alice, 2 * gib as u64).unwrap();
+        let alice_second = manager.reserve(&alice, 2 * gib as u64).unwrap();
+        assert!(matches!(
+            manager.reserve(&alice, 1),
+            Err(HostedError::Limit)
+        ));
+        let bob_first = manager.reserve(&bob, 2 * gib as u64).unwrap();
+        assert!(matches!(manager.reserve(&bob, 1), Err(HostedError::Limit)));
+        {
+            let budget = manager.inner.budget.lock().unwrap();
+            assert_eq!(budget.bytes, 6 * gib);
+            assert_eq!(budget.count, 3);
+            assert_eq!(budget.owners[&alice.owner_key()], (4 * gib, 2));
+            assert_eq!(budget.owners[&bob.owner_key()], (2 * gib, 1));
+        }
+        drop(alice_first);
+        let bob_second = manager.reserve(&bob, 2 * gib as u64).unwrap();
+        assert_eq!(manager.inner.budget.lock().unwrap().bytes, 6 * gib);
+        drop((alice_second, bob_first, bob_second));
+        let budget = manager.inner.budget.lock().unwrap();
+        assert_eq!(budget.bytes, 0);
+        assert_eq!(budget.count, 0);
+        assert!(budget.owners.is_empty());
+    }
+
+    #[test]
+    fn reservation_counter_overflow_leaves_accounting_unchanged() {
+        let (_root, _, manager, alice, _) = fixture();
+        let owner = alice.owner_key();
+        for (total, principal) in [(usize::MAX - 1, 1), (1, usize::MAX - 1)] {
+            {
+                let mut budget = manager.inner.budget.lock().unwrap();
+                budget.bytes = total;
+                budget.count = 1;
+                budget.owners.insert(owner.clone(), (principal, 1));
+            }
+            assert!(matches!(
+                manager.reserve(&alice, 2),
+                Err(HostedError::Limit)
+            ));
+            let budget = manager.inner.budget.lock().unwrap();
+            assert_eq!(budget.bytes, total);
+            assert_eq!(budget.count, 1);
+            assert_eq!(budget.owners[&owner], (principal, 1));
+        }
     }
 
     #[tokio::test]
