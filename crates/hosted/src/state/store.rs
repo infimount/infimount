@@ -5,9 +5,9 @@
 //! snapshot for an ordinary transfer, listing, readiness check or maintenance.
 use std::collections::BTreeSet;
 
+use super::{WorkspaceHead, WorkspaceMutation};
 use crate::config::Limits;
 use crate::error::{HostedError, Result};
-use super::{WorkspaceHead, WorkspaceMutation};
 
 use super::{
     object_key, CommittedObject, CursorKey, CursorRecord, GrantRecord, PublicationReceipt,
@@ -33,7 +33,6 @@ pub enum StoreTransaction {
 }
 
 impl StoreTransaction {
-
     pub async fn workspace_head(
         &mut self,
         scope_key: &str,
@@ -72,10 +71,12 @@ impl StoreTransaction {
         match self {
             Self::Filesystem(_) => Err(HostedError::Unsupported),
             Self::Postgres(tx) => {
-                tx.finalize_workspace(mutation, published, content_type, now, retire_at).await
+                tx.finalize_workspace(mutation, published, content_type, now, retire_at)
+                    .await
             }
             Self::Sqlite(tx) => {
-                tx.finalize_workspace(mutation, published, content_type, now, retire_at).await
+                tx.finalize_workspace(mutation, published, content_type, now, retire_at)
+                    .await
             }
         }
     }

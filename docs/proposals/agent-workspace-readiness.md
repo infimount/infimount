@@ -1,156 +1,76 @@
 # Agent workspace readiness
 
-Reviewed on 2026-12-13 against main
-[`f75978a`](https://github.com/infimount/infimount/commit/f75978aea12e7f805705aff2123a8d99afbaa415).
-This is a readiness assessment, not acceptance of a new hosted workspace API or
-a claim that an external iQ Studio deployment has been qualified.
+Reviewed on 2026-12-13 for the scoped workspace implementation in
+[PR #277](https://github.com/infimount/infimount/pull/277).
+Qualification evidence is recorded on the PR. This assessment does not claim an
+external iQ Studio deployment has been tested.
 
 ## Verdict
 
-Infimount can provide **shared artifact storage and sandbox exchange for agent
-platforms**. Multiple remote agents and sessions can use one hosted service.
-It does not yet provide a mutable distributed workspace or support multiple
-hosted service replicas. Removing publication capacity ceilings changes admission
-policy. It does not supply either capability.
+With the opt-in workspace profile, Infimount provides durable editable files
+scoped by identity issuer, tenant, user and agent. Sessions reuse the same scope.
+Distributed agents and sandboxes can share the service over HTTPS. The supported
+storage-service deployment is still one process with local Linux staging.
 
-SQLite and PostgreSQL currently store Infimount transfer and accounting metadata.
-They do not implement a LangGraph checkpointer or make local staged files
-available on another host. Both indexed backends retain the supported
-single-process deployment. See the [SQLite](../hosted-sqlite-state.md) and
-[PostgreSQL](../hosted-postgres-state.md) operating contracts.
-
-## What the implementation supports
-
-| Requirement | Current behavior | Readiness |
+| Requirement | Implementation | Remaining boundary |
 | --- | --- | --- |
-| Read a published file from another agent or later session | S3 persistence, authorized list/stat/read and exact-object download | Supported |
-| Publish independent files concurrently | Create-only publication, durable reservations and idempotent completion | Supported through one service process |
-| Edit an existing working file | Hosted writes create new objects and reject existing paths | Missing |
-| Prevent lost concurrent edits | No mutable path revision or conditional replacement API | Missing |
-| Delete or rename working files | No hosted caller-facing delete or rename tool | Missing |
-| Use a complete DeepAgents filesystem backend | No qualified `BackendProtocol` adapter | Missing |
-| Resume graph execution or conversation | No LangGraph checkpointer implementation | Platform responsibility |
-| Execute against persisted files in a sandbox | Transfer primitives exist, but no automatic mount or workspace synchronization | Platform adapter required |
-| Authenticate an iQ Studio service through Keycloak | Explicit service profile, verified token identity and controlled provider qualification | Supported integration contract |
-| Enforce user workspace membership and sharing | Static service grants, scopes and path policy, with audit-only `acting_for` | iQ Studio responsibility |
-| Survive loss of a service host through another active replica | Local staging ownership and single-process locking remain | Missing |
+| Files across sessions | Stable owner tuple and persistent SQL heads | iQ Studio must supply verified context |
+| Separate users and agents | Explicit gateway delegation, dedicated scopes, private revision namespace | Gateway checks user-to-agent membership |
+| Mutable files without lost edits | Immutable S3 revisions and transactional head CAS | Conflicts require a fresh read |
+| Delete and recreate | Revisioned tombstones | Directory delete is per-file |
+| DeepAgents filesystem | Adapter pinned to actual 0.7.49 protocol | Match the version used by iQ Studio |
+| Sandbox working files | Trusted materialize/commit with captured base revisions | Platform selects inputs and accepts outputs |
+| Restart and metadata replacement | Durable transfer recovery, SQLite-to-PostgreSQL migration includes heads | Same local-stage single-process contract |
+| Conversation and graph recovery | Platform LangGraph checkpointer | Separate from file persistence |
+| Multiple storage-service replicas | Deployment guard stays enabled | Cross-host ownership and recovery qualification missing |
 
-The [hosted tool implementation](../../crates/hosted/src/mcp.rs) exposes list,
-stat, read, create-only write and four transfer methods. Its
-[storage implementation](../../crates/hosted/src/storage.rs) preserves create-only
-publication. Internal retention deletion does not provide a mutable workspace
-delete API. The [SQLite schema](../../crates/hosted/src/state/sqlite_schema.sql)
-contains transfers, objects, receipts, cursors, events and accounting, rather
-than mutable workspace paths or graph checkpoints.
+See [the operating and integration guide](../agent-workspaces.md) and
+[ADR 0016](../adr/0016-scoped-agent-workspaces.md) for the accepted contract.
+The existing artifact MCP tools remain create-only. The workspace API supplies
+the separately authorized mutable file contract.
 
-The [embedded Python API](../python-bindings.md) has a delete operation, but no
-edit, overwrite, append, glob or grep API. It is not a drop-in DeepAgents backend
-or an independent authentication boundary for untrusted Python code.
-
-## First iQ Studio integration
-
-The intended platform has distinct stores for editable files, execution state
-and published artifacts:
+## Deployment responsibilities
 
 ```mermaid
 flowchart TD
-    K["Keycloak"] --> G["iQ Studio gateway"]
-    A["Agents and sessions"] --> G
-    S["Sandboxes"] <--> G
-    G --> W["Mutable workspace store"]
+    K["Keycloak"] --> G["iQ Studio: identity and agent permission"]
+    G --> A["DeepAgents scoped backend"]
+    G --> S["Sandbox materialize and commit"]
+    A --> W["Infimount workspace API"]
+    S --> W
+    W --> D["SQLite or PostgreSQL heads"]
+    W --> O["Versioned S3 content"]
     G --> C["LangGraph checkpoints"]
-    G --> I["Infimount artifact service"]
-    I --> M["SQLite or PostgreSQL metadata"]
-    I --> O["S3 artifact bytes"]
 ```
 
-The workspace store, checkpointer and platform adapters still require integration
-and end-to-end qualification. This diagram describes their responsibilities.
+The issuer, tenant, user subject and agent ID are selected in trusted server code.
+A session or run never changes the persistent owner key. The gateway's token and
+the sandbox base-revision manifest stay outside model and sandbox control.
+`acting_for` is audit data and never grants authority.
 
-Keep the current responsibility boundary explicit:
+SQLite packages a local deployment. PostgreSQL replaces metadata storage, but
+current transfer stages and locks remain local. Neither selecting PostgreSQL nor
+removing admission caps establishes storage-service failover. Multiple remote
+agent workers can use one hosted process without claiming that process is highly
+available.
 
-| Component | Responsibility |
-| --- | --- |
-| Keycloak | Human identity and the configured iQ Studio service's access tokens |
-| iQ Studio gateway | Current tenant/workspace membership, sharing, canonical paths and audit attribution |
-| Runtime workspace backend | Durable editable files shared across authorized sessions and agents |
-| LangGraph checkpointer | Thread execution state, conversation continuity and recovery |
-| Sandbox adapter | Selected input materialization, isolated execution and output collection |
-| Infimount | Governed immutable publication, artifact reads and verified transfers |
+## Gates before an iQ Studio production claim
 
-Use a stable workspace identity across runs. For example, iQ Studio can resolve
-verified opaque IDs into `tenants/<tenant>/workspaces/<workspace>/`, with run IDs
-used for history or published outputs. Neither a model-proposed path nor an
-`acting_for` value determines membership. iQ Studio must authorize each request
-before choosing the permitted root.
+1. Wire the adapter into the actual login and agent-launch path. Derive scope
+   from verified Keycloak identity and authoritative membership, recheck revoked
+   access, and keep credentials out of the model and sandbox.
+2. Exercise a real session restart and sandbox replacement with the platform's
+   persistent LangGraph checkpointer and sandbox provider.
+3. Before multiple Infimount replicas, make ownership/recovery portable and test
+   competing commits, host loss and cleanup with independent volumes.
 
-The [authorization code](../../crates/hosted/src/storage.rs) intersects verified
-principal identity, scopes, configured grants and storage policy. As documented
-in [trusted platform attribution](../hosted-artifact-service.md#trusted-platform-attribution),
-`acting_for` is an audit assertion. It does not narrow a broad service account's
-authority. Keep that service token outside untrusted sandboxes. Use the trusted
-platform proxy or supported narrowly bound transfer capabilities for file handoff.
+The repository's controlled provider tests and workspace process qualification
+are evidence for the implemented service contract. The connected repository set
+contains no iQ Studio source, so it does not establish those external integration
+gates. OpenClaw, Hermes and other harnesses need a qualified adapter for their own
+file/sandbox interface before compatibility is advertised.
 
-Use a persistent runtime store for editable cross-session files and a persistent
-checkpointer for graph state. Infimount's internal PostgreSQL tables do not
-substitute for either integration. LangGraph distinguishes
-[thread checkpoints from cross-thread stores](https://docs.langchain.com/oss/python/langgraph/persistence).
-DeepAgents likewise distinguishes its thread-scoped backend from a
-[durable namespaced store](https://docs.langchain.com/oss/python/deepagents/backends).
-
-No iQ Studio deployment configuration or end-to-end iQ Studio fixture is present
-in this repository. The controlled Keycloak tests establish provider behavior,
-not the correctness of an external platform's membership checks.
-
-## Required gates for a mutable distributed workspace
-
-1. **Mutable files with revision conflicts.** Define a separate working-file
-   contract. A suitable design is immutable content versions plus a transactional
-   `(workspace, path)` current-revision mapping. Conditional replacement and
-   deletion must reject a stale expected revision. Specify edit ambiguity and
-   deletion behavior while preserving published artifacts' create-only contract.
-2. **Qualified runtime integration.** Implement and test the advertised
-   DeepAgents backend methods, path mapping, text/binary results, pagination,
-   typed errors and synchronous/asynchronous entry points. Integrate iQ Studio
-   membership checks and persistent graph checkpoints.
-3. **Sandbox synchronization.** Materialize a selected workspace revision in the
-   sandbox and commit changes against their base revisions. Define what survives
-   sandbox loss and how conflicting changes are reported. File APIs alone do not
-   create the execution environment described by
-   [DeepAgents sandbox backends](https://docs.langchain.com/oss/python/deepagents/sandboxes).
-4. **Cross-host service recovery.** Make staged bytes portable and coordinate
-   commit ownership, cleanup and recovery with durable claims and stale-writer
-   fencing. Qualify this before enabling multiple hosted replicas. PostgreSQL is
-   a building block, not evidence that this coordination already exists.
-
-The first three gates establish a useful shared mutable workspace through one
-service process. The fourth is additionally required for multiple service
-replicas and host failover. A distributed set of agent workers does not itself
-require multiple Infimount replicas.
-
-### Acceptance scenarios
-
-| Scenario | Required outcome |
-| --- | --- |
-| Session A edits, application restarts, session B continues | Same authorized workspace and committed file contents are restored |
-| Two agents edit the same base revision | One accepted update and one explicit conflict, without a lost update |
-| Sandbox produces files and is destroyed | A later sandbox reconstructs the committed workspace |
-| Another tenant accesses a path, or a member is revoked | Cross-tenant access is denied and the revoked member's next platform request fails |
-| Service dies during commit | Recovery exposes a complete prior or new revision with consistent accounting |
-| Different hosts race completion and recovery | One accepted commit, no stale overwrite, duplicate redemption or premature reclamation |
-
-### DeepAgents version qualification
-
-Pin the version used by iQ Studio and verify its actual backend protocol before
-advertising compatibility. The older
-[workspace proposal](agent-platform-shared-workspace-requirements.md#r4-p0-a-mutable-working-area-somewhere-in-the-architecture)
-records overwrite semantics from its pinned package inspection. The current
-[backend documentation](https://docs.langchain.com/oss/python/deepagents/backends)
-describes create-only `write` and mutable `edit`. This discrepancy must be resolved
-against the selected dependency. The missing edit, adapter and workspace
-integration remain material under either contract.
-
-This assessment adds no throughput promise. Resource capacity must be measured
-for the deployed provider, database, file sizes and workload. The existing
-[workspace requirements proposal](agent-platform-shared-workspace-requirements.md)
-remains a broader decision input, not a claim that these gates are implemented.
+No throughput promise is inferred from table sizes or configuration. Indexed
+stores have no default daily publication/history cap. Operator resource budgets,
+explicit quotas and security expiries remain. Measure capacity with the actual
+provider, database, file sizes and workload.

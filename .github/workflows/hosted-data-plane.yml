@@ -154,7 +154,7 @@ jobs:
         run: |
           pip install 'deepagents==0.7.49'
           python scripts/test-deepagents-workspace.py
-          python scripts/qualify-hosted-workspace.py --binary target/debug/infimount-hosted --report hosted-workspace-acceptance.json
+          python scripts/qualify-hosted-workspace.py --binary target/debug/infimount-hosted --require-adapter --report hosted-workspace-acceptance.json
       - name: Qualify real Keycloak client-credentials tokens
         run: |
           set -euo pipefail

@@ -763,7 +763,10 @@ async fn ready(State(state): State<HttpState>) -> Response {
 async fn protected_resource(State(state): State<HttpState>) -> Json<serde_json::Value> {
     let mut scopes = vec![READ_SCOPE, CREATE_SCOPE, DOWNLOAD_SCOPE];
     if state.config.workspace.is_some() {
-        scopes.extend([crate::workspace_auth::READ_SCOPE, crate::workspace_auth::WRITE_SCOPE]);
+        scopes.extend([
+            crate::workspace_auth::READ_SCOPE,
+            crate::workspace_auth::WRITE_SCOPE,
+        ]);
     }
     Json(json!({
         "resource": format!("{}/mcp",state.config.public_url),

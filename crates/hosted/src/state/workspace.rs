@@ -94,9 +94,10 @@ impl WorkspaceMutation {
         validate_location(&self.scope_key, &self.path)?;
         if !valid_revision(&self.revision)
             || !valid_revision(&self.operation_id)
-            || self.expected_revision.as_deref().is_some_and(|revision| {
-                !valid_revision(revision) || revision == self.revision
-            })
+            || self
+                .expected_revision
+                .as_deref()
+                .is_some_and(|revision| !valid_revision(revision) || revision == self.revision)
         {
             return Err(HostedError::InvalidRequest);
         }
@@ -143,9 +144,10 @@ impl Record for WorkspaceHead {
         validate_location(&self.scope_key, &self.path).map_err(|_| HostedError::Unavailable)?;
         if !valid_revision(&self.revision)
             || !valid_revision(&self.operation_id)
-            || self.previous_revision.as_deref().is_some_and(|revision| {
-                !valid_revision(revision) || revision == self.revision
-            })
+            || self
+                .previous_revision
+                .as_deref()
+                .is_some_and(|revision| !valid_revision(revision) || revision == self.revision)
             || self.updated_at == 0
         {
             return Err(HostedError::Unavailable);

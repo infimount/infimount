@@ -325,12 +325,12 @@ mod tests {
     }
 
     fn hosted() -> HostedConfig {
-        let mut value: serde_json::Value =
-            serde_json::from_str(include_str!("../../../deploy/hosted/example-sqlite-s3.json"))
-                .unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../deploy/hosted/example-sqlite-s3.json"
+        ))
+        .unwrap();
         value["grants"] = json!([]);
-        value["storages"][0]["record"]["mcp_policy"]["rules"][0]["prefix"] =
-            json!("workspaces");
+        value["storages"][0]["record"]["mcp_policy"]["rules"][0]["prefix"] = json!("workspaces");
         value["workspace"] = serde_json::to_value(config()).unwrap();
         serde_json::from_value(value).unwrap()
     }
@@ -420,8 +420,16 @@ mod tests {
         let config = config();
         let scope = scope();
         for (granted, allowed, denied) in [
-            (READ_SCOPE, WorkspaceOperation::Read, WorkspaceOperation::Write),
-            (WRITE_SCOPE, WorkspaceOperation::Write, WorkspaceOperation::Read),
+            (
+                READ_SCOPE,
+                WorkspaceOperation::Read,
+                WorkspaceOperation::Write,
+            ),
+            (
+                WRITE_SCOPE,
+                WorkspaceOperation::Write,
+                WorkspaceOperation::Read,
+            ),
         ] {
             let mut principal = principal();
             principal.scopes = [granted.to_string()].into_iter().collect();
@@ -487,7 +495,10 @@ mod tests {
 
     #[test]
     fn paths_reject_traversal_encoding_aliases_and_identity_fields() {
-        assert_eq!(normalize_path("notes/report.md").unwrap(), "notes/report.md");
+        assert_eq!(
+            normalize_path("notes/report.md").unwrap(),
+            "notes/report.md"
+        );
         assert_eq!(validate_directory("").unwrap(), "");
         assert_eq!(validate_directory("notes").unwrap(), "notes");
         for path in [
@@ -536,7 +547,14 @@ mod tests {
     #[test]
     fn workspace_config_rejects_unknown_storage_policy_and_delegate_broadening() {
         let config = hosted();
-        for prefix in ["", "/", "../other", "workspaces/*", "workspaces%2f", "workspaces/"] {
+        for prefix in [
+            "",
+            "/",
+            "../other",
+            "workspaces/*",
+            "workspaces%2f",
+            "workspaces/",
+        ] {
             let mut changed = config.clone();
             changed.workspace.as_mut().unwrap().prefix = prefix.into();
             assert!(changed.validate().is_err(), "{prefix}");
@@ -561,7 +579,13 @@ mod tests {
         let workspace = changed.workspace.as_mut().unwrap();
         workspace.delegates.push(workspace.delegates[0].clone());
         assert!(changed.validate().is_err());
-        for field in ["user_issuer", "workspace_tenant", "subject", "tenant", "client_id"] {
+        for field in [
+            "user_issuer",
+            "workspace_tenant",
+            "subject",
+            "tenant",
+            "client_id",
+        ] {
             let mut value = serde_json::to_value(&config).unwrap();
             value["workspace"]["delegates"][0][field] = json!("");
             let changed: HostedConfig = serde_json::from_value(value).unwrap();
@@ -584,7 +608,10 @@ mod tests {
         let mut explicit_disabled = serialized.clone();
         explicit_disabled["workspace"] = serde_json::Value::Null;
         let explicit_disabled: HostedConfig = serde_json::from_value(explicit_disabled).unwrap();
-        assert_eq!(serde_json::to_value(&explicit_disabled).unwrap(), serialized);
+        assert_eq!(
+            serde_json::to_value(&explicit_disabled).unwrap(),
+            serialized
+        );
         assert_eq!(
             crate::storage::state_fingerprints(&old, true).unwrap(),
             crate::storage::state_fingerprints(&explicit_disabled, true).unwrap()
@@ -616,5 +643,4 @@ mod tests {
             crate::storage::state_fingerprints(&configured, true).unwrap()
         );
     }
-
 }

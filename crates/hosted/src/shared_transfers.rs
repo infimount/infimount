@@ -333,7 +333,11 @@ impl SharedTransfers {
         let mut tx = self.state.read_transaction().await?;
         let grant = self.owned(&mut tx, principal, id).await?;
         let data = decode(&grant)?;
-        if data.workspace.as_ref().is_none_or(|workspace| &workspace.scope != scope) {
+        if data
+            .workspace
+            .as_ref()
+            .is_none_or(|workspace| &workspace.scope != scope)
+        {
             return Err(HostedError::NotFound);
         }
         self.authorize_grant(principal, &grant)?;
@@ -361,12 +365,24 @@ impl SharedTransfers {
         let path = normalize_path(path)?;
         validate_content_type(content_type)?;
         if sha256.len() != 64
-            || !sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || !sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
             return Err(HostedError::InvalidRequest);
         }
-        let config = self.storage.config().workspace.as_ref().ok_or(HostedError::NotFound)?;
-        crate::workspace_auth::authorize(config, context.principal, scope, WorkspaceOperation::Write)?;
+        let config = self
+            .storage
+            .config()
+            .workspace
+            .as_ref()
+            .ok_or(HostedError::NotFound)?;
+        crate::workspace_auth::authorize(
+            config,
+            context.principal,
+            scope,
+            WorkspaceOperation::Write,
+        )?;
         let mut tx = self.state.transaction().await?;
         if tx.grant(operation_id).await?.is_some() {
             let grant = self.owned(&mut tx, context.principal, operation_id).await?;
@@ -406,7 +422,10 @@ impl SharedTransfers {
         }
         if let Some(head) = &head {
             self.storage.authorize_workspace(
-                context.principal, scope, &head.revision, WorkspaceOperation::Write,
+                context.principal,
+                scope,
+                &head.revision,
+                WorkspaceOperation::Write,
             )?;
         }
         // The operation ID is caller-selected for retry. The revision is always
@@ -449,7 +468,10 @@ impl SharedTransfers {
             status: "created".into(),
             identity: None,
             receipt: None,
-            workspace: Some(WorkspaceTransfer { scope: scope.clone(), mutation }),
+            workspace: Some(WorkspaceTransfer {
+                scope: scope.clone(),
+                mutation,
+            }),
         };
         let grant = GrantRecord {
             owner: context.principal.owner_key(),
@@ -810,8 +832,7 @@ impl SharedTransfers {
                 };
                 break (grant, data, stage_lock, publishing);
             };
-            let object =
-                self.authorize_grant(principal, &grant)?;
+            let object = self.authorize_grant(principal, &grant)?;
             if publishing {
                 return self.recover_publication(&stage_lock, id, true).await;
             }
@@ -956,30 +977,37 @@ impl SharedTransfers {
         if data.workspace.is_some() && identity.version.is_none() {
             return Err(HostedError::Unsupported);
         }
-        let published = tx.complete_publication(
-            id,
-            identity.version,
-            identity.etag,
-            now,
-            data.workspace.is_none() && self.storage.config().events.enabled(),
-        )
-        .await?;
+        let published = tx
+            .complete_publication(
+                id,
+                identity.version,
+                identity.etag,
+                now,
+                data.workspace.is_none() && self.storage.config().events.enabled(),
+            )
+            .await?;
         let mut applied = true;
         let response = if let Some(workspace) = &data.workspace {
-            let grace = self.storage.config().limits.grant_ttl_seconds
+            let grace = self
+                .storage
+                .config()
+                .limits
+                .grant_ttl_seconds
                 .max(self.storage.config().limits.request_timeout_seconds);
-            applied = tx.finalize_workspace(
-                &workspace.mutation,
-                &published,
-                data.content_type.as_deref(),
-                now,
-                now.saturating_add(grace),
-            ).await?;
+            applied = tx
+                .finalize_workspace(
+                    &workspace.mutation,
+                    &published,
+                    data.content_type.as_deref(),
+                    now,
+                    now.saturating_add(grace),
+                )
+                .await?;
             if applied {
-                let head = tx.workspace_head(
-                    &workspace.mutation.scope_key,
-                    &workspace.mutation.path,
-                ).await?.ok_or(HostedError::Unavailable)?;
+                let head = tx
+                    .workspace_head(&workspace.mutation.scope_key, &workspace.mutation.path)
+                    .await?
+                    .ok_or(HostedError::Unavailable)?;
                 let mut response = crate::workspace::head_response(&head);
                 response["upload_id"] = json!(id);
                 response["state"] = json!("committed");
@@ -1644,16 +1672,21 @@ pub(crate) fn validate_transfer_pair(
     let data = decode(grant)?;
     if let Some(workspace) = &data.workspace {
         let policy = config.workspace.as_ref().ok_or(HostedError::Unavailable)?;
-        let storage = config.storages.iter()
+        let storage = config
+            .storages
+            .iter()
             .find(|storage| storage.record.id == policy.storage_id)
             .ok_or(HostedError::Unavailable)?;
-        let path = policy.version_path(&workspace.scope, &workspace.mutation.revision)
+        let path = policy
+            .version_path(&workspace.scope, &workspace.mutation.revision)
             .map_err(|_| HostedError::Unavailable)?;
         if workspace.mutation.scope_key != workspace.scope.scope_key()
             || workspace.mutation.operation_id != id
-            || crate::workspace_auth::normalize_path(&workspace.mutation.path)
-                .is_err()
-            || workspace.mutation.expected_revision.as_deref()
+            || crate::workspace_auth::normalize_path(&workspace.mutation.path).is_err()
+            || workspace
+                .mutation
+                .expected_revision
+                .as_deref()
                 .is_some_and(|revision| crate::workspace_auth::validate_revision(revision).is_err())
             || grant.canonical != format!("/{}/{}", storage.record.name, path)
             || data.stage_key.is_some()
@@ -1930,7 +1963,7 @@ mod tests {
                     status: "ready".into(),
                     identity: None,
                     receipt: None,
-            workspace: None,
+                    workspace: None,
                 })
                 .unwrap(),
             },
@@ -2090,7 +2123,7 @@ mod tests {
                         .into(),
                         identity: None,
                         receipt: None,
-            workspace: None,
+                        workspace: None,
                     })
                     .unwrap(),
                 },

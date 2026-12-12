@@ -594,7 +594,11 @@ impl StoragePlane {
         revision: &str,
         operation: crate::workspace_auth::WorkspaceOperation,
     ) -> Result<AuthorizedObject> {
-        let config = self.config.workspace.as_ref().ok_or(HostedError::NotFound)?;
+        let config = self
+            .config
+            .workspace
+            .as_ref()
+            .ok_or(HostedError::NotFound)?;
         crate::workspace_auth::authorize(config, principal, scope, operation)?;
         let relative = config.version_path(scope, revision)?;
         let storage = self
@@ -648,7 +652,10 @@ impl StoragePlane {
         if object.storage_id != authorized.storage.record.id
             || object.path != authorized.relative
             || object.delete_pending
-            || object.version.as_ref().is_none_or(|value| value.is_empty() || value == "null")
+            || object
+                .version
+                .as_ref()
+                .is_none_or(|value| value.is_empty() || value == "null")
         {
             return Err(HostedError::Unavailable);
         }

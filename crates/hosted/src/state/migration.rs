@@ -187,7 +187,9 @@ impl SnapshotReader {
         self.digest.update(&line);
         let record: SnapshotRecord =
             serde_json::from_slice(&line).map_err(|_| HostedError::Unavailable)?;
-        if self.header.schema_version == 1 && matches!(&record, SnapshotRecord::WorkspaceHead { .. }) {
+        if self.header.schema_version == 1
+            && matches!(&record, SnapshotRecord::WorkspaceHead { .. })
+        {
             return Err(HostedError::Unavailable);
         }
         let (kind, id) = record.ordered_key()?;
@@ -499,7 +501,10 @@ mod tests {
         source_version(records, 1)
     }
 
-    fn source_version(records: &[SnapshotRecord], schema_version: u32) -> (tempfile::NamedTempFile, String, String, String) {
+    fn source_version(
+        records: &[SnapshotRecord],
+        schema_version: u32,
+    ) -> (tempfile::NamedTempFile, String, String, String) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let binding = Uuid::new_v4().to_string();
         let fingerprint = "a".repeat(64);
@@ -551,7 +556,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn migration_v2_preserves_workspace_tombstones_and_rejects_v1_downgrade() {
         let mutation = WorkspaceMutation {
@@ -587,8 +591,12 @@ mod tests {
             payload: head,
         };
         let (file, binding, fingerprint, hash) = source_version(&[record], 1);
-        assert!(SnapshotReader::open(file.path(), &hash, &binding, &fingerprint)
-            .unwrap().verify().is_err());
+        assert!(
+            SnapshotReader::open(file.path(), &hash, &binding, &fingerprint)
+                .unwrap()
+                .verify()
+                .is_err()
+        );
     }
 
     #[test]

@@ -77,20 +77,34 @@ fn default_page() -> usize {
 impl WorkspaceRequest {
     fn context(&self) -> (&WorkspaceScope, WorkspaceOperation, &'static str, &str) {
         match self {
-            Self::Stat { scope, path } =>
-                (scope, WorkspaceOperation::Read, "workspace_stat", path),
-            Self::List { scope, prefix, .. } =>
-                (scope, WorkspaceOperation::Read, "workspace_list", prefix),
-            Self::Read { scope, path, .. } =>
-                (scope, WorkspaceOperation::Read, "workspace_read", path),
-            Self::CreateUpload { scope, path, .. } =>
-                (scope, WorkspaceOperation::Write, "workspace_create_upload", path),
-            Self::CompleteUpload { scope, upload_id } =>
-                (scope, WorkspaceOperation::Write, "workspace_complete", upload_id),
-            Self::AbortUpload { scope, upload_id } =>
-                (scope, WorkspaceOperation::Write, "workspace_abort", upload_id),
-            Self::Delete { scope, path, .. } =>
-                (scope, WorkspaceOperation::Write, "workspace_delete", path),
+            Self::Stat { scope, path } => (scope, WorkspaceOperation::Read, "workspace_stat", path),
+            Self::List { scope, prefix, .. } => {
+                (scope, WorkspaceOperation::Read, "workspace_list", prefix)
+            }
+            Self::Read { scope, path, .. } => {
+                (scope, WorkspaceOperation::Read, "workspace_read", path)
+            }
+            Self::CreateUpload { scope, path, .. } => (
+                scope,
+                WorkspaceOperation::Write,
+                "workspace_create_upload",
+                path,
+            ),
+            Self::CompleteUpload { scope, upload_id } => (
+                scope,
+                WorkspaceOperation::Write,
+                "workspace_complete",
+                upload_id,
+            ),
+            Self::AbortUpload { scope, upload_id } => (
+                scope,
+                WorkspaceOperation::Write,
+                "workspace_abort",
+                upload_id,
+            ),
+            Self::Delete { scope, path, .. } => {
+                (scope, WorkspaceOperation::Write, "workspace_delete", path)
+            }
         }
     }
 }
@@ -106,8 +120,12 @@ impl WorkspaceAudit {
     fn finish(&mut self, result: Result<()>, bytes: u64) {
         if !self.finished {
             self.finished = true;
-            AuditContext::new(&self.principal, None)
-                .record(self.operation, result, Some(&self.path), bytes);
+            AuditContext::new(&self.principal, None).record(
+                self.operation,
+                result,
+                Some(&self.path),
+                bytes,
+            );
         }
     }
 }
@@ -133,14 +151,26 @@ pub(crate) async fn handle(
         finished: false,
     };
     let result = async {
-        let config = storage.config().workspace.as_ref().ok_or(HostedError::NotFound)?;
+        let config = storage
+            .config()
+            .workspace
+            .as_ref()
+            .ok_or(HostedError::NotFound)?;
         workspace_auth::authorize(config, principal, &scope, operation)?;
         execute(storage, transfers, principal, request).await
-    }.await;
+    }
+    .await;
     audit.finish(
         result.as_ref().map(|_| ()).map_err(|error| *error),
-        result.as_ref().ok().and_then(|value| value["read_bytes"].as_u64()
-            .or_else(|| value["written_bytes"].as_u64())).unwrap_or(0),
+        result
+            .as_ref()
+            .ok()
+            .and_then(|value| {
+                value["read_bytes"]
+                    .as_u64()
+                    .or_else(|| value["written_bytes"].as_u64())
+            })
+            .unwrap_or(0),
     );
     result
 }
@@ -159,12 +189,23 @@ async fn execute(
             let head = tx.workspace_head(&scope.scope_key(), &path).await?;
             if let Some(head) = &head {
                 storage.authorize_workspace(
-                    principal, &scope, &head.revision, WorkspaceOperation::Read,
+                    principal,
+                    &scope,
+                    &head.revision,
+                    WorkspaceOperation::Read,
                 )?;
             }
-            Ok(head.as_ref().map_or_else(|| absent_response(&path), head_response))
+            Ok(head
+                .as_ref()
+                .map_or_else(|| absent_response(&path), head_response))
         }
-        WorkspaceRequest::List { scope, prefix, after, limit, include_deleted } => {
+        WorkspaceRequest::List {
+            scope,
+            prefix,
+            after,
+            limit,
+            include_deleted,
+        } => {
             let prefix = validate_directory(&prefix)?;
             if limit == 0 || limit > 200 {
                 return Err(HostedError::InvalidRequest);
@@ -173,9 +214,9 @@ async fn execute(
                 normalize_path(after)?;
             }
             let mut tx = shared.read_transaction().await?;
-            let heads = tx.workspace_list(
-                &scope.scope_key(), &prefix, after.as_deref(), limit,
-            ).await?;
+            let heads = tx
+                .workspace_list(&scope.scope_key(), &prefix, after.as_deref(), limit)
+                .await?;
             // The continuation advances over tombstones and denied entries too.
             // This bounds each request without imposing a total workspace limit.
             let next_after = if heads.len() == limit {
@@ -189,7 +230,10 @@ async fn execute(
                     continue;
                 }
                 match storage.authorize_workspace(
-                    principal, &scope, &head.revision, WorkspaceOperation::Read,
+                    principal,
+                    &scope,
+                    &head.revision,
+                    WorkspaceOperation::Read,
                 ) {
                     Ok(_) => entries.push(head_response(&head)),
                     Err(HostedError::Forbidden | HostedError::NotFound) => {}
@@ -199,19 +243,32 @@ async fn execute(
             principal.ensure_live()?;
             Ok(json!({"entries":entries,"next_after":next_after}))
         }
-        WorkspaceRequest::Read { scope, path, offset, length, revision } => {
+        WorkspaceRequest::Read {
+            scope,
+            path,
+            offset,
+            length,
+            revision,
+        } => {
             let path = normalize_path(&path)?;
             if let Some(revision) = &revision {
                 validate_revision(revision)?;
             }
             let mut tx = shared.read_transaction().await?;
-            let head = tx.workspace_head(&scope.scope_key(), &path).await?
+            let head = tx
+                .workspace_head(&scope.scope_key(), &path)
+                .await?
                 .ok_or(HostedError::NotFound)?;
             let reference = head.object.as_ref().ok_or(HostedError::NotFound)?;
-            if revision.as_ref().is_some_and(|revision| revision != &head.revision) {
+            if revision
+                .as_ref()
+                .is_some_and(|revision| revision != &head.revision)
+            {
                 return Err(HostedError::Conflict);
             }
-            let object = tx.object(&reference.storage_id, &reference.path).await?
+            let object = tx
+                .object(&reference.storage_id, &reference.path)
+                .await?
                 .ok_or(HostedError::Unavailable)?;
             if object.publication_id != reference.publication_id
                 || object.size_bytes != reference.size_bytes
@@ -222,36 +279,71 @@ async fn execute(
                 return Err(HostedError::Unavailable);
             }
             drop(tx);
-            let bytes = storage.read_workspace_revision(
-                principal, &scope, &head.revision, &object, offset,
-                length.unwrap_or(storage.config().limits.inline_bytes as u64),
-            ).await?;
-            let end = offset.checked_add(bytes.len() as u64).ok_or(HostedError::Limit)?;
+            let bytes = storage
+                .read_workspace_revision(
+                    principal,
+                    &scope,
+                    &head.revision,
+                    &object,
+                    offset,
+                    length.unwrap_or(storage.config().limits.inline_bytes as u64),
+                )
+                .await?;
+            let end = offset
+                .checked_add(bytes.len() as u64)
+                .ok_or(HostedError::Limit)?;
             let mut response = head_response(&head);
             response["content"] = json!(STANDARD.encode(&bytes));
             response["encoding"] = json!("base64");
             response["read_bytes"] = json!(bytes.len());
             response["offset"] = json!(offset);
-            response["next_offset"] = if end < object.size_bytes { json!(end) } else { Value::Null };
+            response["next_offset"] = if end < object.size_bytes {
+                json!(end)
+            } else {
+                Value::Null
+            };
             Ok(response)
         }
         WorkspaceRequest::CreateUpload {
-            scope, path, expected_revision, operation_id, size_bytes, sha256, content_type,
+            scope,
+            path,
+            expected_revision,
+            operation_id,
+            size_bytes,
+            sha256,
+            content_type,
         } => {
-            transfers.create_workspace_upload(
-                principal, &scope, &path, expected_revision.as_deref(),
-                &operation_id, size_bytes, &sha256, content_type.as_deref(),
-            ).await
+            transfers
+                .create_workspace_upload(
+                    principal,
+                    &scope,
+                    &path,
+                    expected_revision.as_deref(),
+                    &operation_id,
+                    size_bytes,
+                    &sha256,
+                    content_type.as_deref(),
+                )
+                .await
         }
         WorkspaceRequest::CompleteUpload { scope, upload_id } => {
-            transfers.ensure_workspace_scope(principal, &scope, &upload_id).await?;
+            transfers
+                .ensure_workspace_scope(principal, &scope, &upload_id)
+                .await?;
             transfers.complete_upload(principal, &upload_id).await
         }
         WorkspaceRequest::AbortUpload { scope, upload_id } => {
-            transfers.ensure_workspace_scope(principal, &scope, &upload_id).await?;
+            transfers
+                .ensure_workspace_scope(principal, &scope, &upload_id)
+                .await?;
             transfers.abort_upload(principal, &upload_id).await
         }
-        WorkspaceRequest::Delete { scope, path, expected_revision, operation_id } => {
+        WorkspaceRequest::Delete {
+            scope,
+            path,
+            expected_revision,
+            operation_id,
+        } => {
             let path = normalize_path(&path)?;
             validate_revision(&expected_revision)?;
             validate_revision(&operation_id)?;
@@ -263,10 +355,15 @@ async fn execute(
                 revision: Uuid::new_v4().to_string(),
             };
             let mut tx = shared.transaction().await?;
-            let head = tx.workspace_head(&mutation.scope_key, &mutation.path).await?
+            let head = tx
+                .workspace_head(&mutation.scope_key, &mutation.path)
+                .await?
                 .ok_or(HostedError::NotFound)?;
             storage.authorize_workspace(
-                principal, &scope, &head.revision, WorkspaceOperation::Write,
+                principal,
+                &scope,
+                &head.revision,
+                WorkspaceOperation::Write,
             )?;
             let replay = head.operation_id == mutation.operation_id
                 && head.previous_revision == mutation.expected_revision
@@ -275,12 +372,20 @@ async fn execute(
                 return Err(HostedError::NotFound);
             }
             let now = crate::now_epoch_seconds();
-            let grace = storage.config().limits.grant_ttl_seconds
+            let grace = storage
+                .config()
+                .limits
+                .grant_ttl_seconds
                 .max(storage.config().limits.request_timeout_seconds);
-            if !tx.delete_workspace(&mutation, now, now.saturating_add(grace)).await? {
+            if !tx
+                .delete_workspace(&mutation, now, now.saturating_add(grace))
+                .await?
+            {
                 return Err(HostedError::Conflict);
             }
-            let deleted = tx.workspace_head(&mutation.scope_key, &mutation.path).await?
+            let deleted = tx
+                .workspace_head(&mutation.scope_key, &mutation.path)
+                .await?
                 .ok_or(HostedError::Unavailable)?;
             tx.commit().await?;
             Ok(head_response(&deleted))
@@ -296,7 +401,9 @@ pub(crate) fn head_response(head: &WorkspaceHead) -> Value {
         response["exists"] = json!(true);
         response["size_bytes"] = json!(object.size_bytes);
         response["sha256"] = json!(object.sha256);
-        response["content_type"] = json!(object.content_type.as_deref()
+        response["content_type"] = json!(object
+            .content_type
+            .as_deref()
             .unwrap_or("application/octet-stream"));
     }
     response
@@ -334,7 +441,8 @@ mod tests {
         for operation in ["stat", "list", "read", "delete", "complete_upload"] {
             assert!(serde_json::from_value::<WorkspaceRequest>(
                 json!({"operation":operation,"path":"notes/a.md"}),
-            ).is_err());
+            )
+            .is_err());
         }
     }
 
