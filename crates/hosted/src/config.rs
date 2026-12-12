@@ -45,6 +45,8 @@ pub struct HostedConfig {
     pub state: crate::state::StateConfig,
     #[serde(default)]
     pub events: crate::events::EventsConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::workspace_auth::WorkspaceConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,7 +226,9 @@ impl HostedConfig {
                 "storage count is outside the supported range",
             ));
         }
-        if self.grants.is_empty() || self.grants.len() > MAX_CONFIG_GRANTS {
+        if (self.grants.is_empty() && self.workspace.is_none())
+            || self.grants.len() > MAX_CONFIG_GRANTS
+        {
             return Err(HostedError::Config(
                 "grant count is outside the supported range",
             ));
@@ -272,6 +276,9 @@ impl HostedConfig {
             return Err(HostedError::Config(
                 "shared state policy references unknown storage",
             ));
+        }
+        if let Some(workspace) = &self.workspace {
+            workspace.validate(self)?;
         }
         Ok(())
     }
@@ -748,6 +755,7 @@ mod tests {
             audit: Default::default(),
             state: Default::default(),
             events: Default::default(),
+            workspace: None,
         }
     }
 
