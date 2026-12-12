@@ -3239,9 +3239,8 @@ mod tests {
                 .execute(transaction.connection().unwrap())
                 .await
                 .unwrap();
-            let mut grants = sqlx::QueryBuilder::<Sqlite>::new(
-                "INSERT INTO infimount_grants(id,payload) ",
-            );
+            let mut grants =
+                sqlx::QueryBuilder::<Sqlite>::new("INSERT INTO infimount_grants(id,payload) ");
             grants.push_values(&records, |mut row, (id, _, record, _, _)| {
                 row.push_bind(id).push_bind(Json(record));
             });
@@ -3250,9 +3249,8 @@ mod tests {
                 .execute(transaction.connection().unwrap())
                 .await
                 .unwrap();
-            let mut cursors = sqlx::QueryBuilder::<Sqlite>::new(
-                "INSERT INTO infimount_cursors(id,payload) ",
-            );
+            let mut cursors =
+                sqlx::QueryBuilder::<Sqlite>::new("INSERT INTO infimount_cursors(id,payload) ");
             cursors.push_values(&records, |mut row, (_, _, _, id, record)| {
                 row.push_bind(id).push_bind(Json(record));
             });
