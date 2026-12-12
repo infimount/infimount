@@ -3113,9 +3113,14 @@ mod tests {
                 .0
         );
         let pending = workspace_mutation("operation-collision", Some(&base.revision));
-        admit(&store, &pending.operation_id, "revisions/collision-upload", 3)
-            .await
-            .unwrap();
+        admit(
+            &store,
+            &pending.operation_id,
+            "revisions/collision-upload",
+            3,
+        )
+        .await
+        .unwrap();
         let mut transaction = store.transaction(true).await.unwrap();
         transaction
             .begin_publication(&pending.operation_id)
@@ -3143,12 +3148,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            !transaction
-                .finalize_workspace(&pending, &published, Some("text/plain"), 1120, 1220)
-                .await
-                .unwrap()
-        );
+        assert!(!transaction
+            .finalize_workspace(&pending, &published, Some("text/plain"), 1120, 1220)
+            .await
+            .unwrap());
         let mut receipt = completed_grant("revisions/collision-upload", 1120);
         receipt.data["receipt"] = serde_json::json!({"state":"conflict"});
         transaction

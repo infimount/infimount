@@ -128,6 +128,10 @@ files through the sandbox provider's file protocol and returns a
 owner scope, base file revisions and hashes. The sandbox receives bytes and
 paths, not the snapshot's authority or a service token.
 
+Use a fresh sandbox or an isolated directory dedicated to this owner scope.
+Materialization does not erase unselected files from a reused sandbox. The
+platform must prevent a different user's files from remaining in that directory.
+
 After execution, `commit(client, sandbox, snapshot, paths, deleted_paths=())`
 collects explicitly selected outputs and compares each file against its captured
 base revision. A stale output reports a conflict. Other successful independent
