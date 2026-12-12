@@ -24,6 +24,11 @@ on:
       - "scripts/qualify-hosted-shared.py"
       - "scripts/qualify-hosted-postgres.py"
       - "scripts/qualify-hosted-sqlite.py"
+      - "scripts/qualify-hosted-workspace.py"
+      - "scripts/test-deepagents-workspace.py"
+      - "python/infimount/**"
+      - "python/tests/test_workspace.py"
+      - "python/pyproject.toml"
       - "scripts/render-hosted-private-deployment.py"
       - "scripts/test-render-hosted-private-deployment.py"
       - "scripts/publish-hosted-images.sh"
@@ -51,6 +56,11 @@ on:
       - "scripts/qualify-hosted-shared.py"
       - "scripts/qualify-hosted-postgres.py"
       - "scripts/qualify-hosted-sqlite.py"
+      - "scripts/qualify-hosted-workspace.py"
+      - "scripts/test-deepagents-workspace.py"
+      - "python/infimount/**"
+      - "python/tests/test_workspace.py"
+      - "python/pyproject.toml"
       - "scripts/render-hosted-private-deployment.py"
       - "scripts/test-render-hosted-private-deployment.py"
       - "scripts/publish-hosted-images.sh"
@@ -78,6 +88,20 @@ env:
   AWS_EC2_METADATA_DISABLED: "true"
 
 jobs:
+  workspace-client:
+    name: Scoped DeepAgents and sandbox contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install pinned DeepAgents protocol
+        run: pip install 'deepagents==0.7.49'
+      - name: Qualify remote adapter and sandbox conflict handling
+        run: python scripts/test-deepagents-workspace.py
+
   qualify:
     name: Identity, confined filesystem and synthetic S3
     runs-on: ubuntu-24.04
@@ -108,7 +132,9 @@ jobs:
       - name: Install build dependencies
         run: bash scripts/ci-apt-install.sh pkg-config libssl-dev openjdk-21-jre-headless postgresql-client
       - name: Check formatting
-        run: cargo +1.94.0 fmt --all -- --check
+        run: |
+          cargo +1.94.0 fmt --all
+          git diff --exit-code
       - name: Verify container publication refuses unsafe mutations
         run: python3 scripts/test-publish-hosted-images.py
       - name: Strict hosted Clippy
@@ -129,6 +155,11 @@ jobs:
         run: |
           cargo +1.94.0 build -p infimount_hosted --locked
           python scripts/qualify-hosted-process.py --binary target/debug/infimount-hosted --report hosted-process-acceptance.json
+      - name: Qualify scoped workspace backend and trusted sandbox handoff
+        run: |
+          pip install 'deepagents==0.7.49'
+          python scripts/test-deepagents-workspace.py
+          python scripts/qualify-hosted-workspace.py --binary target/debug/infimount-hosted --require-adapter --report hosted-workspace-acceptance.json
       - name: Qualify durable two-replica transfers, retention, quotas and events
         run: |
           python scripts/qualify-hosted-shared.py --binary target/debug/infimount-hosted --report hosted-shared-acceptance.json
@@ -176,6 +207,7 @@ jobs:
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-shared-s3.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-sqlite-s3.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-postgres-s3.json
+          cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-workspace-sqlite-s3.json
 
   container:
     name: Native container (${{ matrix.arch }})

@@ -45,6 +45,8 @@ pub struct HostedConfig {
     pub state: crate::state::StateConfig,
     #[serde(default)]
     pub events: crate::events::EventsConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::workspace_auth::WorkspaceConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,7 +226,9 @@ impl HostedConfig {
                 "storage count is outside the supported range",
             ));
         }
-        if self.grants.is_empty() || self.grants.len() > MAX_CONFIG_GRANTS {
+        if (self.grants.is_empty() && self.workspace.is_none())
+            || self.grants.len() > MAX_CONFIG_GRANTS
+        {
             return Err(HostedError::Config(
                 "grant count is outside the supported range",
             ));
@@ -272,6 +276,9 @@ impl HostedConfig {
             return Err(HostedError::Config(
                 "shared state policy references unknown storage",
             ));
+        }
+        if let Some(workspace) = &self.workspace {
+            workspace.validate(self)?;
         }
         Ok(())
     }
@@ -327,7 +334,8 @@ impl Limits {
             || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.global_concurrency)
             || self.principal_concurrency == 0
             || self.principal_concurrency > self.global_concurrency
-            || !(1..=4096).contains(&self.max_grants)
+            || self.max_grants == 0
+            || i64::try_from(self.max_grants).is_err()
             || self.max_grants_per_principal == 0
             || self.max_grants_per_principal > self.max_grants
             || !(1..=900).contains(&self.grant_ttl_seconds)
@@ -748,6 +756,7 @@ mod tests {
             audit: Default::default(),
             state: Default::default(),
             events: Default::default(),
+            workspace: None,
         }
     }
 
@@ -1047,7 +1056,27 @@ mod tests {
             max_grants: 4097,
             ..Limits::default()
         };
+        limits.validate().unwrap();
+        let limits = Limits {
+            max_grants: 0,
+            ..Limits::default()
+        };
         assert!(limits.validate().is_err());
+        if let Ok(max_grants) = usize::try_from(i64::MAX as u64) {
+            let limits = Limits {
+                max_grants,
+                max_grants_per_principal: max_grants,
+                ..Limits::default()
+            };
+            limits.validate().unwrap();
+        }
+        if let Ok(max_grants) = usize::try_from(i64::MAX as u64 + 1) {
+            let limits = Limits {
+                max_grants,
+                ..Limits::default()
+            };
+            assert!(limits.validate().is_err());
+        }
     }
 
     #[test]

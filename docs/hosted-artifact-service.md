@@ -13,6 +13,11 @@ boundary are specified by [ADR 0014](adr/0014-trusted-platform-attribution.md).
 The remaining trusted-platform slice is accepted by
 [ADR 0015](adr/0015-hosted-platform-completion.md).
 
+The opt-in [agent workspace extension](hosted-agent-workspaces.md), accepted in
+[ADR 0016](adr/0016-scoped-agent-workspaces.md), adds editable files scoped by user
+and agent through a separately authorized API. This guide describes the artifact
+API, whose publication operations retain their create-only contract.
+
 The supported deployment is one Linux replica with dedicated local storage or
 S3-compatible storage. Optional [shared state](hosted-shared-state.md) adds durable
 transfers, committed quotas, retention and publish events with S3. Its local
@@ -29,7 +34,7 @@ available. These changes do not enable the separate live-provider execution pilo
 | H2, sandbox output | Exact-length/checksum signed PUT into private staging, immutable verification and create-only publication |
 | H3, attribution | Full verified service identity allowlist and immutable audit-only `acting_for` |
 | H4, service tokens | Explicit RFC 9068 or Keycloak service profile, with real controlled Keycloak qualification |
-| H5, working files | Platform/runtime-owned mutable workspace and explicit artifact publication |
+| H5, artifact profile | Platform/runtime-owned working files and explicit artifact publication. The opt-in workspace extension is specified separately by ADR 0016 |
 | H6, accounting | Atomic tenant-prefix admission and exact-version retention |
 | H7, replicas | Durable POSIX state, portable cursors and recovery tested locally across processes. Production multi-replica support is deferred pending fencing and cross-node qualification |
 | H8, private deployment | Digest-pinned renderer, CA trust, restricted NetworkPolicy and OS-isolated process qualification |
@@ -43,10 +48,11 @@ default. Operators can enable explicit capacities or prefix quotas when their
 policy requires them. Resource budgets for requests, transfers and staging
 remain active.
 
-Multiple agents, sessions and sandboxes can share published artifacts through
-one service. The platform/runtime still owns mutable workspace files, concurrent
-editing semantics and agent checkpoints. SQLite supplies embedded metadata
-durability. Neither database backend currently enables multiple service replicas.
+Multiple agents, sessions and sandboxes can share one service. The workspace
+profile adds durable editable files and revision conflict checks. The platform
+continues to own end-user and agent authorization, sandbox orchestration and
+conversation/graph checkpoints. Neither database backend currently enables
+multiple service replicas.
 
 See [SQLite state configuration](../deploy/hosted/example-sqlite-s3.json), the
 [provider contract](hosted-presigned-provider-profile.md) and the
@@ -290,13 +296,14 @@ argument validation fails before trusted attribution is available. It is not
 forwarded to a delegated issuer and never becomes a metrics label. Deployments
 must protect and retain the audit stream as identity-bearing operational data.
 
-The platform/runtime continues to own mutable working files. If later runs need
-to resume editing them, the platform must provide durable scratch storage or
-checkpoints. Publish finished outputs explicitly through create-only writes or
-verified staged uploads. The hosted service does not implement mutable Deep
-Agents workspace methods. See the [issue #266 review](proposals/platform-owned-authorization-review.md)
-for the selected boundary, and [ADR 0015](adr/0015-hosted-platform-completion.md)
-for the accepted presigned-delivery and shared-state contracts.
+In the artifact-only profile, the platform/runtime provides working-file storage
+and publishes finished outputs through create-only writes or verified staged
+uploads. Platforms that need Infimount-backed editable files can enable the
+[agent workspace profile](hosted-agent-workspaces.md) and its pinned DeepAgents
+adapter. Graph and conversation checkpoints remain separate. The original
+[issue #266 review](proposals/platform-owned-authorization-review.md) records the
+artifact boundary, and [ADR 0016](adr/0016-scoped-agent-workspaces.md) extends it
+only for the explicitly enabled workspace API.
 
 ## OAuth access-token contract
 

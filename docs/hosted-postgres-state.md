@@ -3,9 +3,10 @@
 Use `state.mode: "postgres"` to keep indexed metadata in an operated PostgreSQL
 service. New standalone installations can use [bundled SQLite](hosted-sqlite-state.md)
 without an external database. The [complete example](../deploy/hosted/example-postgres-s3.json)
-keeps the existing identity, grants, S3, retention and event contract. This is
-published artifact storage and sandbox exchange. The platform still owns mutable
-workspace files and agent checkpoints.
+keeps the existing identity, grants, S3, retention and event contract. The opt-in
+[agent workspace profile](hosted-agent-workspaces.md) adds editable workspace
+heads and tombstones over immutable S3 revisions. Agent conversation and graph
+checkpoints remain with the platform/runtime.
 
 ## Supported deployment
 
@@ -17,8 +18,9 @@ after activation, or an unfinished migration is refused. NFS, SMB and object-sto
 FUSE staging are unsupported. PostgreSQL does not make staged bytes portable or
 fence a stale provider writer. Multi-replica operation remains unsupported.
 One service can serve multiple agents, sessions and sandboxes within its
-configured resource budgets. A shared artifact namespace does not establish a
-replicated service or mutable workspace synchronization.
+configured resource budgets. Workspace edits use revision preconditions, and
+sandbox handoff uses explicit materialize/commit operations. Service replication
+and automatic filesystem synchronization are separate capabilities.
 
 Use a dedicated PostgreSQL database and application role. The role needs schema
 creation for first initialization, followed by access to the `infimount_state`
@@ -86,9 +88,10 @@ Object, receipt and outbox growth is governed by available database resources
 and any explicitly configured policy. Pending uploads reserve capacity when an
 operator has enabled a count limit. Receipt lifetime stays 24 hours, preserving
 the existing retry guarantee. Disabled events reserve no outbox slots. Active
-transfer and cursor limits remain independently bounded by the existing `limits`
-settings, with a maximum of 4,096. Request concurrency and staged-byte budgets
-continue to provide backpressure. The old 32 MiB manifest limit applies only to
+transfer and cursor admission remains bounded by the operator's `limits`
+settings. Indexed stores impose no additional 4,096-entry ceiling on those
+configured budgets. Request concurrency and staged-byte budgets continue to
+provide backpressure. The old 32 MiB manifest limit applies only to
 a filesystem import, not to PostgreSQL runtime state. These controls and the
 absence of a default history cap do not predict request or write throughput.
 

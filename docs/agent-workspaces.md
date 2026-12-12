@@ -82,3 +82,10 @@ This separation is intentional: the Agent Workspace is the bounded working area,
 - Workspace metadata and policy changes coordinate local registry files; they cannot provide a distributed transaction with a remote storage service.
 - Recovery after an interrupted remote write depends on backend behavior.
 - Workspace activity combines available local product events and MCP audit entries; it is not a complete provider-side access log.
+
+## Hosted user and agent workspaces
+
+The separately enabled hosted service provides persistent user-and-agent scoped
+working files through an authenticated API and DeepAgents adapter. See the
+[hosted workspace guide](hosted-agent-workspaces.md) for its authority,
+revision conflicts, sandbox handoff and single-process deployment contract.

@@ -6,9 +6,10 @@ No database service, SQLite package installation or runtime download is needed.
 Use the [complete SQLite example](../deploy/hosted/example-sqlite-s3.json).
 The same executable also includes the optional PostgreSQL backend.
 
-This stores artifact metadata, reservations and recovery state. Artifact bytes
-remain in the configured S3 storage. Mutable agent workspaces and checkpoints
-remain owned by the platform/runtime.
+This stores artifact metadata, reservations and recovery state. File bytes remain
+in the configured S3 storage. The opt-in [agent workspace profile](hosted-agent-workspaces.md)
+also stores editable workspace heads and tombstones. The platform/runtime keeps
+agent conversation and graph checkpoints.
 
 ## Backend selection
 
@@ -49,8 +50,9 @@ The current service remains single-replica with either database. PostgreSQL
 does not make local stage bytes available on another host or fence a stale
 provider writer. The deployment renderer retains one replica and `Recreate`.
 Many agents, sessions and sandboxes can use that one service concurrently within
-its configured resource budgets. This shares published artifacts across clients.
-SQLite does not add service replicas or a distributed mutable filesystem.
+its configured resource budgets. The opt-in [workspace profile](hosted-agent-workspaces.md)
+also persists editable paths scoped by user and agent across sessions. SQLite
+does not add service replicas or filesystem mount semantics.
 
 ## Configuration
 
@@ -75,7 +77,8 @@ declare supported throughput.
 Receipt lifetime remains 24 hours for retry safety. Pending uploads reserve any
 configured publication capacity and disabled events reserve no event capacity.
 Active transfers, cursors, request concurrency and staging bytes retain their
-separate resource budgets. Prefix quotas remain optional and charge every
+separate operator resource budgets. Indexed admission and offline migration
+impose no additional legacy entry ceiling on those configured budgets. Prefix quotas remain optional and charge every
 overlapping rule. The packaged example leaves both publication capacities and
 prefix quotas unset. Storage growth still consumes disk and database resources,
 so size and monitor the actual workload.

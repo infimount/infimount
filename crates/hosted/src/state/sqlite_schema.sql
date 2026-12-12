@@ -1,10 +1,10 @@
--- Version 1. Indexed embedded metadata. BEGIN IMMEDIATE serializes mutations,
+-- Version 2. Indexed embedded metadata. BEGIN IMMEDIATE serializes mutations,
 -- while WAL readers retain snapshots. The service lifetime lock owns local
 -- staging. Database, WAL and shared-memory sidecars stay on local Linux storage.
 
 CREATE TABLE IF NOT EXISTS infimount_metadata (
     singleton INTEGER PRIMARY KEY DEFAULT 1 CHECK (singleton = 1),
-    schema_version INTEGER NOT NULL CHECK (schema_version = 1),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 2),
     binding TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     initialized INTEGER NOT NULL,
@@ -110,3 +110,18 @@ CREATE TABLE IF NOT EXISTS infimount_quota_usage (
     objects INTEGER NOT NULL DEFAULT 0 CHECK (objects >= 0),
     PRIMARY KEY(storage_id, prefix_key)
 ) STRICT;
+
+
+-- Logical workspace heads are independent of the immutable artifact namespace.
+-- A current head pins one accounted object. Tombstones keep their CAS revision.
+CREATE TABLE IF NOT EXISTS infimount_workspace_heads (
+    head_key TEXT PRIMARY KEY,
+    payload TEXT NOT NULL CHECK (json_valid(payload) AND length(CAST(payload AS BLOB)) <= 32768),
+    scope_key TEXT GENERATED ALWAYS AS (json_extract(payload,'$.scope_key')) STORED NOT NULL,
+    path TEXT GENERATED ALWAYS AS (json_extract(payload,'$.path')) STORED NOT NULL,
+    object_key TEXT UNIQUE REFERENCES infimount_objects(object_key),
+    UNIQUE(scope_key, path),
+    CHECK ((object_key IS NULL) = (json_type(payload,'$.object') = 'null'))
+) STRICT;
+CREATE INDEX IF NOT EXISTS workspace_live_paths ON infimount_workspace_heads(scope_key, path)
+    WHERE object_key IS NOT NULL;

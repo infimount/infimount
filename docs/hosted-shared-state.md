@@ -4,8 +4,10 @@
 The [complete SQLite S3 configuration](../deploy/hosted/example-sqlite-s3.json) combines
 one trusted platform identity, run-artifact retention and publish events.
 Tenant-prefix quotas can be added explicitly. Proxy delivery remains the default.
-This is artifact publication
-and coordination, not the platform's mutable agent workspace.
+This guide covers artifact publication and coordination. The separate
+[agent workspace profile](hosted-agent-workspaces.md) uses indexed SQLite or
+PostgreSQL for editable files. The legacy JSON backend does not support that
+workspace profile.
 
 ## Backend choice
 
@@ -239,8 +241,8 @@ on managed run prefixes, with volume comfortably below both the daily receipt
 limit and the total object limit. There is no hosted administrative delete or
 outbox-management API. Do not delete S3 objects or edit the manifest to evade a
 limit. Preserve the state and follow coordinated operator recovery when needed.
-Use SQLite or PostgreSQL to remove these fixed publication-history and
-retained-object count ceilings while retaining indexed metadata operations.
+Use SQLite or PostgreSQL to remove these fixed history and active-entry ceilings
+while retaining indexed metadata operations and configured resource budgets.
 Dynamic policy changes and administration APIs remain separate work.
 
 ## Filesystem cost at growing state sizes

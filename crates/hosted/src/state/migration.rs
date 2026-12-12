@@ -4,7 +4,7 @@
 //! complete digest is bound to the local migration marker before importing.
 use std::io::{BufRead, BufReader, BufWriter};
 
-use super::postgres_local::{lock_stages, read_private};
+use super::postgres_local::{lock_indexed_stages, read_private};
 use super::record_validation::Record;
 use super::sqlite::{SnapshotKind, SqliteStore, SqliteTransaction};
 use super::*;
@@ -27,7 +27,7 @@ pub(super) struct SnapshotHeader {
 impl SnapshotHeader {
     fn validate(&self, binding: &str, fingerprint: &str) -> Result<()> {
         validate_id(&self.binding)?;
-        if self.schema_version != 1
+        if !matches!(self.schema_version, 1 | 2)
             || self.binding != binding
             || self.fingerprint != fingerprint
             || !valid_hash(&self.fingerprint)
@@ -71,6 +71,10 @@ pub(super) enum SnapshotRecord {
         id: String,
         payload: OutboxEvent,
     },
+    WorkspaceHead {
+        id: String,
+        payload: WorkspaceHead,
+    },
 }
 
 impl SnapshotRecord {
@@ -107,8 +111,15 @@ impl SnapshotRecord {
                 }
                 (5, id)
             }
+            Self::WorkspaceHead { id, payload } => {
+                payload.validate_record()?;
+                if id != &super::workspace::head_key(&payload.scope_key, &payload.path) {
+                    return Err(HostedError::Unavailable);
+                }
+                (6, id)
+            }
         };
-        if kind == 2 {
+        if kind == 2 || kind == 6 {
             if !valid_hash(id) {
                 return Err(HostedError::Unavailable);
             }
@@ -176,6 +187,11 @@ impl SnapshotReader {
         self.digest.update(&line);
         let record: SnapshotRecord =
             serde_json::from_slice(&line).map_err(|_| HostedError::Unavailable)?;
+        if self.header.schema_version == 1
+            && matches!(&record, SnapshotRecord::WorkspaceHead { .. })
+        {
+            return Err(HostedError::Unavailable);
+        }
         let (kind, id) = record.ordered_key()?;
         if self
             .last
@@ -247,7 +263,7 @@ pub(super) async fn export_sqlite(
         ));
     }
     let header = SnapshotHeader {
-        schema_version: 1,
+        schema_version: 2,
         binding: binding.into(),
         fingerprint: fingerprint.into(),
         initialized: metadata.initialized,
@@ -255,8 +271,9 @@ pub(super) async fn export_sqlite(
     };
     header.validate(binding, fingerprint)?;
 
-    // Reservations are independently bounded at 4,096. Do this before creating
-    // an immutable export so an unfinished worker cannot strand the source.
+    // Lock accepted stages before creating an immutable export so an unfinished
+    // worker cannot strand the source. Indexed state follows operator budgets,
+    // independent of the legacy JSON snapshot's reservation count ceiling.
     let mut stages_document = StateDocument::default();
     let mut after = None;
     loop {
@@ -272,12 +289,9 @@ pub(super) async fn export_sqlite(
             reservation.validate_record()?;
             after = Some(id.clone());
             stages_document.reservations.insert(id, reservation);
-            if stages_document.reservations.len() > MAX_TRANSIENT {
-                return Err(HostedError::Limit);
-            }
         }
     }
-    let stages = lock_stages(state, &stages_document)?;
+    let stages = lock_indexed_stages(state, &stages_document)?;
     let temporary = state
         .root()
         .join(format!("sqlite-export-{}.tmp", Uuid::new_v4()));
@@ -294,6 +308,7 @@ pub(super) async fn export_sqlite(
             SnapshotKind::Receipts,
             SnapshotKind::Cursors,
             SnapshotKind::Events,
+            SnapshotKind::WorkspaceHeads,
         ] {
             let mut after = None;
             loop {
@@ -397,6 +412,10 @@ async fn export_record(
             id,
             payload: serde_json::from_value(value).map_err(|_| HostedError::Unavailable)?,
         },
+        SnapshotKind::WorkspaceHeads => SnapshotRecord::WorkspaceHead {
+            id,
+            payload: serde_json::from_value(value).map_err(|_| HostedError::Unavailable)?,
+        },
     })
 }
 
@@ -416,12 +435,9 @@ pub(super) fn lock_export_stages(
     while let Some(record) = reader.next()? {
         if let SnapshotRecord::Reservation { id, payload } = record {
             document.reservations.insert(id, payload);
-            if document.reservations.len() > MAX_TRANSIENT {
-                return Err(HostedError::Limit);
-            }
         }
     }
-    lock_stages(state, &document)
+    lock_indexed_stages(state, &document)
 }
 
 // Marker writes are shared by both local engines. SQLite data and WAL files
@@ -477,6 +493,13 @@ mod tests {
     use super::*;
 
     fn source(records: &[SnapshotRecord]) -> (tempfile::NamedTempFile, String, String, String) {
+        source_version(records, 1)
+    }
+
+    fn source_version(
+        records: &[SnapshotRecord],
+        schema_version: u32,
+    ) -> (tempfile::NamedTempFile, String, String, String) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let binding = Uuid::new_v4().to_string();
         let fingerprint = "a".repeat(64);
@@ -487,7 +510,7 @@ mod tests {
             &mut digest,
             &SnapshotRecord::Header {
                 header: SnapshotHeader {
-                    schema_version: 1,
+                    schema_version,
                     binding: binding.clone(),
                     fingerprint: fingerprint.clone(),
                     initialized: true,
@@ -526,6 +549,49 @@ mod tests {
                 delete_pending: false,
             },
         }
+    }
+
+    #[test]
+    fn migration_v2_preserves_workspace_tombstones_and_rejects_v1_downgrade() {
+        let mutation = WorkspaceMutation {
+            scope_key: "a".repeat(64),
+            path: "notes.txt".into(),
+            expected_revision: Some(Uuid::new_v4().to_string()),
+            revision: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+        };
+        let head = WorkspaceHead {
+            scope_key: mutation.scope_key,
+            path: mutation.path,
+            revision: mutation.revision,
+            operation_id: mutation.operation_id,
+            previous_revision: mutation.expected_revision,
+            object: None,
+            updated_at: 100,
+        };
+        let record = SnapshotRecord::WorkspaceHead {
+            id: super::super::workspace::head_key(&head.scope_key, &head.path),
+            payload: head.clone(),
+        };
+        let (file, binding, fingerprint, hash) = source_version(&[record], 2);
+        let mut reader = SnapshotReader::open(file.path(), &hash, &binding, &fingerprint).unwrap();
+        let Some(SnapshotRecord::WorkspaceHead { payload, .. }) = reader.next().unwrap() else {
+            panic!("the workspace tombstone must survive the migration stream");
+        };
+        assert_eq!(payload, head);
+        assert!(reader.next().unwrap().is_none());
+
+        let record = SnapshotRecord::WorkspaceHead {
+            id: super::super::workspace::head_key(&head.scope_key, &head.path),
+            payload: head,
+        };
+        let (file, binding, fingerprint, hash) = source_version(&[record], 1);
+        assert!(
+            SnapshotReader::open(file.path(), &hash, &binding, &fingerprint)
+                .unwrap()
+                .verify()
+                .is_err()
+        );
     }
 
     #[test]

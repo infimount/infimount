@@ -434,13 +434,30 @@ pub(super) fn validate_source(document: &StateDocument, config: &HostedConfig) -
 }
 
 pub(super) fn lock_stages(state: &SharedState, document: &StateDocument) -> Result<Vec<File>> {
+    lock_stages_with_limit(state, document, Some(MAX_TRANSIENT * 2))
+}
+
+/// SQL migration preserves all admitted stages. Its bounded metadata pages do
+/// not impose the legacy JSON document's cumulative transfer count ceiling.
+pub(super) fn lock_indexed_stages(
+    state: &SharedState,
+    document: &StateDocument,
+) -> Result<Vec<File>> {
+    lock_stages_with_limit(state, document, None)
+}
+
+fn lock_stages_with_limit(
+    state: &SharedState,
+    document: &StateDocument,
+    max_stages: Option<usize>,
+) -> Result<Vec<File>> {
     let mut locked = Vec::new();
     let mut found = std::collections::BTreeSet::new();
     for entry in
         std::fs::read_dir(state.root().join("staging")).map_err(|_| HostedError::Unavailable)?
     {
         let entry = entry.map_err(|_| HostedError::Unavailable)?;
-        if locked.len() >= MAX_TRANSIENT * 2 {
+        if max_stages.is_some_and(|limit| locked.len() >= limit) {
             return Err(HostedError::Limit);
         }
         let id = entry

@@ -402,6 +402,51 @@ impl TransferManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_workspace_upload(
+        &self,
+        principal: &Principal,
+        scope: &crate::workspace_auth::WorkspaceScope,
+        path: &str,
+        expected_revision: Option<&str>,
+        operation_id: &str,
+        size: u64,
+        sha256: &str,
+        content_type: Option<&str>,
+    ) -> Result<Value> {
+        let (_, expires_at) = self.expiry(principal, None)?;
+        self.inner
+            .shared
+            .as_ref()
+            .ok_or(HostedError::Unsupported)?
+            .create_workspace_upload(
+                AuditContext::new(principal, None),
+                scope,
+                path,
+                expected_revision,
+                operation_id,
+                size,
+                sha256,
+                content_type,
+                expires_at,
+            )
+            .await
+    }
+
+    pub(crate) async fn ensure_workspace_scope(
+        &self,
+        principal: &Principal,
+        scope: &crate::workspace_auth::WorkspaceScope,
+        id: &str,
+    ) -> Result<()> {
+        self.inner
+            .shared
+            .as_ref()
+            .ok_or(HostedError::Unsupported)?
+            .ensure_workspace_scope(principal, scope, id)
+            .await
+    }
+
     pub async fn create_upload(
         &self,
         principal: &Principal,
@@ -1406,6 +1451,7 @@ mod tests {
             audit: Default::default(),
             state: Default::default(),
             events: Default::default(),
+            workspace: None,
         });
         let storage = Arc::new(StoragePlane::new(config).unwrap());
         let manager = TransferManager::new(storage.clone());
