@@ -828,7 +828,7 @@ async fn workspace(
             } else {
                 HostedError::InvalidRequest
             };
-            crate::audit::AuditContext::new(&principal, None).record(
+            crate::audit::Context::new(&principal, None).record(
                 "workspace_request",
                 Err(error),
                 None,
