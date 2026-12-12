@@ -6,9 +6,10 @@ No database service, SQLite package installation or runtime download is needed.
 Use the [complete SQLite example](../deploy/hosted/example-sqlite-s3.json).
 The same executable also includes the optional PostgreSQL backend.
 
-This stores artifact metadata, reservations and recovery state. Artifact bytes
-remain in the configured S3 storage. Mutable agent workspaces and checkpoints
-remain owned by the platform/runtime.
+This stores artifact metadata, reservations and recovery state. File bytes remain
+in the configured S3 storage. The opt-in [agent workspace profile](hosted-agent-workspaces.md)
+also stores editable workspace heads and tombstones. The platform/runtime keeps
+agent conversation and graph checkpoints.
 
 ## Backend selection
 
