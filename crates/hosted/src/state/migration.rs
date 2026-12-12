@@ -4,7 +4,7 @@
 //! complete digest is bound to the local migration marker before importing.
 use std::io::{BufRead, BufReader, BufWriter};
 
-use super::postgres_local::{lock_stages, read_private};
+use super::postgres_local::{lock_indexed_stages, read_private};
 use super::record_validation::Record;
 use super::sqlite::{SnapshotKind, SqliteStore, SqliteTransaction};
 use super::*;
@@ -271,8 +271,9 @@ pub(super) async fn export_sqlite(
     };
     header.validate(binding, fingerprint)?;
 
-    // Reservations are independently bounded at 4,096. Do this before creating
-    // an immutable export so an unfinished worker cannot strand the source.
+    // Lock accepted stages before creating an immutable export so an unfinished
+    // worker cannot strand the source. Indexed state follows operator budgets,
+    // independent of the legacy JSON snapshot's reservation count ceiling.
     let mut stages_document = StateDocument::default();
     let mut after = None;
     loop {
@@ -288,12 +289,9 @@ pub(super) async fn export_sqlite(
             reservation.validate_record()?;
             after = Some(id.clone());
             stages_document.reservations.insert(id, reservation);
-            if stages_document.reservations.len() > MAX_TRANSIENT {
-                return Err(HostedError::Limit);
-            }
         }
     }
-    let stages = lock_stages(state, &stages_document)?;
+    let stages = lock_indexed_stages(state, &stages_document)?;
     let temporary = state
         .root()
         .join(format!("sqlite-export-{}.tmp", Uuid::new_v4()));
@@ -437,12 +435,9 @@ pub(super) fn lock_export_stages(
     while let Some(record) = reader.next()? {
         if let SnapshotRecord::Reservation { id, payload } = record {
             document.reservations.insert(id, payload);
-            if document.reservations.len() > MAX_TRANSIENT {
-                return Err(HostedError::Limit);
-            }
         }
     }
-    lock_stages(state, &document)
+    lock_indexed_stages(state, &document)
 }
 
 // Marker writes are shared by both local engines. SQLite data and WAL files

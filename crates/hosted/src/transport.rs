@@ -12,6 +12,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, HOST, ORIGIN, RANGE,
@@ -817,8 +818,25 @@ async fn workspace(
     State(state): State<HttpState>,
     Extension(principal): Extension<Principal>,
     Extension(lifetime): Extension<Arc<RequestLifetime>>,
-    Json(request): Json<crate::workspace::WorkspaceRequest>,
+    payload: std::result::Result<Json<crate::workspace::WorkspaceRequest>, JsonRejection>,
 ) -> Response {
+    let Json(request) = match payload {
+        Ok(request) => request,
+        Err(rejection) => {
+            let error = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                HostedError::Limit
+            } else {
+                HostedError::InvalidRequest
+            };
+            crate::audit::AuditContext::new(&principal, None).record(
+                "workspace_request",
+                Err(error),
+                None,
+                0,
+            );
+            return error.into_response();
+        }
+    };
     match lifetime
         .run(crate::workspace::handle(
             &state.storage,

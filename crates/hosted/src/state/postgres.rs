@@ -21,7 +21,7 @@ use super::{
     can_admit_count, object_key, pattern_matches, valid_hash, validate_id, within, CommittedObject,
     CursorKey, CursorRecord, GrantRecord, ObjectReference, OutboxEvent, PublicationReceipt,
     PublishEvent, ReservationKind, ReservationPhase, ReservationRecord, StateConfig, StateDocument,
-    MAX_TRANSIENT, RECEIPT_SECONDS, TERMINAL_EVENT_SECONDS,
+    RECEIPT_SECONDS, TERMINAL_EVENT_SECONDS,
 };
 use super::{WorkspaceHead, WorkspaceMutation, WorkspaceObjectRef};
 use crate::config::Limits;
@@ -976,9 +976,9 @@ impl PgTransaction {
             },
             1,
         )?;
-        if active > MAX_TRANSIENT as i64 {
-            return Err(HostedError::Limit);
-        }
+        // Admission budgets are checked by reserve before a new live grant.
+        // Updates and imports preserve already accepted state without a legacy
+        // JSON snapshot count ceiling.
         insert_record(self.connection()?, "INSERT INTO infimount_state.grants(id,payload) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET payload=EXCLUDED.payload", id, &record).await?;
         self.usage.active_grants = active;
         self.usage.completed_grants = completed;
@@ -1064,7 +1064,8 @@ impl PgTransaction {
         }
         if record.phase != ReservationPhase::Reserved
             || record.size_bytes > limits.transfer_bytes as u64
-            || self.usage.reservations >= limits.max_grants.min(MAX_TRANSIENT) as i64
+            || self.usage.reservations
+                >= i64::try_from(limits.max_grants).map_err(|_| HostedError::Limit)?
         {
             return Err(HostedError::Limit);
         }
@@ -1090,7 +1091,8 @@ impl PgTransaction {
             ),
             None => (0, 0),
         };
-        if principal_count >= limits.max_grants_per_principal as i64
+        if principal_count
+            >= i64::try_from(limits.max_grants_per_principal).map_err(|_| HostedError::Limit)?
             || principal_bytes
                 .checked_add(size)
                 .and_then(|bytes| bytes.checked_mul(2))
@@ -1539,7 +1541,8 @@ impl PgTransaction {
         validate_id(id)?;
         cursor.validate_record()?;
         if cursor.expires_at <= now
-            || self.usage.cursors >= limits.max_grants.min(MAX_TRANSIENT) as i64
+            || self.usage.cursors
+                >= i64::try_from(limits.max_grants).map_err(|_| HostedError::Limit)?
         {
             return Err(HostedError::Limit);
         }
@@ -1550,7 +1553,9 @@ impl PgTransaction {
         .fetch_optional(self.connection()?)
         .await
         .map_err(db_error)?;
-        if owned.unwrap_or(0) >= limits.max_grants_per_principal as i64 {
+        if owned.unwrap_or(0)
+            >= i64::try_from(limits.max_grants_per_principal).map_err(|_| HostedError::Limit)?
+        {
             return Err(HostedError::Limit);
         }
         insert_record(
@@ -1954,9 +1959,6 @@ fn validate_usage(usage: &Usage, emit_events: bool) -> Result<()> {
             .checked_add(usage.pending_uploads)
             .is_none()
         || (emit_events && usage.events.checked_add(usage.pending_uploads).is_none())
-        || usage.cursors > MAX_TRANSIENT as i64
-        || usage.reservations > MAX_TRANSIENT as i64
-        || usage.active_grants > MAX_TRANSIENT as i64
     {
         return Err(HostedError::Limit);
     }
@@ -2635,6 +2637,8 @@ mod tests {
         reset_schema(&connection).await;
         verify_workspace_snapshot_import(config.clone(), &binding).await;
         reset_schema(&connection).await;
+        verify_configured_transient_limits(config.clone(), &binding).await;
+        reset_schema(&connection).await;
     }
 
     fn workspace_mutation(path: &str, expected_revision: Option<&str>) -> WorkspaceMutation {
@@ -3223,6 +3227,242 @@ mod tests {
         );
         assert_eq!(transaction.usage.objects, 1);
         assert_eq!(transaction.metadata.cursor_key.as_bytes(), &expected_key);
+        transaction.commit().await.unwrap();
+        store.pool.close().await;
+    }
+
+    async fn seed_transient_rows(store: &PgStore, count: usize) {
+        let mut transaction = store.transaction(true).await.unwrap();
+        for start in (0..count).step_by(256) {
+            let records = (start..(start + 256).min(count))
+                .map(|index| {
+                    let id = Uuid::from_u128(index as u128 + 1).to_string();
+                    let path = format!("transient/{index}");
+                    let mut reservation = reservation(&path, 1);
+                    reservation.kind = ReservationKind::Download;
+                    let mut grant = grant(&path);
+                    grant.kind = "download".into();
+                    let cursor_id = Uuid::from_u128(index as u128 + 10_000).to_string();
+                    let cursor = transient_cursor(OWNER);
+                    (id, reservation, grant, cursor_id, cursor)
+                })
+                .collect::<Vec<_>>();
+            let mut reservations = sqlx::QueryBuilder::<Postgres>::new(
+                "INSERT INTO infimount_state.reservations(id,payload) ",
+            );
+            reservations.push_values(&records, |mut row, (id, record, _, _, _)| {
+                row.push_bind(id).push_bind(Json(record));
+            });
+            reservations
+                .build()
+                .execute(transaction.connection().unwrap())
+                .await
+                .unwrap();
+            let mut grants = sqlx::QueryBuilder::<Postgres>::new(
+                "INSERT INTO infimount_state.grants(id,payload) ",
+            );
+            grants.push_values(&records, |mut row, (id, _, record, _, _)| {
+                row.push_bind(id).push_bind(Json(record));
+            });
+            grants
+                .build()
+                .execute(transaction.connection().unwrap())
+                .await
+                .unwrap();
+            let mut cursors = sqlx::QueryBuilder::<Postgres>::new(
+                "INSERT INTO infimount_state.cursors(id,payload) ",
+            );
+            cursors.push_values(&records, |mut row, (_, _, _, id, record)| {
+                row.push_bind(id).push_bind(Json(record));
+            });
+            cursors
+                .build()
+                .execute(transaction.connection().unwrap())
+                .await
+                .unwrap();
+        }
+        let count = i64::try_from(count).unwrap();
+        sqlx::query("INSERT INTO infimount_state.principal_usage(owner,reservation_count,reserved_bytes,cursor_count) VALUES($1,$2,$2,$2)")
+            .bind(OWNER)
+            .bind(count)
+            .execute(transaction.connection().unwrap())
+            .await
+            .unwrap();
+        transaction.usage.reservations = count;
+        transaction.usage.reserved_bytes = count;
+        transaction.usage.active_grants = count;
+        transaction.usage.cursors = count;
+        transaction.commit().await.unwrap();
+    }
+
+    fn transient_cursor(owner: &str) -> CursorRecord {
+        CursorRecord {
+            owner: owner.into(),
+            canonical: "/Artifacts/transient".into(),
+            revision: 1,
+            expires_at: 1000,
+            backend: None,
+            offset: 0,
+        }
+    }
+
+    async fn admit_transient_download(
+        store: &PgStore,
+        id: &str,
+        owner: &str,
+        limits: &Limits,
+    ) -> Result<()> {
+        let mut transaction = store.transaction(true).await?;
+        let mut reservation = reservation("transient/extra", 1);
+        reservation.owner = owner.into();
+        reservation.kind = ReservationKind::Download;
+        let mut grant = grant("transient/extra");
+        grant.owner = owner.into();
+        grant.kind = "download".into();
+        transaction.reserve(id, reservation, limits).await?;
+        transaction.put_grant(id, grant).await?;
+        transaction.commit().await
+    }
+
+    async fn verify_configured_transient_limits(mut config: StateConfig, binding: &str) {
+        match &mut config {
+            StateConfig::Sqlite {
+                quotas,
+                retention,
+                capacities,
+                ..
+            }
+            | StateConfig::Postgres {
+                quotas,
+                retention,
+                capacities,
+                ..
+            } => {
+                quotas.clear();
+                retention.clear();
+                *capacities = crate::state::StateCapacities::default();
+            }
+            _ => unreachable!(),
+        }
+        let limits = Limits {
+            max_grants: 4098,
+            max_grants_per_principal: 4097,
+            ..Limits::default()
+        };
+        limits.validate().unwrap();
+        let store = PgStore::connect(&config, binding, true, false)
+            .await
+            .unwrap();
+        initialize(&store).await;
+        // A small bulk fixture exercises the former boundary without thousands
+        // of network calls, stage files, or separately committed transactions.
+        seed_transient_rows(&store, 4096).await;
+
+        let admitted = Uuid::new_v4().to_string();
+        admit_transient_download(&store, &admitted, OWNER, &limits)
+            .await
+            .unwrap();
+        assert_eq!(
+            admit_transient_download(&store, &Uuid::new_v4().to_string(), OWNER, &limits).await,
+            Err(HostedError::Limit),
+            "the configured per-principal reservation budget still applies"
+        );
+        admit_transient_download(&store, &Uuid::new_v4().to_string(), DIGEST, &limits)
+            .await
+            .unwrap();
+        assert_eq!(
+            admit_transient_download(&store, &Uuid::new_v4().to_string(), DIGEST, &limits).await,
+            Err(HostedError::Limit),
+            "the configured global reservation budget still applies"
+        );
+
+        let cursor_id = Uuid::new_v4().to_string();
+        let mut transaction = store.transaction(true).await.unwrap();
+        transaction
+            .insert_cursor(&cursor_id, transient_cursor(OWNER), &limits, 100)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        let mut transaction = store.transaction(true).await.unwrap();
+        assert_eq!(
+            transaction
+                .insert_cursor(
+                    &Uuid::new_v4().to_string(),
+                    transient_cursor(OWNER),
+                    &limits,
+                    100,
+                )
+                .await,
+            Err(HostedError::Limit),
+            "the configured per-principal cursor budget still applies"
+        );
+        drop(transaction);
+        let mut transaction = store.transaction(true).await.unwrap();
+        transaction
+            .insert_cursor(
+                &Uuid::new_v4().to_string(),
+                transient_cursor(DIGEST),
+                &limits,
+                100,
+            )
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        let mut transaction = store.transaction(true).await.unwrap();
+        assert_eq!(
+            transaction
+                .insert_cursor(
+                    &Uuid::new_v4().to_string(),
+                    transient_cursor(DIGEST),
+                    &limits,
+                    100,
+                )
+                .await,
+            Err(HostedError::Limit),
+            "the configured global cursor budget still applies"
+        );
+        drop(transaction);
+        store.pool.close().await;
+
+        let store = PgStore::connect(&config, binding, false, false)
+            .await
+            .unwrap();
+        let mut transaction = store.transaction(true).await.unwrap();
+        assert_eq!(transaction.usage.reservations, 4098);
+        assert_eq!(transaction.usage.active_grants, 4098);
+        assert_eq!(transaction.usage.cursors, 4098);
+        assert!(transaction.grant(&admitted).await.unwrap().is_some());
+        transaction.release_reservation(&admitted).await.unwrap();
+        transaction
+            .claim_cursor(&cursor_id, OWNER, "/Artifacts/transient", 1, 100)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        // Lower budgets affect only new admission. Existing state remains
+        // readable and reclaimable, and releasing capacity permits new work.
+        let lowered = Limits {
+            max_grants: 1,
+            max_grants_per_principal: 1,
+            ..Limits::default()
+        };
+        assert_eq!(
+            admit_transient_download(&store, &Uuid::new_v4().to_string(), OWNER, &lowered).await,
+            Err(HostedError::Limit)
+        );
+        admit_transient_download(&store, &Uuid::new_v4().to_string(), OWNER, &limits)
+            .await
+            .unwrap();
+        let mut transaction = store.transaction(true).await.unwrap();
+        transaction
+            .insert_cursor(
+                &Uuid::new_v4().to_string(),
+                transient_cursor(OWNER),
+                &limits,
+                100,
+            )
+            .await
+            .unwrap();
         transaction.commit().await.unwrap();
         store.pool.close().await;
     }

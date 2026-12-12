@@ -86,9 +86,10 @@ Object, receipt and outbox growth is governed by available database resources
 and any explicitly configured policy. Pending uploads reserve capacity when an
 operator has enabled a count limit. Receipt lifetime stays 24 hours, preserving
 the existing retry guarantee. Disabled events reserve no outbox slots. Active
-transfer and cursor limits remain independently bounded by the existing `limits`
-settings, with a maximum of 4,096. Request concurrency and staged-byte budgets
-continue to provide backpressure. The old 32 MiB manifest limit applies only to
+transfer and cursor admission remains bounded by the operator's `limits`
+settings. Indexed stores impose no additional 4,096-entry ceiling on those
+configured budgets. Request concurrency and staged-byte budgets continue to
+provide backpressure. The old 32 MiB manifest limit applies only to
 a filesystem import, not to PostgreSQL runtime state. These controls and the
 absence of a default history cap do not predict request or write throughput.
 
