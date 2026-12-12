@@ -82,26 +82,30 @@ pub enum StateConfig {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Optional admission controls for indexed publication history. Omitted or null
+/// values impose no product capacity ceiling. Explicit values only constrain
+/// new reservations, so changing them cannot strand already accepted work.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct StateCapacities {
-    pub max_objects: u64,
-    pub max_receipts: u64,
-    pub max_events: u64,
+    pub max_objects: Option<u64>,
+    pub max_receipts: Option<u64>,
+    pub max_events: Option<u64>,
 }
 
 /// Preserve the original PostgreSQL configuration API while sharing capacities
-/// with the embedded backend. Serialized configuration is unchanged.
+/// with the embedded backend. Existing numeric configuration remains valid.
 pub type PostgresCapacities = StateCapacities;
 
-impl Default for StateCapacities {
-    fn default() -> Self {
-        Self {
-            max_objects: 1_000_000,
-            max_receipts: 100_000,
-            max_events: 100_000,
-        }
-    }
+/// Keep representation overflow separate from optional operational admission.
+/// Pending publications reserve their future records before any provider write.
+fn can_admit_count(used: i64, pending: i64, maximum: Option<u64>) -> bool {
+    used >= 0
+        && pending >= 0
+        && used
+            .checked_add(pending)
+            .and_then(|count| count.checked_add(1))
+            .is_some_and(|count| maximum.is_none_or(|maximum| count as u64 <= maximum))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,7 +184,8 @@ impl StateConfig {
                 capacities.max_events,
             ]
             .into_iter()
-            .any(|value| !(1..=10_000_000).contains(&value))
+            .flatten()
+            .any(|value| value == 0 || value > i64::MAX as u64)
                 || quotas.iter().any(|quota| {
                     quota.max_bytes > i64::MAX as u64 || quota.max_objects > i64::MAX as u64
                 })
@@ -1275,6 +1280,65 @@ fn set_private_directory(path: &Path) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn set_private_directory(_: &Path) -> Result<()> {
     Err(HostedError::Unsupported)
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_capacities_are_optional_without_an_artificial_numeric_ceiling() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config: StateConfig = serde_json::from_value(serde_json::json!({
+            "mode": "sqlite", "root": root.path()
+        }))
+        .unwrap();
+        assert_eq!(config.capacities(), Some(&StateCapacities::default()));
+        assert_eq!(config.capacities().unwrap().max_objects, None);
+        config.validate().unwrap();
+
+        if let StateConfig::Sqlite { capacities, .. } = &mut config {
+            capacities.max_objects = Some(i64::MAX as u64);
+            capacities.max_receipts = Some(10_000_001);
+            capacities.max_events = Some(1);
+        }
+        config.validate().unwrap();
+        for invalid in [0, i64::MAX as u64 + 1] {
+            if let StateConfig::Sqlite { capacities, .. } = &mut config {
+                capacities.max_objects = Some(invalid);
+            }
+            assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn numeric_capacity_configuration_remains_explicit_and_null_means_uncapped() {
+        let value = serde_json::json!({
+            "max_objects": 10, "max_receipts": 20, "max_events": 30
+        });
+        let capacities: StateCapacities = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(capacities.max_objects, Some(10));
+        assert_eq!(serde_json::to_value(capacities).unwrap(), value);
+        let capacities: StateCapacities = serde_json::from_value(serde_json::json!({
+            "max_objects": null, "max_receipts": 20
+        }))
+        .unwrap();
+        assert_eq!(capacities.max_objects, None);
+        assert_eq!(capacities.max_receipts, Some(20));
+        assert_eq!(capacities.max_events, None);
+    }
+
+    #[test]
+    fn uncapped_history_still_rejects_counter_overflow() {
+        assert!(can_admit_count(1_000_001, 4_096, None));
+        assert!(can_admit_count(100_001, 4_096, None));
+        assert!(can_admit_count(8, 1, Some(10)));
+        assert!(!can_admit_count(8, 2, Some(10)));
+        assert!(!can_admit_count(i64::MAX, 0, None));
+        assert!(!can_admit_count(i64::MAX - 1, 1, None));
+        assert!(!can_admit_count(-1, 0, None));
+        assert!(!can_admit_count(0, -1, None));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

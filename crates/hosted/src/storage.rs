@@ -221,12 +221,29 @@ fn matches_principal(grant: &Grant, principal: &Principal) -> bool {
             .is_none_or(|client| client == &principal.client_id)
 }
 
-/// Policy authority is stable across secret rotation and local mount paths.
-/// The legacy hashes remain byte-for-byte compatible with filesystem state.
+/// Admission capacities do not change the authority of existing records.
+/// Preserve the historical hashes so an upgrade cannot strand an existing store.
 pub(crate) fn state_fingerprints(
     config: &HostedConfig,
     include_backend: bool,
 ) -> Result<(String, String)> {
+    let (current, legacy, _) = policy_fingerprints(config, include_backend)?;
+    Ok((current, legacy))
+}
+
+pub(crate) fn accepted_state_fingerprint(
+    config: &HostedConfig,
+    include_backend: bool,
+    saved: &str,
+) -> Result<bool> {
+    let (current, legacy, with_capacities) = policy_fingerprints(config, include_backend)?;
+    Ok(saved == current || saved == legacy || saved == with_capacities)
+}
+
+fn policy_fingerprints(
+    config: &HostedConfig,
+    include_backend: bool,
+) -> Result<(String, String, String)> {
     use sha2::{Digest, Sha256};
     let mut policy = json!({"public_url":config.public_url,"auth":config.auth,
         "storages":config.storages.iter().map(|s| &s.record).collect::<Vec<_>>(),
@@ -235,11 +252,14 @@ pub(crate) fn state_fingerprints(
         "delivery":config.delivery,"events":config.events});
     if include_backend {
         if let Some(capacities) = config.state.capacities() {
-            // Keep the original key for fingerprint compatibility. Both indexed
-            // backends enforce the same policy, so switching engines does not
-            // silently reinterpret reservations or require a new policy hash.
-            policy["postgres_capacities"] =
-                serde_json::to_value(capacities).map_err(|_| HostedError::Internal)?;
+            // Before optional admission caps, omitted fields had these defaults.
+            // Reconstruct only that exact policy. An old custom configuration
+            // must first upgrade with its original explicit capacities.
+            policy["postgres_capacities"] = json!({
+                "max_objects": capacities.max_objects.unwrap_or(1_000_000),
+                "max_receipts": capacities.max_receipts.unwrap_or(100_000),
+                "max_events": capacities.max_events.unwrap_or(100_000),
+            });
         }
     }
     let legacy = format!(
@@ -250,11 +270,19 @@ pub(crate) fn state_fingerprints(
         .as_object_mut()
         .ok_or(HostedError::Internal)?
         .remove("audit");
+    let with_capacities = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&policy).map_err(|_| HostedError::Internal)?)
+    );
+    policy
+        .as_object_mut()
+        .ok_or(HostedError::Internal)?
+        .remove("postgres_capacities");
     let current = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&policy).map_err(|_| HostedError::Internal)?)
     );
-    Ok((current, legacy))
+    Ok((current, legacy, with_capacities))
 }
 
 impl StoragePlane {
@@ -346,7 +374,7 @@ impl StoragePlane {
         let Some(shared) = &self.shared else {
             return Ok(());
         };
-        let (fingerprint, legacy_fingerprint) = state_fingerprints(&self.config, true)?;
+        let (fingerprint, _) = state_fingerprints(&self.config, true)?;
         let mut transaction = Some(shared.transaction().await?);
         let metadata = transaction
             .as_mut()
@@ -356,9 +384,9 @@ impl StoragePlane {
         let cursor_key = *metadata.cursor_key.as_bytes();
         if metadata.initialized {
             if metadata.fingerprint != fingerprint {
-                // Upgrade only with the exact old configuration. Attribution is
-                // audit-only, but its old hash cannot prove which field changed.
-                if metadata.fingerprint != legacy_fingerprint {
+                // Reconstruct the old configuration rather than accepting an
+                // arbitrary policy change while upgrading audit/admission data.
+                if !accepted_state_fingerprint(&self.config, true, &metadata.fingerprint)? {
                     return Err(HostedError::Config(
                         "persisted state policy differs from configuration",
                     ));
@@ -1597,6 +1625,153 @@ pub(crate) fn map_core(error: CoreError) -> HostedError {
 #[cfg(test)]
 mod presign_tests {
     use super::*;
+
+    fn original_indexed_policy(config: &HostedConfig, capacities: Value, audit: bool) -> String {
+        use sha2::{Digest, Sha256};
+        // Reproduce the released serialization, independently of the new
+        // admission-cap helper, including its historical PostgreSQL key.
+        let mut policy = json!({"public_url":config.public_url,"auth":config.auth,
+            "storages":config.storages.iter().map(|s| &s.record).collect::<Vec<_>>(),
+            "grants":config.grants,"limits":config.limits,
+            "quotas":config.state.quotas(),"retention":config.state.retention(),
+            "delivery":config.delivery,"events":config.events,
+            "postgres_capacities":capacities});
+        if audit {
+            policy["audit"] = serde_json::to_value(&config.audit).unwrap();
+        }
+        format!("{:x}", Sha256::digest(serde_json::to_vec(&policy).unwrap()))
+    }
+
+    #[test]
+    fn indexed_capacity_upgrade_accepts_only_reconstructable_old_policies() {
+        let mut config: HostedConfig = serde_json::from_str(include_str!(
+            "../../../deploy/hosted/example-sqlite-s3.json"
+        ))
+        .unwrap();
+        let defaults = json!({"max_objects":1_000_000,"max_receipts":100_000,"max_events":100_000});
+        for audit in [false, true] {
+            let old = original_indexed_policy(&config, defaults.clone(), audit);
+            assert!(accepted_state_fingerprint(&config, true, &old).unwrap());
+        }
+
+        let custom = json!({"max_objects":81,"max_receipts":82,"max_events":83});
+        let old = original_indexed_policy(&config, custom.clone(), false);
+        assert!(!accepted_state_fingerprint(&config, true, &old).unwrap());
+        let crate::state::StateConfig::Sqlite { capacities, .. } = &mut config.state else {
+            unreachable!();
+        };
+        *capacities = serde_json::from_value(custom).unwrap();
+        assert!(accepted_state_fingerprint(&config, true, &old).unwrap());
+        let canonical = state_fingerprints(&config, true).unwrap().0;
+        let crate::state::StateConfig::Sqlite { capacities, .. } = &mut config.state else {
+            unreachable!();
+        };
+        *capacities = Default::default();
+        assert!(accepted_state_fingerprint(&config, true, &canonical).unwrap());
+
+        // The compatibility path cannot authorize a change in scope, issuer,
+        // quota, retention, delivery or the resource policy of existing work.
+        let mut changes = vec![config.clone(); 6];
+        changes[0].grants[0].prefix.push_str("/changed");
+        changes[1].auth.jwks_url.push_str("/changed");
+        changes[2].limits.max_grants += 1;
+        changes[3].storages[0].record.revision += 1;
+        let crate::state::StateConfig::Sqlite { quotas, .. } = &mut changes[4].state else {
+            unreachable!();
+        };
+        quotas.push(crate::state::PrefixQuota {
+            storage_id: "artifacts-s3".into(),
+            prefix: "tenants".into(),
+            max_bytes: 1,
+            max_objects: 1,
+        });
+        let crate::state::StateConfig::Sqlite { retention, .. } = &mut changes[5].state else {
+            unreachable!();
+        };
+        retention.push(crate::state::RetentionRule {
+            storage_id: "artifacts-s3".into(),
+            prefix_pattern: "tenants/*".into(),
+            seconds: 60,
+        });
+        for changed in changes {
+            assert!(!accepted_state_fingerprint(&changed, true, &canonical).unwrap());
+            assert!(!accepted_state_fingerprint(&changed, true, &old).unwrap());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sqlite_default_capacity_upgrade_keeps_cursor_authority_and_records() {
+        use crate::state::{CursorRecord, StateStore};
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config: HostedConfig = serde_json::from_str(include_str!(
+            "../../../deploy/hosted/example-sqlite-s3.json"
+        ))
+        .unwrap();
+        let crate::state::StateConfig::Sqlite { root, .. } = &mut config.state else {
+            unreachable!();
+        };
+        *root = directory.path().to_owned();
+        let shared = crate::state::SharedState::open(&config.state)
+            .unwrap()
+            .unwrap();
+        let old = original_indexed_policy(
+            &config,
+            json!({"max_objects":1_000_000,"max_receipts":100_000,"max_events":100_000}),
+            false,
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner = "a".repeat(64);
+        let canonical_path = "/Artifacts/tenants/alpha";
+        let mut tx = shared.transaction().await.unwrap();
+        tx.initialize(&old).await.unwrap();
+        tx.insert_cursor(
+            &id,
+            CursorRecord {
+                owner: owner.clone(),
+                canonical: canonical_path.into(),
+                revision: 7,
+                expires_at: 10_000,
+                backend: Some("existing-provider-cursor".into()),
+                offset: 123,
+            },
+            &config.limits,
+            1,
+        )
+        .await
+        .unwrap();
+        let cursor_key = *tx.metadata().await.unwrap().cursor_key.as_bytes();
+        tx.commit().await.unwrap();
+        drop(tx);
+        let plane = StoragePlane {
+            config: Arc::new(config.clone()),
+            storages: HashMap::new(),
+            cursors: Mutex::new(HashMap::new()),
+            readiness_busy: Arc::new(AtomicBool::new(false)),
+            shared: Some(shared.clone()),
+            shared_healthy: AtomicBool::new(true),
+            shared_cursor_key: OnceLock::new(),
+        };
+        plane.initialize_shared().await.unwrap();
+        plane.initialize_shared().await.unwrap();
+        let mut tx = shared.transaction().await.unwrap();
+        let metadata = tx.metadata().await.unwrap();
+        assert_eq!(
+            metadata.fingerprint,
+            state_fingerprints(&config, true).unwrap().0
+        );
+        assert_eq!(metadata.cursor_key.as_bytes(), &cursor_key);
+        let cursor = tx
+            .claim_cursor(&id, &owner, canonical_path, 7, 1)
+            .await
+            .unwrap();
+        assert_eq!(cursor.offset, 123);
+        assert_eq!(cursor.backend.as_deref(), Some("existing-provider-cursor"));
+        tx.commit().await.unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

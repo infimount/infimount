@@ -48,6 +48,9 @@ See SQLite's [WAL documentation](https://www.sqlite.org/wal.html) and
 The current service remains single-replica with either database. PostgreSQL
 does not make local stage bytes available on another host or fence a stale
 provider writer. The deployment renderer retains one replica and `Recreate`.
+Many agents, sessions and sandboxes can use that one service concurrently within
+its configured resource budgets. This shares published artifacts across clients.
+SQLite does not add service replicas or a distributed mutable filesystem.
 
 ## Configuration
 
@@ -57,23 +60,39 @@ The state section requires no database connection credentials:
 {
   "mode": "sqlite",
   "root": "/data/state",
-  "capacities": {
-    "max_objects": 1000000,
-    "max_receipts": 100000,
-    "max_events": 100000
-  },
   "quotas": [],
   "retention": []
 }
 ```
 
-Capacities are configurable from 1 to 10,000,000 at initialization and have the
-same meaning as PostgreSQL capacities. They are global to the store. Receipt
-lifetime remains 24 hours and pending uploads reserve publication capacity.
-Disabled events reserve no event capacity. Active transfers and cursors retain
-their separate configured limits. Prefix quotas charge every overlapping rule.
-Capacity or policy changes to an initialized store require a separately planned
-migration. A configuration edit and restart cannot change those guarantees.
+There is no default application count ceiling for retained objects, publication
+receipts or outbox events. Omit `capacities`, omit an individual capacity field,
+or set an individual field to `null` to leave that collection uncapped. Operators
+can optionally set positive `max_objects`, `max_receipts` and `max_events` values as global
+policy. These settings have no artificial 10-million-entry ceiling and do not
+declare supported throughput.
+
+Receipt lifetime remains 24 hours for retry safety. Pending uploads reserve any
+configured publication capacity and disabled events reserve no event capacity.
+Active transfers, cursors, request concurrency and staging bytes retain their
+separate resource budgets. Prefix quotas remain optional and charge every
+overlapping rule. The packaged example leaves both publication capacities and
+prefix quotas unset. Storage growth still consumes disk and database resources,
+so size and monitor the actual workload.
+
+Optional capacities apply only when admitting new publications. Once the store
+uses the current policy fingerprint, edit or remove these capacities and restart
+to change them. Lowering a capacity below current usage preserves existing reads,
+accepted transfers, recovery, event delivery and cleanup. New publications are
+denied until their admission checks can pass. Authority, quota, retention and resource
+limit policies remain fingerprinted and require a separately planned migration.
+
+When upgrading an older store, historical default capacities can be omitted.
+For historical custom capacities, first start the upgraded executable once with
+the original explicit values unchanged. After that successful startup, change or
+remove them and restart. Keep other fingerprinted policy unchanged. See the
+[fingerprint upgrade rules](hosted-shared-state.md#policy-fingerprints-and-upgrades)
+for older audit-inclusive fingerprints and interrupted migration replay.
 
 Validate the complete deployment configuration before starting:
 
@@ -103,8 +122,9 @@ requires no database egress rule or PostgreSQL connection secret.
 1. Stop the service and wait for all workers to stop. Back up the complete state
    directory, staged bytes and corresponding provider object versions together.
 2. Keep the same root and authority, quota, retention, limits and delivery policy.
-   Change `state.mode` from `shared_filesystem` to `sqlite` and configure capacities
-   large enough for the imported state.
+   Change `state.mode` from `shared_filesystem` to `sqlite`. Leave capacities unset
+   or choose optional admission limits. Imported history may exceed these limits
+   without being discarded or blocking recovery.
 3. Run the offline command, then start the service with the migrated configuration:
 
    ```bash
@@ -116,16 +136,22 @@ The importer validates the source, locks live stage files, preserves the cursor
 encryption key and reconstructs accounting. It retires the old JSON manifest
 before the new database import commits, so a legacy process cannot restart with
 stale quota usage. An interrupted import is resumed with the exact same source,
-target and policy. Normal service startup refuses an incomplete migration.
+target and policy. Use the original migration configuration, including custom
+capacities when replaying an older migration. Its recorded marker and source
+remain immutable. Normal service startup refuses an incomplete migration.
 
 ## Offline migration from SQLite to PostgreSQL
 
 1. Stop the service and back up the complete local state and provider recovery set.
 2. Provision an empty dedicated PostgreSQL database and role using the durability
    and TLS requirements in the [PostgreSQL guide](hosted-postgres-state.md).
-3. Keep the same `state.root`, capacities and all artifact policies. Change the
-   mode to `postgres`, and add `connection` and, when needed, `ca_cert` using the
+3. Keep the same `state.root` and all authority, quota, retention, resource limit,
+   delivery and event policies. Change the mode to `postgres`, and add `connection`
+   and, when needed, `ca_cert` using the
    [complete PostgreSQL example](../deploy/hosted/example-postgres-s3.json).
+   For a source using the current fingerprint, target capacities may be changed
+   or omitted. For historical custom capacities, retain their exact values for
+   migration or first upgrade the source with those values unchanged.
 4. Run `migrate-state` with that configuration. After it succeeds, start the service
    using the PostgreSQL configuration.
 
@@ -134,7 +160,11 @@ larger than the old JSON limits. The destination import commits atomically.
 Active grants, cursor revisions and key, publication intent, object versions,
 retry receipts, events and quota usage are preserved. A durable migration binding
 prevents SQLite from serving after the replacement begins. Lost commit responses
-can be retried against the recorded source hash and exact destination.
+can be retried against the recorded source hash and exact destination. Retry
+with the original migration configuration. An older export retains its original
+fingerprint and digest, even when the retry uses an upgraded executable. Do not
+rewrite that export or its marker. Existing data may exceed optional target
+capacities, which affect only admission of new publications.
 
 The operation is offline and one-way. Switching the mode back to SQLite after
 PostgreSQL accepts writes is not a rollback. Recover the complete pre-migration

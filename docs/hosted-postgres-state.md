@@ -16,6 +16,9 @@ A second process using that volume, a different database, a missing database
 after activation, or an unfinished migration is refused. NFS, SMB and object-store
 FUSE staging are unsupported. PostgreSQL does not make staged bytes portable or
 fence a stale provider writer. Multi-replica operation remains unsupported.
+One service can serve multiple agents, sessions and sandboxes within its
+configured resource budgets. A shared artifact namespace does not establish a
+replicated service or mutable workspace synchronization.
 
 Use a dedicated PostgreSQL database and application role. The role needs schema
 creation for first initialization, followed by access to the `infimount_state`
@@ -39,20 +42,28 @@ option overrides are rejected instead of changing connection authority.
   "root": "/data/state",
   "connection": {"kind": "file", "path": "/run/secrets/infimount/postgres-url"},
   "ca_cert": "/run/private-ca/ca.pem",
-  "capacities": {
-    "max_objects": 1000000,
-    "max_receipts": 100000,
-    "max_events": 100000
-  },
   "quotas": [],
   "retention": []
 }
 ```
 
-Each capacity is configurable from 1 to 10,000,000 at deployment initialization.
-Capacities are part of the persisted policy fingerprint. Changing that policy on
-an existing store needs a separately reviewed migration. A restart cannot silently
-reinterpret outstanding reservations under different policy.
+Publication history has no default application count ceiling. Omit `capacities`,
+omit an individual capacity field, or set an individual field to `null` to leave
+that collection uncapped. Positive `max_objects`, `max_receipts` and `max_events` values are
+optional operator policy. There is no artificial 10-million-entry ceiling.
+Capacities apply only when admitting new publications. Once the store uses the
+current fingerprint, change or remove them by editing configuration and
+restarting. Lowering a cap below current usage preserves existing reads,
+accepted transfers, recovery, event delivery and cleanup. New publications are
+denied until their admission checks can pass. Authority, quota, retention and
+resource limit policies remain pinned to the persisted fingerprint.
+
+Historical default capacities can be omitted on upgrade. An older store with
+custom capacities must first start the upgraded executable with its original
+explicit values unchanged. After that startup updates the fingerprint, edit or
+remove those values and restart. Keep other fingerprinted policy unchanged.
+See the [fingerprint upgrade rules](hosted-shared-state.md#policy-fingerprints-and-upgrades)
+for older audit-inclusive fingerprints and interrupted migration replay.
 
 ## Accounting and cost
 
@@ -71,17 +82,21 @@ read, validate or rewrite historical objects. Provider streaming and re-hashing
 remain outside those transactions. This backend removes cost proportional to the
 whole ledger. It does not claim unlimited write throughput.
 
-The defaults admit 1,000,000 retained objects, 100,000 receipts and 100,000 outbox
-entries, including capacity reserved for pending uploads. Receipt lifetime stays
-24 hours, preserving the existing retry guarantee. Disabled events reserve no
-outbox slots. Active transfer and cursor limits remain independently bounded by
-the existing `limits` settings, with a maximum of 4,096. The old 32 MiB manifest
-limit applies only to a filesystem import, not to PostgreSQL runtime state.
+Object, receipt and outbox growth is governed by available database resources
+and any explicitly configured policy. Pending uploads reserve capacity when an
+operator has enabled a count limit. Receipt lifetime stays 24 hours, preserving
+the existing retry guarantee. Disabled events reserve no outbox slots. Active
+transfer and cursor limits remain independently bounded by the existing `limits`
+settings, with a maximum of 4,096. Request concurrency and staged-byte budgets
+continue to provide backpressure. The old 32 MiB manifest limit applies only to
+a filesystem import, not to PostgreSQL runtime state. These controls and the
+absence of a default history cap do not predict request or write throughput.
 
-These publication capacities are global to the database. Prefix quotas remain
+Optional publication capacities are global to the database. Prefix quotas remain
 independently enforced, including overlapping prefixes. Per-tenant receipt
 capacity and an independently selectable capability matrix remain part of the
 open follow-up in [#270](https://github.com/infimount/infimount/issues/270).
+The packaged example leaves publication capacities and prefix quotas unset.
 
 ## Offline migration from the JSON ledger
 
@@ -92,7 +107,8 @@ It uses the same `migrate-state` command and preserves the local staging root.
    directory, staged bytes and corresponding S3 object versions consistently.
 2. Keep the same `state.root` and all identity, storage, grant, quota, retention,
    delivery and event settings. Change the mode to `postgres`, add its connection
-   secret and CA, and choose capacities large enough for the imported accounting.
+   secret and CA. Leave capacities unset or choose optional admission limits.
+   Imported history may exceed them without being discarded or blocking recovery.
    Use an empty dedicated database. Do not copy a live volume to a second service.
 3. Run the qualified executable as the same service UID:
 
@@ -107,8 +123,9 @@ It uses the same `migrate-state` command and preserves the local staging root.
 `migrate-state` takes the permanent local lock, validates the bounded manifest,
 policy fingerprint and grant/accounting relationships, and claims stage inode
 locks. It preserves the cursor encryption key, publication intent, object version
-identity, grants, receipts and events. Counters are reconstructed and checked
-against the configured capacities and quotas in the import transaction.
+identity, grants, receipts and events. Counters are reconstructed and validated
+in the import transaction with the unchanged quota policy. Optional capacities
+apply to new publication reservations, not to existing imported data.
 
 Before importing, it durably renames `state.json` to `state.pre-postgres.json` and
 keeps `state.lock` nonempty. Older JSON-backed binaries therefore refuse to start
@@ -117,7 +134,10 @@ Do not restore its old filename after PostgreSQL has accepted writes.
 
 A private `postgres-state.json` marker records the target identity, source hash
 and migration phase. If interrupted, rerun the **same command and configuration**.
-An exact replay completes the original import or recognizes its committed hash.
+For an older migration, retain its original custom capacities during replay,
+even when using an upgraded executable. The recorded marker, source fingerprint
+and source bytes remain immutable. An exact replay completes the original import
+or recognizes its committed hash.
 Changed source bytes, a changed target, populated unrelated state, or an ambiguous
 pair of manifests fails closed. Normal startup refuses a pending migration. A
 missing or incomplete accepted-publication stage must be recovered under the old

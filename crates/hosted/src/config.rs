@@ -318,14 +318,13 @@ impl Limits {
             || self.json_bytes > 6 * 1024 * 1024
             || self.inline_bytes.div_ceil(3) * 4 + 1024 > self.json_bytes
             || self.transfer_bytes < self.inline_bytes
-            || self.transfer_bytes > 1024 * 1024 * 1024
             || self.principal_staging_bytes < self.transfer_bytes
             || self.staging_bytes < self.principal_staging_bytes
-            || self.staging_bytes > 4 * 1024 * 1024 * 1024
+            // Indexed accounting stores bytes in signed 64-bit counters.
+            || i64::try_from(self.staging_bytes).is_err()
             || self.chunk_bytes == 0
-            || self.chunk_bytes > 4 * 1024 * 1024
             || self.chunk_bytes > self.transfer_bytes
-            || !(1..=64).contains(&self.global_concurrency)
+            || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.global_concurrency)
             || self.principal_concurrency == 0
             || self.principal_concurrency > self.global_concurrency
             || !(1..=4096).contains(&self.max_grants)
@@ -808,9 +807,13 @@ mod tests {
         let mut changed = serde_json::to_value(sqlite).unwrap();
         changed["state"]["capacities"]["max_receipts"] = json!(100_001);
         let changed: HostedConfig = serde_json::from_value(changed).unwrap();
-        assert_ne!(
-            crate::storage::state_fingerprints(&changed, true).unwrap(),
-            crate::storage::state_fingerprints(&postgres, true).unwrap()
+        assert_eq!(
+            crate::storage::state_fingerprints(&changed, true)
+                .unwrap()
+                .0,
+            crate::storage::state_fingerprints(&postgres, true)
+                .unwrap()
+                .0
         );
         let mut legacy = serde_json::to_value(fixture(TempDir::new().unwrap().path())).unwrap();
         legacy.as_object_mut().unwrap().remove("state");
@@ -984,6 +987,66 @@ mod tests {
         assert!(limits.validate().is_err());
         limits = Limits::default();
         limits.grant_ttl_seconds = 901;
+        assert!(limits.validate().is_err());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn streamed_resource_budgets_can_exceed_previous_product_ceilings() {
+        let gib = 1024 * 1024 * 1024;
+        let limits = Limits {
+            transfer_bytes: 2 * gib,
+            principal_staging_bytes: 4 * gib,
+            staging_bytes: 8 * gib,
+            chunk_bytes: 8 * 1024 * 1024,
+            global_concurrency: 128,
+            principal_concurrency: 96,
+            ..Limits::default()
+        };
+        limits.validate().unwrap();
+
+        // These are representation boundaries, not capacity claims or buffers.
+        let limits = Limits {
+            transfer_bytes: i64::MAX as usize,
+            principal_staging_bytes: i64::MAX as usize,
+            staging_bytes: i64::MAX as usize,
+            global_concurrency: tokio::sync::Semaphore::MAX_PERMITS,
+            ..Limits::default()
+        };
+        limits.validate().unwrap();
+        assert_eq!(
+            tokio::sync::Semaphore::new(limits.global_concurrency).available_permits(),
+            limits.global_concurrency
+        );
+    }
+
+    #[test]
+    fn resource_budgets_reject_primitive_overflow_and_keep_finite_admission() {
+        for global_concurrency in [0, tokio::sync::Semaphore::MAX_PERMITS + 1] {
+            let limits = Limits {
+                global_concurrency,
+                ..Limits::default()
+            };
+            assert!(limits.validate().is_err());
+        }
+        if let Ok(staging_bytes) = usize::try_from(i64::MAX as u64 + 1) {
+            let limits = Limits {
+                staging_bytes,
+                ..Limits::default()
+            };
+            assert!(limits.validate().is_err());
+        }
+        for chunk_bytes in [0, Limits::default().transfer_bytes + 1] {
+            let limits = Limits {
+                chunk_bytes,
+                ..Limits::default()
+            };
+            assert!(limits.validate().is_err());
+        }
+        let limits = Limits {
+            max_grants: 4097,
+            ..Limits::default()
+        };
         assert!(limits.validate().is_err());
     }
 
