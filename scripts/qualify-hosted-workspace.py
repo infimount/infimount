@@ -53,6 +53,20 @@ def digest(content):
     return hashlib.sha256(content).hexdigest()
 
 
+METADATA_FIELDS = (
+    "path", "exists", "revision", "size_bytes", "sha256", "content_type", "updated_at_unix_seconds",
+)
+
+
+def assert_stat_matches(actual, receipt):
+    """Compare the full stat contract, excluding transport-only receipt fields."""
+    assert set(actual) == set(METADATA_FIELDS), "stat returned unexpected metadata field names"
+    missing = [field for field in METADATA_FIELDS if field not in receipt]
+    assert not missing, "receipt omitted metadata fields: " + ", ".join(missing)
+    changed = [field for field in METADATA_FIELDS if actual[field] != receipt[field]]
+    assert not changed, "stat differs from committed metadata in: " + ", ".join(changed)
+
+
 class Cluster(SQLITE.Cluster):
     def __init__(self, args, directory, *, admin_url=None, broad_artifacts=False):
         super().__init__(args, directory)
@@ -252,7 +266,7 @@ def scope_isolation(cluster, report):
     assert cluster.read_workspace(bob, path) == b"bob writer session one"
     assert cluster.read_workspace(alice_research, path) == b"alice research session one"
     fresh_session_token = cluster.token_for()
-    assert cluster.stat(alice, path, token=fresh_session_token) == first
+    assert_stat_matches(cluster.stat(alice, path, token=fresh_session_token), first)
     cluster.call(bob, "read", path=path, revision=first["revision"], expected=409, error="conflict")
     record(report, "users and agents have separate files, while a new authenticated session resumes the same owner")
 
@@ -297,8 +311,11 @@ def canonical_paths(cluster, report):
     for changed in ({**scope, "agent_id": ""}, {**scope, "user_subject": "\0"}, {**scope, "prefix": "other"}):
         cluster.stat(changed, "file", expected=400, error="invalid_request")
     cluster.call(scope, "list", prefix="a/", expected=400, error="invalid_request")
-    cluster.call(scope, "read", path="any", offset=0, length=cluster.config["limits"]["inline_bytes"] + 1,
-                 expected=(400, 413), error=("invalid_request", "limit_exceeded"))
+    cluster.call(scope, "read", path="missing-read-limit.txt", expected=404, error="not_found")
+    cluster.write_workspace(scope, "read-limit.txt", b"read limit fixture")
+    cluster.call(scope, "read", path="read-limit.txt", offset=0,
+                 length=cluster.config["limits"]["inline_bytes"] + 1,
+                 expected=413, error="limit_exceeded")
     record(report, "hostile paths, scope aliases and oversized inline reads fail without crossing workspace boundaries")
 
 
@@ -310,21 +327,26 @@ def pagination_and_empty_files(cluster, report):
     deleted, _, _ = cluster.write_workspace(scope, "reports/deleted.txt", b"delete me")
     tombstone = cluster.delete_workspace(scope, "reports/deleted.txt", deleted["revision"])
     after, seen = None, []
+    skipped_tombstone_page = False
     while True:
-        fields = {"prefix": "reports", "limit": 2, "include_deleted": False}
+        fields = {"prefix": "reports", "limit": 1, "include_deleted": False}
         if after is not None:
             fields["after"] = after
         page = cluster.call(scope, "list", **fields)
         paths = [entry["path"] for entry in page["entries"]]
         assert paths == sorted(paths)
         assert all(path.startswith("reports/") for path in paths)
-        assert len(paths) <= 2
+        assert len(paths) <= 1
         seen.extend(paths)
         next_after = page["next_after"]
         if next_after is None:
             break
-        assert paths and next_after == paths[-1] and next_after != after
+        assert isinstance(next_after, str) and next_after
+        assert after is None or next_after > after, "pagination continuation did not advance"
+        assert not paths or next_after >= paths[-1], "continuation skipped behind returned entries"
+        skipped_tombstone_page |= not paths
         after = next_after
+    assert skipped_tombstone_page, "fixture did not exercise an empty page with a continuation"
     assert seen == names[:3], "pagination leaked a sibling prefix, tombstone, or duplicate"
     page = cluster.call(scope, "list", prefix="reports", include_deleted=True, limit=20)
     assert [item["path"] for item in page["entries"]] == sorted(names[:3] + ["reports/deleted.txt"])
@@ -382,7 +404,7 @@ def delete_upload_operation_collisions(cluster, report):
         scope, "same-operation.txt", base["revision"], op=shared_id,
         expected=409, error="conflict",
     )
-    assert cluster.stat(scope, "same-operation.txt") == base
+    assert_stat_matches(cluster.stat(scope, "same-operation.txt"), base)
     committed = cluster.complete_workspace(scope, pending)
     assert cluster.read_workspace(scope, "same-operation.txt") == b"pending replacement"
     assert cluster.complete_workspace(scope, pending) == committed
@@ -447,6 +469,7 @@ def operation_replay_and_tombstones(cluster, report):
     Cluster.validate_absent(tombstone, path, tombstone=True)
     assert tombstone["revision"] != original["revision"]
     assert cluster.stat(scope, path) == tombstone
+    assert cluster.delete_workspace(scope, path, original["revision"], op=deletion_id) == tombstone
     cluster.call(scope, "read", path=path, expected=404, error="not_found")
     cluster.conflicting_write(scope, path, b"bad recreate")
     assert cluster.complete_workspace(scope, grant) == original
@@ -458,8 +481,9 @@ def operation_replay_and_tombstones(cluster, report):
     cluster.call(cluster.scope("other-user"), "create_upload", **arguments,
                  expected=(403, 404, 409), error=("forbidden", "not_found", "conflict"))
     cluster.delete_workspace(scope, path, original["revision"], expected=409, error="conflict")
-    assert cluster.delete_workspace(scope, path, original["revision"], op=deletion_id) == tombstone
-    assert cluster.stat(scope, path) == current, "old delete replay removed a newer revision"
+    cluster.delete_workspace(scope, path, original["revision"], op=deletion_id,
+                             expected=409, error="conflict")
+    assert_stat_matches(cluster.stat(scope, path), current)
     cluster.conflicting_write(scope, path, b"stale first", original["revision"])
     cluster.conflicting_write(scope, path, b"stale tombstone", tombstone["revision"])
     assert cluster.read_workspace(scope, path) == b"second"
@@ -488,7 +512,7 @@ def restart_and_pending_upload(cluster, report):
     cluster.put_workspace(pending, b"ready across process death")
     cluster.stop(kill=True)
     cluster.start()
-    assert cluster.stat(scope, "saved.txt") == saved
+    assert_stat_matches(cluster.stat(scope, "saved.txt"), saved)
     assert cluster.read_workspace(scope, "saved.txt") == b"durable committed bytes"
     assert cluster.complete_workspace(scope, grant) == saved
     replay = cluster.call(scope, "create_upload", **arguments)
@@ -685,7 +709,7 @@ def artifact_guard_and_retention(args, report, *, admin_url=None):
                 lambda: cluster.version_absent(control["path"], control["version"]),
                 "ordinary retention did not run", timeout=20,
             )
-            assert cluster.stat(scope, "keep.txt") == current
+            assert_stat_matches(cluster.stat(scope, "keep.txt"), current)
             assert cluster.read_workspace(scope, "keep.txt") == b"current workspace head must survive"
             assert cluster.read_backend(obj["path"], obj["version"]) == b"current workspace head must survive"
             record(report, f"{mode}: broad artifact grants cannot access workspace revisions, while current heads survive active retention")
@@ -714,7 +738,7 @@ def postgres_replacement(args, admin_url, report):
             cluster.use_postgres(admin_url)
             SQLITE.cli(cluster)
             cluster.start()
-            assert cluster.stat(scope, "keep.txt") == current
+            assert_stat_matches(cluster.stat(scope, "keep.txt"), current)
             assert cluster.read_workspace(scope, "keep.txt") == b"current bytes"
             assert cluster.stat(scope, "deleted.txt") == tombstone
             assert cluster.complete_workspace(scope, old_grant) == old
@@ -725,7 +749,7 @@ def postgres_replacement(args, admin_url, report):
             assert cluster.read_workspace(scope, "pending.txt") == b"ready for database replacement"
             recreated, _, _ = cluster.write_workspace(scope, "deleted.txt", b"recreated", tombstone["revision"])
             cluster.conflicting_write(scope, "deleted.txt", b"stale", removed["revision"])
-            assert cluster.stat(scope, "deleted.txt") == recreated
+            assert_stat_matches(cluster.stat(scope, "deleted.txt"), recreated)
             record(report, "offline SQLite-to-PostgreSQL replacement preserves heads, tombstones, durable operation replay and pending workspace writes")
             assert_redacted(cluster)
         except BaseException:
