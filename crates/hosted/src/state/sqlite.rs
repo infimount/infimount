@@ -442,9 +442,13 @@ impl SqliteTransaction {
     ) -> Result<Vec<WorkspaceHead>> {
         let (lower, upper) = list_bounds(scope_key, prefix, after, limit)?;
         let rows = if let Some(upper) = upper {
-            sqlx::query("SELECT head_key,object_key,payload FROM infimount_workspace_heads WHERE scope_key=?1 AND path>=?2 AND path<?3 AND path>?4 AND object_key IS NOT NULL ORDER BY path LIMIT ?5")
+            // A bounded exact lookup plus an indexed descendant range avoids
+            // scanning similarly named siblings between the two ranges.
+            let exact = lower.strip_suffix('/').ok_or(HostedError::InvalidRequest)?;
+            sqlx::query("SELECT head_key,object_key,payload,path FROM infimount_workspace_heads WHERE scope_key=?1 AND path=?2 AND path>?5 UNION ALL SELECT head_key,object_key,payload,path FROM infimount_workspace_heads WHERE scope_key=?1 AND path>=?3 AND path<?4 AND path>?5 ORDER BY path LIMIT ?6")
                 .bind(scope_key)
-                .bind(lower)
+                .bind(exact)
+                .bind(&lower)
                 .bind(upper)
                 .bind(after.unwrap_or(""))
                 .bind(limit as i64)
@@ -452,7 +456,7 @@ impl SqliteTransaction {
                 .await
                 .map_err(db_error)?
         } else {
-            sqlx::query("SELECT head_key,object_key,payload FROM infimount_workspace_heads WHERE scope_key=?1 AND path>?2 AND object_key IS NOT NULL ORDER BY path LIMIT ?3")
+            sqlx::query("SELECT head_key,object_key,payload FROM infimount_workspace_heads WHERE scope_key=?1 AND path>?2 ORDER BY path LIMIT ?3")
                 .bind(scope_key)
                 .bind(after.unwrap_or(""))
                 .bind(limit as i64)
@@ -2842,6 +2846,11 @@ mod tests {
         assert_eq!(next_page.len(), 1);
         assert_eq!(next_page[0].path, "c/d");
         assert_eq!(transaction.workspace_list(OWNER, "c", None, 10).await.unwrap()[0].path, "c/d");
+        assert_eq!(transaction.workspace_list(OWNER, "a", None, 10).await.unwrap()[0].path, "a");
+        let deleted_page = transaction.workspace_list(OWNER, "notes.txt", None, 10).await.unwrap();
+        assert_eq!(deleted_page.len(), 1);
+        assert!(deleted_page[0].object.is_none());
+        assert_eq!(transaction.workspace_list(OWNER, "", Some("c/d"), 1).await.unwrap()[0].path, "notes.txt");
         assert!(transaction.workspace_list(DIGEST, "", None, 10).await.unwrap().is_empty());
         let exported = transaction.snapshot_batch(SnapshotKind::WorkspaceHeads, None, 128).await.unwrap();
         assert_eq!(exported.len(), 3);
