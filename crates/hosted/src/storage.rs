@@ -250,6 +250,9 @@ fn policy_fingerprints(
         "grants":config.grants,"limits":config.limits,"audit":config.audit,
         "quotas":config.state.quotas(),"retention":config.state.retention(),
         "delivery":config.delivery,"events":config.events});
+    if let Some(workspace) = &config.workspace {
+        policy["workspace"] = serde_json::to_value(workspace).map_err(|_| HostedError::Internal)?;
+    }
     if include_backend {
         if let Some(capacities) = config.state.capacities() {
             // Before optional admission caps, omitted fields had these defaults.
@@ -416,6 +419,9 @@ impl StoragePlane {
                 .iter()
                 .map(|q| (q.storage_id.clone(), q.prefix.clone())),
         );
+        if let Some(workspace) = &self.config.workspace {
+            prefixes.insert((workspace.storage_id.clone(), workspace.prefix.clone()));
+        }
         for (id, prefix) in prefixes {
             let storage = self
                 .storages
@@ -541,6 +547,12 @@ impl StoragePlane {
             return Err(HostedError::Forbidden);
         }
         let storage = self.storages.get(name).ok_or(HostedError::NotFound)?;
+        // Workspace revisions are private, even under a broad artifact grant.
+        if self.config.workspace.as_ref().is_some_and(|workspace| {
+            workspace.storage_id == storage.record.id && within(relative, &workspace.prefix)
+        }) {
+            return Err(HostedError::NotFound);
+        }
         if !self.config.grants.iter().any(|grant| {
             matches_principal(grant, principal)
                 && grant.storage_id == storage.record.id
@@ -572,6 +584,112 @@ impl StoragePlane {
             relative: relative.into(),
             canonical: path.into(),
         })
+    }
+
+    /// Only the trusted workspace receiver can derive a physical revision path.
+    pub(crate) fn authorize_workspace(
+        &self,
+        principal: &Principal,
+        scope: &crate::workspace_auth::WorkspaceScope,
+        revision: &str,
+        operation: crate::workspace_auth::WorkspaceOperation,
+    ) -> Result<AuthorizedObject> {
+        let config = self.config.workspace.as_ref().ok_or(HostedError::NotFound)?;
+        crate::workspace_auth::authorize(config, principal, scope, operation)?;
+        let relative = config.version_path(scope, revision)?;
+        let storage = self
+            .storages
+            .values()
+            .find(|storage| storage.record.id == config.storage_id)
+            .ok_or(HostedError::NotFound)?;
+        if !storage.record.enabled || !storage.record.mcp_exposed {
+            return Err(HostedError::NotFound);
+        }
+        let mcp_operation = match operation {
+            crate::workspace_auth::WorkspaceOperation::Read => McpOperation::Read,
+            crate::workspace_auth::WorkspaceOperation::Write => McpOperation::Write,
+        };
+        let evaluation =
+            evaluate_storage_policy(&storage.record, &relative, mcp_operation, false, false)
+                .map_err(|_| HostedError::Forbidden)?;
+        if !matches!(evaluation.decision, PolicyDecision::Allow) {
+            return Err(HostedError::Forbidden);
+        }
+        if mcp_operation.is_write_like() && storage.cleanup_failed.load(Ordering::Acquire) {
+            return Err(HostedError::Unavailable);
+        }
+        Ok(AuthorizedObject {
+            storage: storage.clone(),
+            canonical: format!("/{}/{}", storage.record.name, relative),
+            relative,
+        })
+    }
+
+    /// Read the exact immutable version selected by the workspace transaction.
+    /// The latest version at the provider is deliberately not used as authority.
+    pub(crate) async fn read_workspace_revision(
+        &self,
+        principal: &Principal,
+        scope: &crate::workspace_auth::WorkspaceScope,
+        revision: &str,
+        object: &crate::state::CommittedObject,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>> {
+        if length == 0 || length > self.config.limits.inline_bytes as u64 {
+            return Err(HostedError::Limit);
+        }
+        let authorized = self.authorize_workspace(
+            principal,
+            scope,
+            revision,
+            crate::workspace_auth::WorkspaceOperation::Read,
+        )?;
+        if object.storage_id != authorized.storage.record.id
+            || object.path != authorized.relative
+            || object.delete_pending
+            || object.version.as_ref().is_none_or(|value| value.is_empty() || value == "null")
+        {
+            return Err(HostedError::Unavailable);
+        }
+        if offset > object.size_bytes {
+            return Err(HostedError::InvalidRequest);
+        }
+        let Backend::Remote(operator) = &authorized.storage.backend else {
+            return Err(HostedError::Unsupported);
+        };
+        let source = PreparedRead {
+            object: authorized.clone(),
+            identity: ObjectIdentity {
+                size: object.size_bytes,
+                version: object.version.clone(),
+                etag: object.etag.clone(),
+                local: None,
+            },
+            operator: operator.clone(),
+            key: authorized.relative.clone(),
+            _pin: None,
+        };
+        let end = object.size_bytes.min(offset.saturating_add(length));
+        if end == offset {
+            return Ok(Vec::new());
+        }
+        let mut reader = source.reader(offset, end).await?.take(end - offset + 1);
+        let mut bytes = Vec::with_capacity((end - offset) as usize);
+        reader
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| HostedError::Unavailable)?;
+        if bytes.len() as u64 != end - offset {
+            return Err(HostedError::Conflict);
+        }
+        self.authorize_workspace(
+            principal,
+            scope,
+            revision,
+            crate::workspace_auth::WorkspaceOperation::Read,
+        )?;
+        Ok(bytes)
     }
 
     pub async fn list(
@@ -1377,13 +1495,16 @@ impl StoragePlane {
     /// Probe each writable S3 storage once during startup, including when the
     /// durable ledger is enabled. Read-only grants need no probe write access.
     pub(crate) async fn qualify_create_backends(&self) -> Result<()> {
-        let ids = self
+        let mut ids = self
             .config
             .grants
             .iter()
             .filter(|grant| grant.create)
             .map(|grant| grant.storage_id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
+        if let Some(workspace) = &self.config.workspace {
+            ids.insert(workspace.storage_id.as_str());
+        }
         for id in ids {
             let storage = self
                 .storages
@@ -1404,13 +1525,16 @@ impl StoragePlane {
     /// S3 capability bit. Probe only a fresh private zero-byte object, clean its
     /// exact versions, and reject startup before accepting user publications.
     pub(crate) async fn qualify_retention_backends(&self) -> Result<()> {
-        let ids = self
+        let mut ids = self
             .config
             .state
             .retention()
             .iter()
             .map(|rule| rule.storage_id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
+        if let Some(workspace) = &self.config.workspace {
+            ids.insert(workspace.storage_id.as_str());
+        }
         for id in ids {
             let storage = self
                 .storages

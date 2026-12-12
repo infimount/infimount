@@ -77,6 +77,15 @@ struct TransferData {
     status: String,
     identity: Option<ObjectIdentity>,
     receipt: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<WorkspaceTransfer>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceTransfer {
+    scope: crate::workspace_auth::WorkspaceScope,
+    mutation: crate::state::WorkspaceMutation,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -290,6 +299,176 @@ impl SharedTransfers {
         Ok(())
     }
 
+    fn authorize_grant(
+        &self,
+        principal: &Principal,
+        grant: &GrantRecord,
+    ) -> Result<crate::storage::AuthorizedObject> {
+        let data = decode(grant)?;
+        if let Some(workspace) = &data.workspace {
+            let object = self.storage.authorize_workspace(
+                principal,
+                &workspace.scope,
+                &workspace.mutation.revision,
+                crate::workspace_auth::WorkspaceOperation::Write,
+            )?;
+            if object.canonical != grant.canonical
+                || workspace.mutation.scope_key != workspace.scope.scope_key()
+            {
+                return Err(HostedError::Unavailable);
+            }
+            Ok(object)
+        } else {
+            self.storage
+                .authorize(principal, &grant.canonical, McpOperation::Write)
+        }
+    }
+
+    pub(crate) async fn ensure_workspace_scope(
+        &self,
+        principal: &Principal,
+        scope: &crate::workspace_auth::WorkspaceScope,
+        id: &str,
+    ) -> Result<()> {
+        let mut tx = self.state.read_transaction().await?;
+        let grant = self.owned(&mut tx, principal, id).await?;
+        let data = decode(&grant)?;
+        if data.workspace.as_ref().is_none_or(|workspace| &workspace.scope != scope) {
+            return Err(HostedError::NotFound);
+        }
+        self.authorize_grant(principal, &grant)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_workspace_upload(
+        &self,
+        context: AuditContext<'_>,
+        scope: &crate::workspace_auth::WorkspaceScope,
+        path: &str,
+        expected_revision: Option<&str>,
+        operation_id: &str,
+        size: u64,
+        sha256: &str,
+        content_type: Option<&str>,
+        expires_at: u64,
+    ) -> Result<Value> {
+        use crate::workspace_auth::{normalize_path, validate_revision, WorkspaceOperation};
+        validate_revision(operation_id)?;
+        if let Some(expected) = expected_revision {
+            validate_revision(expected)?;
+        }
+        let path = normalize_path(path)?;
+        validate_content_type(content_type)?;
+        if sha256.len() != 64
+            || !sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(HostedError::InvalidRequest);
+        }
+        let config = self.storage.config().workspace.as_ref().ok_or(HostedError::NotFound)?;
+        crate::workspace_auth::authorize(config, context.principal, scope, WorkspaceOperation::Write)?;
+        let mut tx = self.state.transaction().await?;
+        if tx.grant(operation_id).await?.is_some() {
+            let grant = self.owned(&mut tx, context.principal, operation_id).await?;
+            let data = decode(&grant)?;
+            let workspace = data.workspace.as_ref().ok_or(HostedError::Conflict)?;
+            if &workspace.scope != scope
+                || workspace.mutation.path != path
+                || workspace.mutation.expected_revision.as_deref() != expected_revision
+                || workspace.mutation.operation_id != operation_id
+                || data.size != size
+                || data.sha256 != sha256
+                || data.content_type.as_deref() != content_type
+            {
+                return Err(HostedError::Conflict);
+            }
+            self.authorize_grant(context.principal, &grant)?;
+            if grant.kind == "completed" {
+                return completed_response(data);
+            }
+            if grant.kind != "upload" || data.status == "discarding" {
+                return Err(HostedError::Conflict);
+            }
+            return Ok(workspace_upload_response(
+                self.storage.config().public_url.as_str(),
+                operation_id,
+                &grant,
+                &data,
+            ));
+        }
+        if tx.receipt(operation_id).await?.is_some() {
+            return Err(HostedError::Conflict);
+        }
+        let scope_key = scope.scope_key();
+        let head = tx.workspace_head(&scope_key, &path).await?;
+        if head.as_ref().map(|head| head.revision.as_str()) != expected_revision {
+            return Err(HostedError::Conflict);
+        }
+        if let Some(head) = &head {
+            self.storage.authorize_workspace(
+                context.principal, scope, &head.revision, WorkspaceOperation::Write,
+            )?;
+        }
+        // The operation ID is caller-selected for retry. The revision is always
+        // generated here so reusing an old operation ID can never repeat a CAS token.
+        let mutation = crate::state::WorkspaceMutation {
+            scope_key,
+            path,
+            expected_revision: expected_revision.map(str::to_owned),
+            operation_id: operation_id.to_owned(),
+            revision: Uuid::new_v4().to_string(),
+        };
+        let object = self.storage.authorize_workspace(
+            context.principal,
+            scope,
+            &mutation.revision,
+            WorkspaceOperation::Write,
+        )?;
+        StoragePlane::check_content_type(&object, content_type)?;
+        tx.reserve(
+            operation_id,
+            ReservationRecord {
+                kind: ReservationKind::Upload,
+                owner: context.principal.owner_key(),
+                storage_id: object.storage.record.id.clone(),
+                path: object.relative.clone(),
+                size_bytes: size,
+                sha256: sha256.to_owned(),
+                expires_at,
+                phase: ReservationPhase::Reserved,
+            },
+            &self.storage.config().limits,
+        )
+        .await?;
+        let data = TransferData {
+            audit_identity: AuditIdentity::from_principal(context.principal),
+            size,
+            sha256: sha256.to_owned(),
+            content_type: content_type.map(str::to_owned),
+            stage_key: None,
+            status: "created".into(),
+            identity: None,
+            receipt: None,
+            workspace: Some(WorkspaceTransfer { scope: scope.clone(), mutation }),
+        };
+        let grant = GrantRecord {
+            owner: context.principal.owner_key(),
+            canonical: object.canonical,
+            acting_for: context.acting_for.map(|value| value.as_str().to_owned()),
+            expires_at,
+            kind: "upload".into(),
+            data: encode(&data)?,
+        };
+        tx.put_grant(operation_id, grant.clone()).await?;
+        tx.commit().await?;
+        Ok(workspace_upload_response(
+            self.storage.config().public_url.as_str(),
+            operation_id,
+            &grant,
+            &data,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_upload(
         &self,
@@ -353,6 +532,7 @@ impl SharedTransfers {
             status: "created".into(),
             identity: None,
             receipt: None,
+            workspace: None,
         };
         tx.put_grant(
             &id,
@@ -420,8 +600,7 @@ impl SharedTransfers {
         // Preserve the actual result of every owned attempt. Drop is only the
         // cancellation fallback, not the record for an ordinary early denial.
         let result = async {
-            self.storage
-                .authorize(principal, &grant.canonical, McpOperation::Write)?;
+            self.authorize_grant(principal, &grant)?;
             let mut data = decode(&grant)?;
             if grant.kind != "upload"
                 || data.stage_key.is_some()
@@ -446,7 +625,7 @@ impl SharedTransfers {
                     if crate::now_epoch_seconds() >= grant.expires_at {
                         return Err(HostedError::NotFound);
                     }
-                    self.storage.authorize(principal, &grant.canonical, McpOperation::Write)?;
+                    self.authorize_grant(principal, &grant)?;
                     let bytes = frame.map_err(|_| HostedError::InvalidRequest)?;
                     received = received.checked_add(bytes.len() as u64).ok_or(HostedError::Limit)?;
                     if received > data.size { return Err(HostedError::Limit); }
@@ -604,11 +783,10 @@ impl SharedTransfers {
                 if audit.is_none() {
                     audit = Some(self.audit(principal, &grant, "artifact_commit")?);
                 }
-                self.storage
-                    .authorize(principal, &grant.canonical, McpOperation::Write)?;
+                self.authorize_grant(principal, &grant)?;
                 let data = decode(&grant)?;
                 if grant.kind == "completed" {
-                    return data.receipt.ok_or(HostedError::Unavailable);
+                    return completed_response(data);
                 }
                 if grant.kind != "upload" || data.status == "discarding" {
                     return Err(HostedError::Conflict);
@@ -633,8 +811,7 @@ impl SharedTransfers {
                 break (grant, data, stage_lock, publishing);
             };
             let object =
-                self.storage
-                    .authorize(principal, &grant.canonical, McpOperation::Write)?;
+                self.authorize_grant(principal, &grant)?;
             if publishing {
                 return self.recover_publication(&stage_lock, id, true).await;
             }
@@ -663,8 +840,7 @@ impl SharedTransfers {
                 return Err(HostedError::Conflict);
             }
             let mut stage = self.import_shared(&stage_lock, id, &data).await?;
-            self.storage
-                .authorize(principal, &grant.canonical, McpOperation::Write)?;
+            self.authorize_grant(principal, &grant)?;
             let mut tx = self.state.transaction().await?;
             self.owned(&mut tx, principal, id).await?;
             // This fsynced intent is the acceptance point. The inode lock keeps
@@ -672,17 +848,27 @@ impl SharedTransfers {
             tx.begin_publication(id).await?;
             tx.commit().await?;
             drop(tx);
-            let commit = self
-                .storage
-                .commit_stage(
-                    principal,
-                    &object,
-                    &mut stage,
-                    data.content_type.as_deref(),
-                    None,
-                    retain_stage(&stage_lock, &self.state)?,
-                )
-                .await;
+            let commit = if data.workspace.is_some() {
+                self.storage
+                    .publish_managed_intent(
+                        &object.storage.record.id,
+                        &object.relative,
+                        &mut stage,
+                        data.content_type.as_deref(),
+                    )
+                    .await
+            } else {
+                self.storage
+                    .commit_stage(
+                        principal,
+                        &object,
+                        &mut stage,
+                        data.content_type.as_deref(),
+                        None,
+                        retain_stage(&stage_lock, &self.state)?,
+                    )
+                    .await
+            };
             if let Err(error) = commit {
                 // Keep uncertain publication charged until exact-byte recovery.
                 if error != HostedError::Conflict {
@@ -767,15 +953,44 @@ impl SharedTransfers {
         let now = crate::now_epoch_seconds();
         let mut tx = self.state.transaction().await?;
         self.validate_pair(&mut tx, id, &grant).await?;
-        tx.complete_publication(
+        if data.workspace.is_some() && identity.version.is_none() {
+            return Err(HostedError::Unsupported);
+        }
+        let published = tx.complete_publication(
             id,
             identity.version,
             identity.etag,
             now,
-            self.storage.config().events.enabled(),
+            data.workspace.is_none() && self.storage.config().events.enabled(),
         )
         .await?;
-        let response = json!({"upload_id":id,"state":"committed","path":grant.canonical,"written_bytes":data.size,"sha256":data.sha256,"content_type":data.content_type.as_deref().unwrap_or("application/octet-stream"),"overwrite":false});
+        let mut applied = true;
+        let response = if let Some(workspace) = &data.workspace {
+            let grace = self.storage.config().limits.grant_ttl_seconds
+                .max(self.storage.config().limits.request_timeout_seconds);
+            applied = tx.finalize_workspace(
+                &workspace.mutation,
+                &published,
+                data.content_type.as_deref(),
+                now,
+                now.saturating_add(grace),
+            ).await?;
+            if applied {
+                let head = tx.workspace_head(
+                    &workspace.mutation.scope_key,
+                    &workspace.mutation.path,
+                ).await?.ok_or(HostedError::Unavailable)?;
+                let mut response = crate::workspace::head_response(&head);
+                response["upload_id"] = json!(id);
+                response["state"] = json!("committed");
+                response["written_bytes"] = json!(data.size);
+                response
+            } else {
+                json!({"upload_id":id,"state":"conflict","path":workspace.mutation.path})
+            }
+        } else {
+            json!({"upload_id":id,"state":"committed","path":grant.canonical,"written_bytes":data.size,"sha256":data.sha256,"content_type":data.content_type.as_deref().unwrap_or("application/octet-stream"),"overwrite":false})
+        };
         data.receipt = Some(response.clone());
         data.status = "committed".into();
         grant.kind = "completed".into();
@@ -797,6 +1012,9 @@ impl SharedTransfers {
         }
         // A crash here leaves an orphan that maintenance removes by UUID.
         self.state.remove_stage(id)?;
+        if !applied {
+            return Err(HostedError::Conflict);
+        }
         Ok(response)
     }
 
@@ -805,8 +1023,7 @@ impl SharedTransfers {
         let grant = self.owned(&mut tx, principal, id).await?;
         let mut audit = self.audit(principal, &grant, "artifact_abort")?;
         let result = async {
-            self.storage
-                .authorize(principal, &grant.canonical, McpOperation::Write)?;
+            self.authorize_grant(principal, &grant)?;
             let data = decode(&grant)?;
             if grant.kind != "upload"
                 || tx
@@ -878,6 +1095,7 @@ impl SharedTransfers {
             status: "preparing".into(),
             identity: Some(source.identity.clone()),
             receipt: None,
+            workspace: None,
         };
         let mut grant = GrantRecord {
             owner: context.principal.owner_key(),
@@ -1096,6 +1314,7 @@ impl SharedTransfers {
         let provider_cleanup = async {
             if matches!(&self.storage.config().delivery,crate::delegation::DeliveryConfig::Presigned{options} if options.uploads)
                 || !self.storage.config().state.retention().is_empty()
+                || self.storage.config().workspace.is_some()
             {
                 self.storage
                     .sweep_presigned_staging(crate::now_epoch_seconds())
@@ -1379,6 +1598,34 @@ fn io_error(error: HostedError) -> io::Error {
     io::Error::other(error.code())
 }
 
+fn workspace_upload_response(
+    public_url: &str,
+    id: &str,
+    grant: &GrantRecord,
+    data: &TransferData,
+) -> Value {
+    json!({
+        "upload_id":id,
+        "url":format!("{public_url}/uploads/{id}"),
+        "method":"PUT",
+        "requires_authorization":true,
+        "delivery":"proxy",
+        "expires_seconds":grant.expires_at.saturating_sub(crate::now_epoch_seconds()),
+        "expires_at_unix_seconds":grant.expires_at,
+        "size_bytes":data.size,
+        "sha256":data.sha256,
+        "state":data.status
+    })
+}
+
+fn completed_response(data: TransferData) -> Result<Value> {
+    let response = data.receipt.ok_or(HostedError::Unavailable)?;
+    if data.workspace.is_some() && response["state"] == "conflict" {
+        return Err(HostedError::Conflict);
+    }
+    Ok(response)
+}
+
 fn encode(data: &TransferData) -> Result<Value> {
     serde_json::to_value(data).map_err(|_| HostedError::Internal)
 }
@@ -1395,6 +1642,26 @@ pub(crate) fn validate_transfer_pair(
     receipt: Option<&crate::state::PublicationReceipt>,
 ) -> Result<bool> {
     let data = decode(grant)?;
+    if let Some(workspace) = &data.workspace {
+        let policy = config.workspace.as_ref().ok_or(HostedError::Unavailable)?;
+        let storage = config.storages.iter()
+            .find(|storage| storage.record.id == policy.storage_id)
+            .ok_or(HostedError::Unavailable)?;
+        let path = policy.version_path(&workspace.scope, &workspace.mutation.revision)
+            .map_err(|_| HostedError::Unavailable)?;
+        if workspace.mutation.scope_key != workspace.scope.scope_key()
+            || workspace.mutation.operation_id != id
+            || crate::workspace_auth::normalize_path(&workspace.mutation.path)
+                .is_err()
+            || workspace.mutation.expected_revision.as_deref()
+                .is_some_and(|revision| crate::workspace_auth::validate_revision(revision).is_err())
+            || grant.canonical != format!("/{}/{}", storage.record.name, path)
+            || data.stage_key.is_some()
+            || !matches!(grant.kind.as_str(), "upload" | "completed")
+        {
+            return Err(HostedError::Unavailable);
+        }
+    }
     if data.audit_identity.audit_only().owner_key() != grant.owner {
         return Err(HostedError::Unavailable);
     }
@@ -1663,6 +1930,7 @@ mod tests {
                     status: "ready".into(),
                     identity: None,
                     receipt: None,
+            workspace: None,
                 })
                 .unwrap(),
             },
@@ -1822,6 +2090,7 @@ mod tests {
                         .into(),
                         identity: None,
                         receipt: None,
+            workspace: None,
                     })
                     .unwrap(),
                 },

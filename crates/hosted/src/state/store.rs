@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 use crate::config::Limits;
 use crate::error::{HostedError, Result};
+use super::{WorkspaceHead, WorkspaceMutation};
 
 use super::{
     object_key, CommittedObject, CursorKey, CursorRecord, GrantRecord, PublicationReceipt,
@@ -32,6 +33,66 @@ pub enum StoreTransaction {
 }
 
 impl StoreTransaction {
+
+    pub async fn workspace_head(
+        &mut self,
+        scope_key: &str,
+        path: &str,
+    ) -> Result<Option<WorkspaceHead>> {
+        match self {
+            Self::Filesystem(_) => Err(HostedError::Unsupported),
+            Self::Postgres(tx) => tx.workspace_head(scope_key, path).await,
+            Self::Sqlite(tx) => tx.workspace_head(scope_key, path).await,
+        }
+    }
+
+    pub async fn workspace_list(
+        &mut self,
+        scope_key: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceHead>> {
+        match self {
+            Self::Filesystem(_) => Err(HostedError::Unsupported),
+            Self::Postgres(tx) => tx.workspace_list(scope_key, prefix, after, limit).await,
+            Self::Sqlite(tx) => tx.workspace_list(scope_key, prefix, after, limit).await,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_workspace(
+        &mut self,
+        mutation: &WorkspaceMutation,
+        published: &CommittedObject,
+        content_type: Option<&str>,
+        now: u64,
+        retire_at: u64,
+    ) -> Result<bool> {
+        match self {
+            Self::Filesystem(_) => Err(HostedError::Unsupported),
+            Self::Postgres(tx) => {
+                tx.finalize_workspace(mutation, published, content_type, now, retire_at).await
+            }
+            Self::Sqlite(tx) => {
+                tx.finalize_workspace(mutation, published, content_type, now, retire_at).await
+            }
+        }
+    }
+
+    pub async fn delete_workspace(
+        &mut self,
+        mutation: &WorkspaceMutation,
+        now: u64,
+        retire_at: u64,
+    ) -> Result<bool> {
+        match self {
+            Self::Filesystem(_) => Err(HostedError::Unsupported),
+            Self::Postgres(tx) => tx.delete_workspace(mutation, now, retire_at).await,
+            Self::Sqlite(tx) => tx.delete_workspace(mutation, now, retire_at).await,
+        }
+    }
+
     pub async fn metadata(&mut self) -> Result<StoreMetadata> {
         match self {
             Self::Filesystem(tx) => Ok(StoreMetadata {

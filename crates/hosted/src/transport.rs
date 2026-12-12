@@ -20,7 +20,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use rmcp::transport::streamable_http_server::{
@@ -270,6 +270,7 @@ fn build_router(
         .route_service("/mcp", service)
         .route("/downloads/{id}", get(download).head(method_not_allowed))
         .route("/uploads/{id}", put(upload))
+        .route("/workspace", post(workspace))
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
         .route(
@@ -415,7 +416,7 @@ async fn boundary(
 
     let input_limit = if request.uri().path().starts_with("/uploads/") {
         state.config.limits.transfer_bytes
-    } else if request.uri().path() == "/mcp" {
+    } else if matches!(request.uri().path(), "/mcp" | "/workspace") {
         state.config.limits.json_bytes
     } else {
         0
@@ -443,7 +444,7 @@ async fn boundary(
         _ => {}
     }
     let (parts, body) = request.into_parts();
-    let body = if parts.uri.path() == "/mcp" {
+    let body = if matches!(parts.uri.path(), "/mcp" | "/workspace") {
         // The SDK reads Body directly, so an extractor-only DefaultBodyLimit
         // would not protect it. to_bytes applies http_body_util::Limited while
         // collecting actual frames, including requests with no Content-Length.
@@ -760,10 +761,14 @@ async fn ready(State(state): State<HttpState>) -> Response {
 }
 
 async fn protected_resource(State(state): State<HttpState>) -> Json<serde_json::Value> {
+    let mut scopes = vec![READ_SCOPE, CREATE_SCOPE, DOWNLOAD_SCOPE];
+    if state.config.workspace.is_some() {
+        scopes.extend([crate::workspace_auth::READ_SCOPE, crate::workspace_auth::WRITE_SCOPE]);
+    }
     Json(json!({
         "resource": format!("{}/mcp",state.config.public_url),
         "authorization_servers": [state.config.auth.issuer],
-        "scopes_supported": [READ_SCOPE,CREATE_SCOPE,DOWNLOAD_SCOPE],
+        "scopes_supported": scopes,
         "bearer_methods_supported": ["header"],
         "resource_name": "Infimount hosted storage"
     }))
@@ -798,6 +803,26 @@ async fn upload(
 ) -> Response {
     match lifetime
         .run(state.transfers.upload(&principal, &id, body))
+        .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn workspace(
+    State(state): State<HttpState>,
+    Extension(principal): Extension<Principal>,
+    Extension(lifetime): Extension<Arc<RequestLifetime>>,
+    Json(request): Json<crate::workspace::WorkspaceRequest>,
+) -> Response {
+    match lifetime
+        .run(crate::workspace::handle(
+            &state.storage,
+            &state.transfers,
+            &principal,
+            request,
+        ))
         .await
     {
         Ok(result) => Json(result).into_response(),
@@ -921,6 +946,7 @@ mod tests {
             audit,
             state: Default::default(),
             events: Default::default(),
+            workspace: None,
         });
         config.validate().unwrap();
         let storage = Arc::new(StoragePlane::new(config.clone()).unwrap());

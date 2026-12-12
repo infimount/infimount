@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 use super::record_validation::Record;
 use super::store::{EventLease, StoreMetadata};
+use super::workspace::{head_key, list_bounds, validate_location};
+use super::{WorkspaceHead, WorkspaceMutation, WorkspaceObjectRef};
 use super::{
     can_admit_count, object_key, pattern_matches, valid_hash, validate_id, within, CommittedObject,
     CursorKey, CursorRecord, GrantRecord, ObjectReference, OutboxEvent, PublicationReceipt,
@@ -38,6 +40,7 @@ pub(super) enum SnapshotKind {
     Receipts,
     Cursors,
     Events,
+    WorkspaceHeads,
 }
 
 #[derive(Clone)]
@@ -157,7 +160,7 @@ impl SqliteStore {
                     .await
                     .map_err(db_error)?;
                 let key = CursorKey::generate();
-                let inserted = sqlx::query("INSERT INTO infimount_metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key) VALUES(true,1,?1,'',false,?2) ON CONFLICT(singleton) DO NOTHING")
+                let inserted = sqlx::query("INSERT INTO infimount_metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key) SELECT true,2,?1,'',false,?2 WHERE NOT EXISTS(SELECT 1 FROM infimount_metadata WHERE singleton)")
                     .bind(binding).bind(key.as_bytes().as_slice()).execute(&mut *transaction).await.map_err(db_error)?.rows_affected();
                 if inserted == 1 {
                     for quota in config.quotas() {
@@ -168,6 +171,7 @@ impl SqliteStore {
                 }
                 transaction.commit().await.map_err(db_error)?;
             }
+            upgrade_schema(&pool, binding).await?;
             let row = sqlx::query("SELECT * FROM infimount_metadata WHERE singleton")
                 .fetch_optional(&pool)
                 .await
@@ -265,7 +269,7 @@ impl SqliteStore {
             return Err(HostedError::Conflict);
         }
         // The row counters are not enough to prove an import target is empty.
-        let populated: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM infimount_grants) OR EXISTS(SELECT 1 FROM infimount_reservations) OR EXISTS(SELECT 1 FROM infimount_objects) OR EXISTS(SELECT 1 FROM infimount_receipts) OR EXISTS(SELECT 1 FROM infimount_cursors) OR EXISTS(SELECT 1 FROM infimount_events) OR EXISTS(SELECT 1 FROM infimount_target_claims) OR EXISTS(SELECT 1 FROM infimount_principal_usage)")
+        let populated: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM infimount_grants) OR EXISTS(SELECT 1 FROM infimount_reservations) OR EXISTS(SELECT 1 FROM infimount_objects) OR EXISTS(SELECT 1 FROM infimount_receipts) OR EXISTS(SELECT 1 FROM infimount_cursors) OR EXISTS(SELECT 1 FROM infimount_events) OR EXISTS(SELECT 1 FROM infimount_target_claims) OR EXISTS(SELECT 1 FROM infimount_principal_usage) OR EXISTS(SELECT 1 FROM infimount_workspace_heads)")
             .fetch_one(transaction.connection()?).await.map_err(db_error)?;
         if populated {
             return Err(HostedError::Conflict);
@@ -413,6 +417,225 @@ impl SqliteTransaction {
         }
     }
 
+
+    pub(crate) async fn workspace_head(
+        &mut self,
+        scope_key: &str,
+        path: &str,
+    ) -> Result<Option<WorkspaceHead>> {
+        validate_location(scope_key, path)?;
+        sqlx::query("SELECT head_key,object_key,payload FROM infimount_workspace_heads WHERE head_key=?1")
+            .bind(head_key(scope_key, path))
+            .fetch_optional(self.connection()?)
+            .await
+            .map_err(db_error)?
+            .map(decode_workspace_head)
+            .transpose()
+    }
+
+    pub(crate) async fn workspace_list(
+        &mut self,
+        scope_key: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceHead>> {
+        let (lower, upper) = list_bounds(scope_key, prefix, after, limit)?;
+        let rows = if let Some(upper) = upper {
+            sqlx::query("SELECT head_key,object_key,payload FROM infimount_workspace_heads WHERE scope_key=?1 AND path>=?2 AND path<?3 AND path>?4 AND object_key IS NOT NULL ORDER BY path LIMIT ?5")
+                .bind(scope_key)
+                .bind(lower)
+                .bind(upper)
+                .bind(after.unwrap_or(""))
+                .bind(limit as i64)
+                .fetch_all(self.connection()?)
+                .await
+                .map_err(db_error)?
+        } else {
+            sqlx::query("SELECT head_key,object_key,payload FROM infimount_workspace_heads WHERE scope_key=?1 AND path>?2 AND object_key IS NOT NULL ORDER BY path LIMIT ?3")
+                .bind(scope_key)
+                .bind(after.unwrap_or(""))
+                .bind(limit as i64)
+                .fetch_all(self.connection()?)
+                .await
+                .map_err(db_error)?
+        };
+        rows.into_iter().map(decode_workspace_head).collect()
+    }
+
+    /// Runs in the publication transaction. A CAS loss is a committed outcome:
+    /// the caller must persist its conflict receipt before surfacing Conflict.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn finalize_workspace(
+        &mut self,
+        mutation: &WorkspaceMutation,
+        published: &CommittedObject,
+        content_type: Option<&str>,
+        now: u64,
+        retire_at: u64,
+    ) -> Result<bool> {
+        self.writable()?;
+        mutation.validate()?;
+        integer(now)?;
+        integer(retire_at)?;
+        if now == 0 || retire_at <= now {
+            return Err(HostedError::InvalidRequest);
+        }
+        let reference = WorkspaceObjectRef::from_object(published, content_type)?;
+        if published.publication_id != mutation.operation_id {
+            return Err(HostedError::InvalidRequest);
+        }
+        if published.version.as_deref().is_none_or(|version| version.is_empty() || version == "null") {
+            return Err(HostedError::Unsupported);
+        }
+        let current = self.workspace_head(&mutation.scope_key, &mutation.path).await?;
+        if let Some(head) = &current {
+            if head.operation_id == mutation.operation_id
+                && head.previous_revision == mutation.expected_revision
+            {
+                return if head.object.as_ref() == Some(&reference) {
+                    Ok(true)
+                } else {
+                    Err(HostedError::Conflict)
+                };
+            }
+        }
+        if !mutation.matches(current.as_ref())
+            || self.workspace_path_conflict(&mutation.scope_key, &mutation.path).await?
+        {
+            self.retire_workspace_object(&reference, retire_at).await?;
+            return Ok(false);
+        }
+        let mut object = self.object(&reference.storage_id, &reference.path).await?
+            .ok_or(HostedError::Unavailable)?;
+        if !reference.matches(&object) || object.delete_pending {
+            return Err(HostedError::Unavailable);
+        }
+        object.expires_at = None;
+        insert_record(
+            self.connection()?,
+            "UPDATE infimount_objects SET payload=?2 WHERE object_key=?1",
+            &reference.key(),
+            &object,
+        ).await?;
+        let head = WorkspaceHead {
+            scope_key: mutation.scope_key.clone(),
+            path: mutation.path.clone(),
+            revision: mutation.revision.clone(),
+            operation_id: mutation.operation_id.clone(),
+            previous_revision: mutation.expected_revision.clone(),
+            object: Some(reference.clone()),
+            updated_at: now,
+        };
+        self.put_workspace_head(&head).await?;
+        if let Some(previous) = current.and_then(|head| head.object) {
+            if previous.key() != reference.key() {
+                self.retire_workspace_object(&previous, retire_at).await?;
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) async fn delete_workspace(
+        &mut self,
+        mutation: &WorkspaceMutation,
+        now: u64,
+        retire_at: u64,
+    ) -> Result<bool> {
+        self.writable()?;
+        mutation.validate()?;
+        integer(now)?;
+        integer(retire_at)?;
+        if now == 0 || retire_at <= now {
+            return Err(HostedError::InvalidRequest);
+        }
+        let current = self.workspace_head(&mutation.scope_key, &mutation.path).await?;
+        if let Some(head) = &current {
+            if head.operation_id == mutation.operation_id
+                && head.previous_revision == mutation.expected_revision
+            {
+                return if head.object.is_none() {
+                    Ok(true)
+                } else {
+                    Err(HostedError::Conflict)
+                };
+            }
+        }
+        if !mutation.matches(current.as_ref()) {
+            return Ok(false);
+        }
+        self.put_workspace_head(&WorkspaceHead {
+            scope_key: mutation.scope_key.clone(),
+            path: mutation.path.clone(),
+            revision: mutation.revision.clone(),
+            operation_id: mutation.operation_id.clone(),
+            previous_revision: mutation.expected_revision.clone(),
+            object: None,
+            updated_at: now,
+        }).await?;
+        if let Some(previous) = current.and_then(|head| head.object) {
+            self.retire_workspace_object(&previous, retire_at).await?;
+        }
+        Ok(true)
+    }
+
+
+    async fn workspace_path_conflict(&mut self, scope_key: &str, path: &str) -> Result<bool> {
+        let ancestors = path.match_indices('/').map(|(end, _)| path[..end].to_owned())
+            .collect::<Vec<_>>();
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM infimount_workspace_heads WHERE scope_key=?1 AND object_key IS NOT NULL AND path IN (SELECT value FROM json_each(?2))) OR EXISTS(SELECT 1 FROM infimount_workspace_heads WHERE scope_key=?1 AND object_key IS NOT NULL AND path>=?3 AND path<?4)")
+            .bind(scope_key)
+            .bind(Json(ancestors))
+            .bind(format!("{path}/"))
+            .bind(format!("{path}0"))
+            .fetch_one(self.connection()?)
+            .await
+            .map_err(db_error)
+    }
+
+    async fn put_workspace_head(&mut self, head: &WorkspaceHead) -> Result<()> {
+        self.writable()?;
+        head.validate_record()?;
+        sqlx::query("INSERT INTO infimount_workspace_heads(head_key,payload,object_key) VALUES(?1,?2,?3) ON CONFLICT(head_key) DO UPDATE SET payload=excluded.payload,object_key=excluded.object_key")
+            .bind(head_key(&head.scope_key, &head.path))
+            .bind(Json(head))
+            .bind(head.object.as_ref().map(WorkspaceObjectRef::key))
+            .execute(self.connection()?)
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    async fn retire_workspace_object(
+        &mut self,
+        reference: &WorkspaceObjectRef,
+        retire_at: u64,
+    ) -> Result<()> {
+        let key = reference.key();
+        let pinned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM infimount_workspace_heads WHERE object_key=?1)")
+            .bind(&key)
+            .fetch_one(self.connection()?)
+            .await
+            .map_err(db_error)?;
+        if pinned {
+            return Err(HostedError::Conflict);
+        }
+        let mut object = self.object(&reference.storage_id, &reference.path).await?
+            .ok_or(HostedError::Unavailable)?;
+        if !reference.matches(&object) || object.delete_pending {
+            return Err(HostedError::Unavailable);
+        }
+        // Keep accounting until verified physical deletion. The retirement
+        // deadline also protects download grants issued before this replacement.
+        object.expires_at = Some(retire_at);
+        insert_record(
+            self.connection()?,
+            "UPDATE infimount_objects SET payload=?2 WHERE object_key=?1",
+            &key,
+            &object,
+        ).await
+    }
+
     pub(crate) async fn metadata(&mut self) -> Result<StoreMetadata> {
         Ok(StoreMetadata {
             initialized: self.metadata.initialized,
@@ -439,6 +662,7 @@ impl SqliteTransaction {
             SnapshotKind::Receipts => "SELECT id AS record_key,payload FROM infimount_receipts WHERE id>?1 ORDER BY id LIMIT ?2",
             SnapshotKind::Cursors => "SELECT id AS record_key,payload FROM infimount_cursors WHERE id>?1 ORDER BY id LIMIT ?2",
             SnapshotKind::Events => "SELECT id AS record_key,payload FROM infimount_events WHERE id>?1 ORDER BY id LIMIT ?2",
+            SnapshotKind::WorkspaceHeads => "SELECT head_key AS record_key,head_key,object_key,payload FROM infimount_workspace_heads WHERE head_key>?1 ORDER BY head_key LIMIT ?2",
         };
         let rows = sqlx::query(query)
             .bind(after.unwrap_or(""))
@@ -449,7 +673,7 @@ impl SqliteTransaction {
         let mut output = Vec::with_capacity(rows.len());
         for row in rows {
             let key: String = row.try_get("record_key").map_err(db_error)?;
-            if matches!(kind, SnapshotKind::Objects) {
+            if matches!(kind, SnapshotKind::Objects | SnapshotKind::WorkspaceHeads) {
                 if !valid_hash(&key) {
                     return Err(HostedError::Unavailable);
                 }
@@ -478,6 +702,20 @@ impl SqliteTransaction {
                         return Err(HostedError::Unavailable);
                     }
                     serde_json::to_value(event)
+                }
+                SnapshotKind::WorkspaceHeads => {
+                    let head = decode_workspace_head(row)?;
+                    if let Some(reference) = &head.object {
+                        let object = self.object(&reference.storage_id, &reference.path).await?
+                            .ok_or(HostedError::Unavailable)?;
+                        if !reference.matches(&object)
+                            || object.delete_pending
+                            || object.expires_at.is_some()
+                        {
+                            return Err(HostedError::Unavailable);
+                        }
+                    }
+                    serde_json::to_value(head)
                 }
             }
             .map_err(|_| HostedError::Unavailable)?;
@@ -856,7 +1094,7 @@ impl SqliteTransaction {
         emit_event: bool,
     ) -> Result<CommittedObject> {
         self.writable()?;
-        if emit_event != self.emit_events {
+        if emit_event && !self.emit_events {
             return Err(HostedError::Unavailable);
         }
         if self.receipt(id).await?.is_some() {
@@ -1500,8 +1738,52 @@ impl SqliteTransaction {
     }
 }
 
+
+/// The local lifetime lock excludes another hosted process during this upgrade.
+/// Rebuilding only the metadata table changes its version CHECK atomically and
+/// preserves every counter, source binding and cursor secret. Older binaries
+/// reject version two before they can ignore a live head or tombstone.
+async fn upgrade_schema(pool: &SqlitePool, binding: &str) -> Result<()> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    let row = sqlx::query("SELECT * FROM infimount_metadata WHERE singleton")
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(db_error)?
+        .ok_or(HostedError::Unavailable)?;
+    let version: i32 = row.try_get("schema_version").map_err(db_error)?;
+    if version == 1 {
+        validate_metadata_version(&row, binding, 1)?;
+        sqlx::query("ALTER TABLE infimount_metadata RENAME TO infimount_metadata_v1")
+            .execute(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+        sqlx::Executor::execute(&mut *transaction, SCHEMA)
+            .await
+            .map_err(db_error)?;
+        sqlx::query("INSERT INTO infimount_metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key,migration_hash,generation,reservation_count,reserved_bytes,pending_uploads,object_count,receipt_count,event_count,cursor_count,active_grant_count,completed_grant_count) SELECT singleton,2,binding,fingerprint,initialized,cursor_key,migration_hash,generation,reservation_count,reserved_bytes,pending_uploads,object_count,receipt_count,event_count,cursor_count,active_grant_count,completed_grant_count FROM infimount_metadata_v1")
+            .execute(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+        sqlx::query("DROP TABLE infimount_metadata_v1")
+            .execute(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+    } else {
+        validate_metadata(&row, binding)?;
+    }
+    transaction.commit().await.map_err(db_error)
+}
+
 fn validate_metadata(row: &SqliteRow, binding: &str) -> Result<StoreMetadata> {
-    if row.try_get::<i32, _>("schema_version").map_err(db_error)? != 1
+    validate_metadata_version(row, binding, 2)
+}
+
+fn validate_metadata_version(
+    row: &SqliteRow,
+    binding: &str,
+    version: i32,
+) -> Result<StoreMetadata> {
+    if row.try_get::<i32, _>("schema_version").map_err(db_error)? != version
         || row.try_get::<String, _>("binding").map_err(db_error)? != binding
     {
         return Err(HostedError::Unavailable);
@@ -1647,6 +1929,19 @@ async fn get_record<T: Record>(
         .await
         .map_err(db_error)?;
     row.map(decode_record).transpose()
+}
+
+
+fn decode_workspace_head(row: SqliteRow) -> Result<WorkspaceHead> {
+    let key: String = row.try_get("head_key").map_err(db_error)?;
+    let object: Option<String> = row.try_get("object_key").map_err(db_error)?;
+    let head: WorkspaceHead = decode_record(row)?;
+    if key != head_key(&head.scope_key, &head.path)
+        || object != head.object.as_ref().map(WorkspaceObjectRef::key)
+    {
+        return Err(HostedError::Unavailable);
+    }
+    Ok(head)
 }
 
 fn decode_record<T: Record>(row: SqliteRow) -> Result<T> {
@@ -2369,6 +2664,203 @@ mod tests {
             )
             .await;
         }
+    }
+
+
+
+    #[tokio::test]
+    async fn sqlite_v1_upgrade_preserves_authority_and_counters() {
+        let root = private_root();
+        let config = basic_config(root.path());
+        let binding = Uuid::new_v4().to_string();
+        let database = prepare_database(root.path(), true).unwrap();
+        let options = SqliteConnectOptions::new().filename(&database).create_if_missing(false);
+        let pool = SqlitePoolOptions::new().max_connections(1)
+            .connect_with(options).await.unwrap();
+        sqlx::Executor::execute(&pool, include_str!("testdata/sqlite_schema_v1.sql"))
+            .await.unwrap();
+        let key = vec![7_u8; 32];
+        sqlx::query("INSERT INTO infimount_metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key,object_count) VALUES(1,1,?1,?2,1,?3,1)")
+            .bind(&binding).bind(OWNER).bind(&key).execute(&pool).await.unwrap();
+        let id = Uuid::new_v4().to_string();
+        let object = CommittedObject {
+            publication_id: id.clone(), owner: OWNER.into(), storage_id: "storage".into(),
+            path: "legacy/file".into(), size_bytes: 3, sha256: DIGEST.into(),
+            committed_at: 100, expires_at: None, version: Some("v1".into()),
+            etag: None, delete_pending: false,
+        };
+        sqlx::query("INSERT INTO infimount_target_claims(object_key,publication_id) VALUES(?1,?2)")
+            .bind(object_key("storage", "legacy/file")).bind(&id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO infimount_objects(object_key,payload) VALUES(?1,?2)")
+            .bind(object_key("storage", "legacy/file")).bind(Json(&object)).execute(&pool).await.unwrap();
+        pool.close().await;
+
+        let store = SqliteStore::connect(&config, &binding, false, false).await.unwrap();
+        let mut transaction = store.transaction(false).await.unwrap();
+        assert_eq!(transaction.usage.objects, 1);
+        assert_eq!(transaction.metadata.cursor_key.as_bytes().as_slice(), key.as_slice());
+        assert_eq!(transaction.metadata.fingerprint, OWNER);
+        assert!(transaction.object("storage", "legacy/file").await.unwrap().is_some());
+        assert!(transaction.workspace_head(OWNER, "new/path").await.unwrap().is_none());
+        drop(transaction);
+        let row = sqlx::query("SELECT * FROM infimount_metadata WHERE singleton")
+            .fetch_one(&store.pool).await.unwrap();
+        assert_eq!(row.try_get::<i32, _>("schema_version").unwrap(), 2);
+        assert!(validate_metadata_version(&row, &binding, 1).is_err());
+        store.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_workspace_cas_retention_and_restart() {
+        let root = private_root();
+        verify_workspace(basic_config(root.path()), &Uuid::new_v4().to_string()).await;
+    }
+
+    fn workspace_mutation(path: &str, expected_revision: Option<&str>) -> WorkspaceMutation {
+        WorkspaceMutation {
+            scope_key: OWNER.into(),
+            path: path.into(),
+            expected_revision: expected_revision.map(str::to_owned),
+            revision: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+        }
+    }
+
+    async fn publish_workspace(
+        store: &SqliteStore,
+        mutation: &WorkspaceMutation,
+        physical: &str,
+        now: u64,
+    ) -> (bool, CommittedObject) {
+        admit(store, &mutation.operation_id, physical, 3).await.unwrap();
+        let mut transaction = store.transaction(true).await.unwrap();
+        transaction.begin_publication(&mutation.operation_id).await.unwrap();
+        let object = transaction.complete_publication(
+            &mutation.operation_id,
+            Some("exact-version".into()),
+            Some("etag".into()),
+            now,
+            false,
+        ).await.unwrap();
+        let applied = transaction.finalize_workspace(
+            mutation, &object, Some("text/plain"), now, now + 100,
+        ).await.unwrap();
+        transaction.put_grant(
+            &mutation.operation_id, completed_grant(physical, now),
+        ).await.unwrap();
+        transaction.commit().await.unwrap();
+        (applied, object)
+    }
+
+    async fn verify_workspace(mut config: StateConfig, binding: &str) {
+        match &mut config {
+            StateConfig::Sqlite { quotas, retention, capacities, .. }
+            | StateConfig::Postgres { quotas, retention, capacities, .. } => {
+                quotas.clear();
+                *capacities = crate::state::StateCapacities::default();
+                *retention = vec![RetentionRule {
+                    storage_id: "storage".into(),
+                    prefix_pattern: "revisions/one".into(),
+                    seconds: 1,
+                }];
+            }
+            _ => unreachable!(),
+        }
+        let store = SqliteStore::connect(&config, binding, true, true).await.unwrap();
+        initialize(&store).await;
+        let first = workspace_mutation("notes.txt", None);
+        let (applied, object) = publish_workspace(&store, &first, "revisions/one", 100).await;
+        assert!(applied);
+        assert_eq!(object.expires_at, Some(101));
+        let mut transaction = store.transaction(true).await.unwrap();
+        assert_eq!(transaction.object("storage", "revisions/one").await.unwrap().unwrap().expires_at, None);
+        assert!(transaction.mark_expired_objects(500, None, 100).await.unwrap().is_empty());
+        assert_eq!(transaction.usage.events, 0, "workspace publication must not emit an artifact event");
+        let mut replay = first.clone();
+        replay.revision = Uuid::new_v4().to_string();
+        assert!(transaction.finalize_workspace(
+            &replay, &object, Some("text/plain"), 101, 201,
+        ).await.unwrap());
+        assert_eq!(transaction.workspace_head(OWNER, "notes.txt").await.unwrap().unwrap().revision, first.revision);
+        transaction.commit().await.unwrap();
+
+        // Two publications using the same base cannot silently overwrite.
+        let second = workspace_mutation("notes.txt", Some(&first.revision));
+        let loser = workspace_mutation("notes.txt", Some(&first.revision));
+        assert!(publish_workspace(&store, &second, "revisions/two", 110).await.0);
+        assert!(!publish_workspace(&store, &loser, "revisions/loser", 111).await.0);
+        let mut transaction = store.transaction(false).await.unwrap();
+        assert_eq!(transaction.workspace_head(OWNER, "notes.txt").await.unwrap().unwrap().revision, second.revision);
+        assert_eq!(transaction.object("storage", "revisions/one").await.unwrap().unwrap().expires_at, Some(210));
+        assert_eq!(transaction.object("storage", "revisions/loser").await.unwrap().unwrap().expires_at, Some(211));
+        assert!(transaction.workspace_head(DIGEST, "notes.txt").await.unwrap().is_none());
+        drop(transaction);
+
+        let deletion = workspace_mutation("notes.txt", Some(&second.revision));
+        let mut transaction = store.transaction(true).await.unwrap();
+        assert!(transaction.delete_workspace(&deletion, 120, 220).await.unwrap());
+        transaction.commit().await.unwrap();
+        let mut replay = deletion.clone();
+        replay.revision = Uuid::new_v4().to_string();
+        let mut transaction = store.transaction(true).await.unwrap();
+        assert!(transaction.delete_workspace(&replay, 121, 221).await.unwrap());
+        assert_eq!(transaction.workspace_head(OWNER, "notes.txt").await.unwrap().unwrap().revision, deletion.revision);
+        transaction.commit().await.unwrap();
+        // Absence before any creation does not match a deletion tombstone.
+        let stale_create = workspace_mutation("notes.txt", None);
+        assert!(!publish_workspace(&store, &stale_create, "revisions/stale", 122).await.0);
+        let recreate = workspace_mutation("notes.txt", Some(&deletion.revision));
+        assert!(publish_workspace(&store, &recreate, "revisions/recreated", 123).await.0);
+        let mut delete_again = workspace_mutation("notes.txt", Some(&recreate.revision));
+        delete_again.operation_id = deletion.operation_id.clone();
+        let mut transaction = store.transaction(true).await.unwrap();
+        assert!(transaction.delete_workspace(&delete_again, 124, 224).await.unwrap());
+        assert_ne!(transaction.workspace_head(OWNER, "notes.txt").await.unwrap().unwrap().revision, deletion.revision);
+        transaction.commit().await.unwrap();
+
+        // File ancestors and descendants cannot both exist. Tombstones above
+        // did not reserve a directory or permanently block a later recreation.
+        let parent = workspace_mutation("a", None);
+        assert!(publish_workspace(&store, &parent, "revisions/parent", 130).await.0);
+        let child = workspace_mutation("a/b", None);
+        assert!(!publish_workspace(&store, &child, "revisions/child", 131).await.0);
+        let nested = workspace_mutation("c/d", None);
+        assert!(publish_workspace(&store, &nested, "revisions/nested", 132).await.0);
+        let ancestor = workspace_mutation("c", None);
+        assert!(!publish_workspace(&store, &ancestor, "revisions/ancestor", 133).await.0);
+
+        store.pool.close().await;
+        let store = SqliteStore::connect(&config, binding, false, true).await.unwrap();
+        let mut transaction = store.transaction(false).await.unwrap();
+        let tombstone = transaction.workspace_head(OWNER, "notes.txt").await.unwrap().unwrap();
+        assert!(tombstone.object.is_none());
+        assert_eq!(tombstone.revision, delete_again.revision);
+        let first_page = transaction.workspace_list(OWNER, "", None, 1).await.unwrap();
+        assert_eq!(first_page.len(), 1);
+        assert_eq!(first_page[0].path, "a");
+        let next_page = transaction.workspace_list(OWNER, "", Some("a"), 1).await.unwrap();
+        assert_eq!(next_page.len(), 1);
+        assert_eq!(next_page[0].path, "c/d");
+        assert_eq!(transaction.workspace_list(OWNER, "c", None, 10).await.unwrap()[0].path, "c/d");
+        assert!(transaction.workspace_list(DIGEST, "", None, 10).await.unwrap().is_empty());
+        let exported = transaction.snapshot_batch(SnapshotKind::WorkspaceHeads, None, 128).await.unwrap();
+        assert_eq!(exported.len(), 3);
+        assert!(exported.windows(2).all(|rows| rows[0].0 < rows[1].0));
+        assert!(exported.iter().any(|(_, value)| value["path"] == "notes.txt" && value["object"].is_null()));
+        drop(transaction);
+
+        let mut transaction = store.transaction(true).await.unwrap();
+        let due = transaction.mark_expired_objects(1000, None, 100).await.unwrap();
+        assert_eq!(due.len(), 7);
+        // Publication accounting still includes the retired bytes until actual
+        // provider deletion has been confirmed by the maintenance caller.
+        assert_eq!(transaction.usage.objects, 9);
+        for (_, object) in due {
+            transaction.finish_deletion(&object).await.unwrap();
+        }
+        assert_eq!(transaction.usage.objects, 2);
+        transaction.commit().await.unwrap();
+        store.pool.close().await;
     }
 
     fn set_publication_capacity(config: &mut StateConfig, field: usize, value: Option<u64>) {

@@ -17,6 +17,8 @@ pub mod storage;
 pub mod telemetry;
 pub mod transfers;
 pub mod transport;
+mod workspace;
+pub mod workspace_auth;
 
 pub fn now_epoch_seconds() -> u64 {
     std::time::SystemTime::now()
