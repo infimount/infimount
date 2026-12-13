@@ -2,16 +2,17 @@
 
 This matrix separates a storage tool connection, a persistent file backend and
 an Infimount-managed Agent Task launch. Support for one does not imply support
-for the other two. Evidence was reviewed on 2026-12-13.
+for the other two. Evidence and supported integration targets were reviewed on 2026-12-14.
 
 ## Integration surfaces
 
 | Surface | Contract | Current evidence and boundary |
 | --- | --- | --- |
 | Python DeepAgents | `InfimountBackend` and `InfimountInputsBackend` implement `BackendProtocol` | Qualified with `deepagents==0.7.49`, Python 3.11+. Real synchronous/async protocol, middleware, composite routing and complete deterministic agent graph tests. No shell execution. |
-| LangGraph | Workspace files can outlive graph threads through the stable owner tuple | The application still supplies the graph checkpointer and persists selected-input metadata. Infimount is not a LangGraph checkpoint store. |
+| LangGraph | `create_workspace_tools` returns sync/async tools for `ToolNode`, with workspace files outliving graph threads | Pinned LangGraph 1.3.3, model schemas contain only file arguments, real graph over the hosted HTTPS service. Studio supplies authorization, selected-input metadata and its graph checkpointer. |
+| Scoped FastMCP workspace facade | `create_workspace_server` exposes the same fixed-scope file operations | FastMCP 3.4.15 and 4.2.9 in separate environments, real in-process clients and shared operation tests. No listener starts automatically. The embedding application authenticates callers and binds one authorized owner. |
 | Ordinary desktop MCP | stdio or loopback Streamable HTTP filesystem tools | Generated setup for Claude Code/Desktop, Cursor, VS Code and OpenCode. Pi has an extension starter. Protocol/configuration tests do not certify every client release or model. |
-| Hosted artifact MCP | OAuth-protected Streamable HTTP tools for immutable artifacts | Production HTTP/TLS/OAuth qualification and the actual current OpenAI Agents SDK exercise the artifact surface. The mutable `/workspace` API is a separate authenticated HTTP contract, not an MCP tool. |
+| Hosted artifact MCP | OAuth-protected Streamable HTTP tools for immutable artifacts | Production HTTP/TLS/OAuth qualification and the actual current OpenAI Agents SDK exercise the artifact surface. The mutable `/workspace` API is separate. Its optional scoped Python MCP facade does not alter the artifact catalog. |
 | First-class desktop Agent Tasks | Restricted, task-scoped launch, followed by independent review and publication | Only Codex is enabled. Its terminal handoff is detached, so it is not a supervised job with captured completion/cancellation. Broader client qualification needs packaged real-client evidence. |
 | Claude Code Agent Tasks | Experimental `claude-pilot` feature | Not enabled in ordinary builds. Authenticated packaged Unix qualification remains outstanding. Windows process containment is not implemented. Normal Claude MCP access remains separate. |
 | OpenAI Agents SDK / Claude Agent SDK | MCP clients for connecting tool servers | OpenAI Agents 0.27.0 and MCP Python 2.3.0 are qualified against the actual sidecar over stdio and authenticated loopback HTTP, plus the hosted binary through verified TLS and synthetic JWT/JWKS. SDK FunctionTool conversion is covered. Claude Agent SDK supports MCP but has not been independently qualified here. Neither has a shipped native Infimount workspace or sandbox-provider adapter. |
@@ -47,59 +48,87 @@ checks, sandbox launcher or end-to-end model quality.
 
 ## MCP version compatibility
 
-The current lockfile resolves rmcp 1.8.0. Older protocol gates use the
-`initialize` handshake and MCP `2025-06-18`. Current MCP Python SDK v2 clients
-first send `server/discover`, then can fall back to the legacy handshake.
-Review found that rmcp closed stdio on that first request, preventing fallback.
-The stdio transport now answers the pre-initialize discovery probe with
-JSON-RPC method-not-found and keeps the connection open. This applies to both
-ordinary and task-scoped stdio. It does not advertise the newer protocol.
-Clients that require the modern discovery protocol without legacy fallback are
-outside the server's current protocol support.
+The lockfile resolves **rmcp 3.13.0**, which implements MCP **2026-07-28**
+natively and preserves supported legacy clients. Modern clients use
+`server/discover` or a direct first request with per-request metadata. They do
+not need the old initialize fallback. The previous discovery-rejection shim is
+removed. Legacy clients retain their negotiated version and legacy result shape.
 
-Run the real-client gate with the built Linux sidecar:
+The SDK validates modern HTTP routing headers against request bodies before
+handler dispatch. Hosted authentication still runs for every request, including
+discovery. Principal-sensitive discovery and list results use private, zero-TTL
+cache hints. Unsupported versions receive the standard error with supported
+versions. Only implemented capabilities are advertised. Support for the core
+protocol does not imply every optional extension.
+
+FastMCP is a separate Python framework, not the protocol version. The maintained
+3.x and current 4.x lines are qualified independently:
+
+| Actual client and transport | Required protocol | Verified boundary |
+| --- | --- | --- |
+| MCP Python 2.3.0, legacy stdio | 2025-11-25 | Legacy initialization, exact tool catalog, read, path denial and disabled write |
+| MCP Python 2.3.0, automatic stdio | 2026-07-28 | Native discovery plus the same tool/policy checks |
+| MCP Python 2.3.0, modern-only stdio | 2026-07-28 | Direct first request with no legacy fallback |
+| OpenAI Agents 0.27.0, stdio and authenticated loopback HTTP | 2026-07-28 | Current SDK negotiation, policy checks and FunctionTool schema conversion |
+| OpenAI Agents 0.27.0, hosted HTTPS | 2026-07-28 | Verified private CA, JWT/JWKS, scoped reads, foreign-principal denial and create-only publication |
+| FastMCP 3.4.15 with MCP Python 1.30.0, stdio and authenticated loopback HTTP | 2025-11-25 | Exact catalog, allowed read, denied path and disabled write |
+| FastMCP 4.2.9 with MCP Python 2.3.0, stdio and authenticated loopback HTTP | 2026-07-28 | Native modern negotiation and the same policy checks |
+| Both FastMCP versions, hosted HTTPS | Respective legacy or modern revision | Verified TLS, authentication, foreign-principal denial, create-only write and rejected overwrite preserving bytes |
+
+Run the MCP Python/OpenAI gate with built binaries:
 
 ```sh
-python -m pip install 'mcp==2.3.0' 'openai-agents==0.27.0'
-python scripts/qualify-mcp-clients.py --binary target/debug/infimount_mcp --report mcp-clients-acceptance.json
+python -m pip install 'mcp==2.3.0' 'openai-agents==0.27.0' 'moto[server,s3]==5.2.6'
+python scripts/qualify-mcp-clients.py --binary target/debug/infimount_mcp --hosted-binary target/debug/infimount-hosted --report mcp-clients-acceptance.json
 ```
 
-The gate covers MCP Python's legacy and automatic modes, OpenAI Agents stdio,
-and OpenAI Agents authenticated loopback Streamable HTTP. It verifies the actual
-tool catalog, allowed reads, denied paths, disabled writes and SDK FunctionTool
-schema conversion. Automatic stdio negotiation falls back to `2025-11-25`.
-It records client versions and the exact sidecar digest, uses synthetic data,
-disables tracing and makes no model calls. These tests are included in Rust CI
-and release qualification.
-
-The hosted branch reuses the existing disposable process fixture:
+The FastMCP runner creates separate disposable environments for the incompatible
+MCP SDK majors, checks the actual workspace facade, then tests the binaries:
 
 ```sh
-python -m pip install 'moto[server,s3]==5.2.6' 'mcp==2.3.0' 'openai-agents==0.27.0'
-python scripts/qualify-mcp-clients.py --hosted-binary target/debug/infimount-hosted --report hosted-mcp-clients-acceptance.json
+bash scripts/qualify-fastmcp-clients.sh --binary target/debug/infimount_mcp --hosted-binary target/debug/infimount-hosted --report-prefix fastmcp-clients-acceptance
 ```
 
-The 2026-12-13 local run passed all five cases:
+Reports record exact client versions, negotiated protocol and binary SHA-256.
+The two gates cover twelve actual-binary client/transport cases. Rust CI,
+hosted data-plane CI and release qualification run the appropriate transports.
+Existing Pi/JavaScript legacy client smoke remains part of qualification.
+All fixtures use synthetic data, retain certificate verification, disable model
+tracing and make no model calls.
 
-| Actual client and transport | Verified boundary |
-| --- | --- |
-| MCP Python 2.3.0, legacy stdio | Initialization, exact tool catalog, read, path denial, disabled write |
-| MCP Python 2.3.0, automatic stdio | Discovery fallback plus the same tool/policy checks |
-| OpenAI Agents 0.27.0, stdio | Current SDK connection and FunctionTool schema conversion |
-| OpenAI Agents 0.27.0, authenticated loopback HTTP | Current SDK automatic negotiation, policy checks and tool conversion |
-| OpenAI Agents 0.27.0, hosted HTTPS | Verified private CA, JWT/JWKS authentication, eight-tool catalog, exact allowed bytes, foreign-principal denial, create-only publication and tool conversion |
+FastMCP 3's underlying MCP 1.30 client logs a nonfatal warning when rmcp returns
+HTTP 202 after closing a legacy desktop HTTP session. Qualification verifies
+that the old session then receives HTTP 404, proving it was retired. The warning
+does not occur on the modern or hosted paths and is not suppressed by the gate.
 
-The hosted case is included in hosted data-plane CI and uses the real service
-binary. It supplies a synthetic access token directly. External OAuth consent,
-real identity-provider accounts, hosted SaaS MCP clients, paid model calls and
-the consuming application's complete workflow are separate evidence. This
-qualification does not turn those deployment choices into a mandatory manual
-release gate.
+External OAuth consent, real identity-provider accounts, hosted SaaS MCP clients,
+paid model calls and the consuming application's complete workflow remain
+separate evidence. These checks do not turn deployment choices into a blanket
+manual release gate.
 
-The current HTTP SDK can log a nonfatal session-termination warning because
-rmcp returns HTTP 202 after successfully closing a desktop HTTP session. Tool
-operations and the connection cleanup complete. This is not evidence of an
-authentication or storage failure.
+## LangGraph and Studio tools
+
+The optional Python factories share one `WorkspaceTools` implementation over the
+existing authenticated `WorkspaceClient`. They expose five workspace operations
+and, when explicitly supplied, two read-only selected-input operations. No tool
+schema accepts owner identity, agent ID, backend configuration or credentials.
+Replacements and deletions require the exact observed revision.
+
+Run the strict graph gate with:
+
+```sh
+python -m pip install 'langgraph==1.3.3'
+python scripts/test-workspace-tools.py --framework langgraph
+```
+
+The strict runner refuses missing/wrong dependencies or skipped tests. The real
+hosted workspace qualification additionally runs a deterministic `StateGraph`
+and `ToolNode` against the actual service through TLS, with persistent output,
+stale-write rejection and current application authorization checks. There is no
+paid model, proprietary Studio source or real sandbox in that fixture.
+
+See [the Studio integration guide](studio-workspace-integration.md) for the
+fixed-scope factories, storage profiles and actual deployment acceptance.
 
 For the enabled Codex task adapter, executable hashing proves which bytes will
 launch. Recognizing `codex-cli <version>` does not independently prove that the

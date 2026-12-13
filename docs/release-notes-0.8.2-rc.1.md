@@ -15,6 +15,12 @@ continues in the [v0.8.2 roadmap](roadmaps/v0.8.2-governed-agent-data-plane.md).
 
 ## Desktop MCP binary operations
 
+- The official Rust SDK is upgraded to rmcp 3.13.0 for native MCP 2026-07-28,
+  preserving legacy initialize clients. Modern-only clients no longer depend on
+  a fallback shim. FastMCP 3.4.15 and 4.2.9 are qualified separately.
+- The obsolete rmcp RustSec exception is removed because the dependency now
+  includes the upstream fix. Fresh dependency audits remain a publication gate.
+
 - `write_file` accepts UTF-8 text or base64 binary content. Limits apply to decoded
   bytes, and invalid or oversized content fails before storage side effects.
 - Configurable read and write limits can reduce the existing desktop ceilings.
@@ -80,6 +86,11 @@ the [workspace readiness matrix](proposals/agent-workspace-readiness.md).
 
 Python clients include an optional pinned DeepAgents file backend, read-only
 selected-input routing and explicit materialize/commit sandbox synchronization.
+New optional LangGraph tools and a FastMCP workspace factory share the same
+fixed-scope file operations, paged reads and explicit revision preconditions.
+The first application target is iQ Studio under
+[ADR 0017](adr/0017-current-mcp-and-studio-workspace-tools.md). The factory starts
+no listener and does not replace the application's login or scope binding.
 These are separate from MCP connections and native agent execution. See the
 [harness compatibility matrix](agent-harness-compatibility.md) for exact claims.
 The consuming application still owns login, agent membership, saved selections,

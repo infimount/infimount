@@ -182,6 +182,12 @@ Keep the default bind address at `127.0.0.1` for desktop/local use. Binding to `
 
 ## Available Tools
 
+The current source supports MCP 2026-07-28 natively and retains supported legacy
+initialize clients. FastMCP 3.4.15 and 4.2.9 are qualified in separate environments,
+alongside MCP Python, OpenAI Agents and the existing JavaScript smoke. See
+[the exact version and transport matrix](agent-harness-compatibility.md#mcp-version-compatibility).
+FastMCP's package version and MCP's dated protocol revision are different things.
+
 The exact exposed tool list is controlled from MCP settings.
 Current tool groups include:
 

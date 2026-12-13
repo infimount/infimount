@@ -20,7 +20,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::confirmation::ConfirmationManager;
-use crate::legacy_handshake::LegacyHandshakeTransport;
 use crate::registry::StorageRegistry;
 use crate::server::InfimountMcpServer;
 use crate::session::SessionManager;
@@ -74,9 +73,9 @@ async fn enforce_http_auth(
     }
 }
 
-/// Preserve the SDK's JSON-RPC parsing/error behavior while bounding its
-/// otherwise unbounded read_until allocation. Only one bounded scratch chunk
-/// is read ahead, and an oversized frame terminates the input before parsing.
+/// Terminate oversized input before the SDK parses JSON. Only one bounded
+/// scratch chunk is read ahead. The SDK's frame ceiling is configured to the
+/// same limit so valid escaped binary payloads are accepted by both layers.
 pub(crate) struct BoundedStdioInput<R> {
     inner: R,
     limit: usize,
@@ -202,10 +201,10 @@ pub async fn serve_stdio_with_limits(
     let service = InfimountMcpServer::new(ctx, enabled_tools);
     let (stdin, stdout) = rmcp::transport::stdio();
     let running = service
-        .serve(LegacyHandshakeTransport::new(AsyncRwTransport::new_server(
-            BoundedStdioInput::new(stdin, request_limit),
-            stdout,
-        )))
+        .serve(
+            AsyncRwTransport::new_server(BoundedStdioInput::new(stdin, request_limit), stdout)
+                .with_max_line_length(request_limit),
+        )
         .await
         .map_err(rmcp::RmcpError::from)
         .map_err(Box::new)?;
@@ -279,6 +278,9 @@ pub async fn start_http_server_with_limits(
 
     let cancellation_token = CancellationToken::new();
     let config = StreamableHttpServerConfig::default()
+        // The SDK's own framing bound must admit the same configured binary
+        // payloads as our authenticated, streaming body boundary.
+        .with_max_request_body_bytes(byte_limits.max_request_bytes())
         .with_cancellation_token(cancellation_token.child_token());
     let registry_for_factory = registry.clone();
     let enabled_tools_for_factory = enabled_tools.clone();

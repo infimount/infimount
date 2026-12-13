@@ -1,28 +1,19 @@
-# Scoped exception for RUSTSEC-2026-0462 (rmcp)
+# Retired exception for RUSTSEC-2026-0462 (rmcp)
 
-Issued 2026-11-09. The rmcp 1.8.0 built-in Streamable HTTP *clients*
-buffer HTTP JSON/error responses without a byte cap. Patched in rmcp 3.9.0.
+Status: **retired on 2026-12-14** by the migration to rmcp 3.13.0.
 
-Infimount currently uses only rmcp's server and stdio transports. The
-`crates/mcp/Cargo.toml` dependency enables `transport-io` and
-`transport-streamable-http-server`; source uses `StreamableHttpService`,
-`LocalSessionManager` and `rmcp::transport::stdio`. No Streamable HTTP
-client is compiled into Infimount under the resolved Cargo feature graph.
+The former exception, issued 2026-11-09, covered rmcp 1.8.0 while Infimount
+compiled only its unaffected server and stdio transports. A resolved-feature
+guard rejected enabling the affected Streamable HTTP client features.
 
-The dependency audit remains blocking outside the exceptions documented in
-the [dependency audit policy](security.md#dependency-audit-policy).
-RUSTSEC-2026-0462 is allowed only after
-`scripts/check-rmcp-client-transport-disabled.mjs` verifies the
-**resolved** rmcp 1.x feature set from `cargo metadata --locked`.
-It fails if any client feature, including generic Streamable HTTP,
-reqwest or Unix socket clients, becomes active, or if rmcp upgrades
-major version without removing the exception. The guard has independent
-positive and negative fixtures in `--self-test`.
+The [upstream advisory](https://rustsec.org/advisories/RUSTSEC-2026-0462.html)
+identifies unbounded buffering of HTTP client responses and a fix in rmcp 3.9.0.
+The current 3.13.0 dependency contains that fix. The dependency audit no longer
+ignores this advisory, and the old 1.x-only exception guard has been removed.
+This file remains as the historical destination for earlier links.
 
-This is a **conditional risk exception**, not a claim the affected crate
-has been patched. Issue #231 tracks migrating Infimount's MCP server
-and stdio integrations to rmcp >=3.9.0, then removing the exception.
-The existing loopback-only bearer-authenticated server constraints remain.
-
-Primary advisory: https://rustsec.org/advisories/RUSTSEC-2026-0462.html
-Tracking: https://github.com/infimount/infimount/issues/231
+The same upgrade provides native MCP 2026-07-28 support while retaining legacy
+clients. See [the client qualification matrix](agent-harness-compatibility.md)
+and [tracking issue #231](https://github.com/infimount/infimount/issues/231).
+The remaining scoped exceptions are documented in
+[the dependency audit policy](security.md#dependency-audit-policy).

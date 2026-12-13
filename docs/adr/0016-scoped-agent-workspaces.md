@@ -5,6 +5,14 @@
 - User approval: extend Infimount with durable user-scoped and agent-scoped working files
 - Extends ADR 0015 H5(b) for the explicitly enabled workspace API
 
+This ADR records the original single-process S3 decision. Subsequent accepted
+implementation added managed filesystem content, reusable user uploads and the
+explicit PostgreSQL replicated profile. Current deployment and schema contracts
+are in [the workspace guide](../hosted-agent-workspaces.md) and
+[replicated workspaces](../replicated-agent-workspaces.md).
+[ADR 0017](0017-current-mcp-and-studio-workspace-tools.md) adds the focused
+LangGraph and iQ Studio integration target.
+
 ## Decision
 
 An agent workspace is identified by the end-user identity issuer, tenant, stable

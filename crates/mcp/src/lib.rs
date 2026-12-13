@@ -2,12 +2,13 @@ pub mod agent_task_server;
 pub mod audit;
 pub mod confirmation;
 pub mod errors;
-mod legacy_handshake;
 pub mod migration_cleanup;
 pub mod opendal_adapter;
 pub mod path;
 pub mod policy;
 pub mod prompts;
+#[cfg(test)]
+mod protocol_tests;
 pub mod registry;
 pub mod resources;
 pub mod runtime;

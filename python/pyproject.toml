@@ -18,6 +18,8 @@ classifiers = [
 
 [project.optional-dependencies]
 deepagents = ["deepagents==0.7.49"]
+langgraph = ["langgraph==1.3.3"]
+mcp = ["fastmcp==4.2.9"]
 
 [tool.maturin]
 manifest-path = "../crates/python/Cargo.toml"

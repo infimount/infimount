@@ -47,6 +47,19 @@ protocols. Infimount should not imply that provider reach alone is unique.
 
 ## Improvements that deserve priority
 
+On 2026-12-14 the user selected LangGraph and iQ Studio as the first application
+target. [ADR 0017](../adr/0017-current-mcp-and-studio-workspace-tools.md) accepts
+native current MCP and a small shared workspace tool surface. The
+[Studio guide](../studio-workspace-integration.md) applies the useful integration
+lessons while retaining a narrow scope. This does not adopt the rest of any
+competitor's platform.
+
+[Apache OpenDAL YinYang](https://github.com/apache/opendal-yinyang) is also worth
+tracking before a future mount or synchronization project. Its current managed
+and direct volume work remains experimental and under active redesign. It is an
+upstream candidate to evaluate when live mounts become necessary, not a new
+Infimount dependency or release requirement.
+
 | Priority | Work | Evidence of completion |
 | --- | --- | --- |
 | Current release | Fix reproduced correctness or client-protocol failures and make fresh audit gates mandatory for publication | Actual binary/client regression plus successful checks on the reviewed commit |

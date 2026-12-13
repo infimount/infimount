@@ -23,7 +23,7 @@ opendal = { version = "0.58.1", features = ["services-fs", "services-s3", "servi
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "rustls", "stream"] }
 reqsign-aws-v4 = "=3.2.0"
 reqsign-core = "=3.3.0"
-rmcp = { version = "1.4.0", features = ["transport-streamable-http-server"] }
+rmcp = { version = "3.13.0", default-features = false, features = ["base64", "server", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

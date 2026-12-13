@@ -220,16 +220,19 @@ jobs:
           python -m pip install 'mcp==2.3.0' 'openai-agents==0.27.0'
           npm ci --prefix examples/agent-integrations/pi-infimount-extension --ignore-scripts --no-audit --no-fund
 
-      - name: Qualify MCP SDK, OpenAI Agents and committed stdio examples
+      - name: Qualify MCP SDK, FastMCP, OpenAI Agents and stdio examples
         run: |
           MCP_BINARY="$PWD/apps/desktop/src-tauri/binaries/mcp-$(rustc --print host-tuple)"
           python scripts/qualify-mcp-clients.py --binary "$MCP_BINARY" --report mcp-clients-acceptance.json
+          bash scripts/qualify-fastmcp-clients.sh --binary "$MCP_BINARY" --report-prefix fastmcp-clients-acceptance
           INFIMOUNT_MCP_COMMAND="$MCP_BINARY" npm --prefix examples/agent-integrations/pi-infimount-extension run smoke
 
       - uses: actions/upload-artifact@v6
         with:
           name: mcp-client-compatibility
-          path: mcp-clients-acceptance.json
+          path: |
+            mcp-clients-acceptance.json
+            fastmcp-clients-acceptance-*.json
           if-no-files-found: error
 
       - name: Clippy

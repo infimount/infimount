@@ -158,6 +158,23 @@ subject to independent review and exact-source release qualification.
 
 No v0.9 release is planned for roughly the next year.
 
+Scoped mutable agent workspaces, immutable user-upload libraries and qualified
+shared content are approved under
+[ADR 0016](docs/adr/0016-scoped-agent-workspaces.md). Their current deployment
+contracts are documented in the
+[workspace guide](docs/hosted-agent-workspaces.md) and
+[explicit replicated profile](docs/replicated-agent-workspaces.md).
+
+The next focused integration target is **LangGraph and iQ Studio**, accepted on
+2026-12-14 under
+[ADR 0017](docs/adr/0017-current-mcp-and-studio-workspace-tools.md). Current MCP
+support and small scoped Python tools expose the existing workspace contract.
+Studio owns login, user-agent permission, graph checkpoints and execution.
+Infimount owns durable file revisions, conflict handling and storage adaptation.
+Optional adapters do not introduce an agent runtime or a generic MCP gateway.
+The [integration guide](docs/studio-workspace-integration.md) defines the bounded
+application acceptance and deferred work.
+
 ## Brand personality
 
 Minimal, native, careful.

@@ -20,6 +20,10 @@ on:
       - "scripts/qualify-hosted-data-plane.py"
       - "scripts/qualify-hosted-process.py"
       - "scripts/qualify-mcp-clients.py"
+      - "scripts/mcp_client_fixtures.py"
+      - "scripts/qualify-fastmcp-clients.py"
+      - "scripts/qualify-fastmcp-clients.sh"
+      - "scripts/test-workspace-tools.py"
       - "scripts/qualify-hosted-keycloak.py"
       - "scripts/qualify-hosted-presign.py"
       - "scripts/qualify-hosted-shared.py"
@@ -56,6 +60,10 @@ on:
       - "scripts/qualify-hosted-data-plane.py"
       - "scripts/qualify-hosted-process.py"
       - "scripts/qualify-mcp-clients.py"
+      - "scripts/mcp_client_fixtures.py"
+      - "scripts/qualify-fastmcp-clients.py"
+      - "scripts/qualify-fastmcp-clients.sh"
+      - "scripts/test-workspace-tools.py"
       - "scripts/qualify-hosted-keycloak.py"
       - "scripts/qualify-hosted-presign.py"
       - "scripts/qualify-hosted-shared.py"
@@ -168,9 +176,14 @@ jobs:
         run: >-
           python scripts/qualify-mcp-clients.py --hosted-binary target/debug/infimount-hosted
           --report hosted-mcp-clients-acceptance.json
+      - name: Qualify FastMCP 3 and 4 through hosted TLS and OAuth
+        run: >-
+          bash scripts/qualify-fastmcp-clients.sh --hosted-binary target/debug/infimount-hosted
+          --report-prefix hosted-fastmcp-clients-acceptance
       - name: Qualify scoped workspace backend and trusted sandbox handoff
         run: |
-          pip install 'deepagents==0.7.49'
+          pip install 'deepagents==0.7.49' 'langgraph==1.3.3'
+          python scripts/test-workspace-tools.py --framework langgraph
           python scripts/test-deepagents-workspace.py
           python scripts/qualify-hosted-workspace.py --binary target/debug/infimount-hosted --require-adapter --report hosted-workspace-acceptance.json
       - name: Qualify PostgreSQL replicas with separate pod scratch
@@ -215,7 +228,9 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: hosted-process-acceptance
-          path: hosted-*-acceptance.json
+          path: |
+            hosted-*-acceptance.json
+            hosted-fastmcp-clients-acceptance-*.json
           if-no-files-found: error
       - name: Check example configurations without starting a listener
         run: |

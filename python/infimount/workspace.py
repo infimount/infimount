@@ -97,6 +97,20 @@ class WorkspaceFile:
     content: bytes
 
 
+@dataclass(frozen=True)
+class WorkspaceListPage:
+    entries: tuple[WorkspaceMetadata, ...]
+    next_after: str | None
+
+
+@dataclass(frozen=True)
+class WorkspaceReadPage:
+    metadata: WorkspaceMetadata
+    content: bytes
+    offset: int
+    next_offset: int | None
+
+
 def normalize_path(path: str, *, allow_root: bool = False) -> str:
     """Return a canonical absolute path inside the already selected workspace."""
     if not isinstance(path, str) or "\\" in path or any(ord(c) < 32 for c in path):
@@ -221,6 +235,10 @@ class WorkspaceClient:
     def scope(self) -> WorkspaceScope | UserLibraryScope:
         return self._scope
 
+    @property
+    def page_size(self) -> int:
+        return self._page_size
+
     def __repr__(self) -> str:
         return "WorkspaceClient(scope=<trusted>, credentials=<redacted>)"
 
@@ -303,42 +321,102 @@ class WorkspaceClient:
             raise WorkspaceError("invalid_response")
         return result
 
-    def list(self, prefix: str = "", *, include_deleted: bool = False) -> Iterator[WorkspaceMetadata]:
-        """Walk all keyset pages without an application-imposed total file cap."""
+    def list_page(
+        self, prefix: str = "", *, after: str | None = None, include_deleted: bool = False,
+    ) -> WorkspaceListPage:
+        """Return one configured-size page. Pass next_after unchanged to continue."""
         canonical = normalize_path(prefix, allow_root=True)
-        after: str | None = None
-        while True:
-            response = self._call(
-                "list", prefix=canonical.lstrip("/"), after=after,
-                limit=self._page_size, include_deleted=include_deleted,
-            )
-            entries = response.get("entries")
-            if not isinstance(entries, list):
+        if after is not None:
+            after = normalize_path(after).lstrip("/")
+        if type(include_deleted) is not bool:
+            raise WorkspaceError("invalid_request")
+        response = self._call(
+            "list", prefix=canonical.lstrip("/"), after=after,
+            limit=self._page_size, include_deleted=include_deleted,
+        )
+        entries = response.get("entries")
+        if not isinstance(entries, list) or len(entries) > self._page_size:
+            raise WorkspaceError("invalid_response")
+        previous = after
+        result = []
+        for entry in entries:
+            if not isinstance(entry, dict):
                 raise WorkspaceError("invalid_response")
-            previous = after
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    raise WorkspaceError("invalid_response")
-                item = _metadata(entry)
-                key = item.path.lstrip("/")
-                if previous is not None and key <= previous:
-                    raise WorkspaceError("invalid_response")
-                if canonical != "/" and item.path != canonical and not item.path.startswith(canonical + "/"):
-                    raise WorkspaceError("invalid_response")
-                if not include_deleted and not item.exists:
-                    raise WorkspaceError("invalid_response")
-                previous = key
-                yield item
-            next_after = response.get("next_after")
-            if next_after is None:
-                return
+            item = _metadata(entry)
+            key = item.path.lstrip("/")
+            if previous is not None and key <= previous:
+                raise WorkspaceError("invalid_response")
+            if canonical != "/" and item.path != canonical and not item.path.startswith(canonical + "/"):
+                raise WorkspaceError("invalid_response")
+            if not include_deleted and not item.exists:
+                raise WorkspaceError("invalid_response")
+            previous = key
+            result.append(item)
+        next_after = response.get("next_after")
+        if next_after is not None:
             if not isinstance(next_after, str) or not next_after:
                 raise WorkspaceError("invalid_response")
             if after is not None and next_after <= after:
                 raise WorkspaceError("invalid_response")
             if previous is not None and next_after < previous:
                 raise WorkspaceError("invalid_response")
-            after = next_after
+        return WorkspaceListPage(tuple(result), next_after)
+
+    def list(self, prefix: str = "", *, include_deleted: bool = False) -> Iterator[WorkspaceMetadata]:
+        """Walk all keyset pages without an application-imposed total file cap."""
+        after: str | None = None
+        while True:
+            page = self.list_page(prefix, after=after, include_deleted=include_deleted)
+            yield from page.entries
+            if page.next_after is None:
+                return
+            after = page.next_after
+
+    def read_page(
+        self, path: str, *, offset: int = 0, revision: str | None = None,
+    ) -> WorkspaceReadPage:
+        """Read one configured-size byte range, pinned to a supplied revision.
+
+        A range does not independently verify the whole-file digest. Use read()
+        for an assembled file with its full SHA-256 checked. For continuation,
+        supply the returned revision and next_offset on the next request.
+        """
+        canonical = normalize_path(path)
+        if type(offset) is not int or offset < 0 or (offset > 0 and revision is None):
+            raise WorkspaceError("invalid_request")
+        if revision is not None:
+            try:
+                _revision(revision, optional=False)
+            except WorkspaceError:
+                raise WorkspaceError("invalid_request") from None
+        arguments: dict[str, Any] = {
+            "path": canonical.lstrip("/"), "offset": offset,
+            "length": self._read_chunk_bytes,
+        }
+        if revision is not None:
+            arguments["revision"] = revision
+        response = self._call("read", **arguments)
+        metadata = _metadata(response)
+        if metadata.path != canonical or not metadata.exists:
+            raise WorkspaceError("not_found" if not metadata.exists else "invalid_response")
+        if revision is not None and metadata.revision != revision:
+            raise WorkspaceError("conflict")
+        try:
+            chunk = base64.b64decode(response["content"], validate=True)
+        except (KeyError, ValueError, TypeError):
+            raise WorkspaceError("invalid_response") from None
+        if len(chunk) > self._read_chunk_bytes or offset + len(chunk) > metadata.size_bytes:
+            raise WorkspaceError("invalid_response")
+        next_offset = response.get("next_offset")
+        if next_offset is None:
+            if offset + len(chunk) != metadata.size_bytes:
+                raise WorkspaceError("invalid_response")
+        elif (
+            type(next_offset) is not int or next_offset != offset + len(chunk)
+            or not chunk or next_offset >= metadata.size_bytes
+        ):
+            raise WorkspaceError("invalid_response")
+        return WorkspaceReadPage(metadata, chunk, offset, next_offset)
 
     def read(self, path: str, *, revision: str | None = None) -> WorkspaceFile:
         """Read one revision in bounded HTTP chunks. A concurrent change conflicts."""
@@ -348,16 +426,8 @@ class WorkspaceClient:
         first: WorkspaceMetadata | None = None
         expected_revision = revision
         while True:
-            arguments: dict[str, Any] = {
-                "path": canonical.lstrip("/"), "offset": offset,
-                "length": self._read_chunk_bytes,
-            }
-            if expected_revision is not None:
-                arguments["revision"] = expected_revision
-            response = self._call("read", **arguments)
-            metadata = _metadata(response)
-            if metadata.path != canonical or not metadata.exists:
-                raise WorkspaceError("not_found" if not metadata.exists else "invalid_response")
+            page = self.read_page(canonical, offset=offset, revision=expected_revision)
+            metadata = page.metadata
             if first is None:
                 first = metadata
                 if revision is not None and metadata.revision != revision:
@@ -365,20 +435,10 @@ class WorkspaceClient:
                 expected_revision = metadata.revision
             elif metadata != first:
                 raise WorkspaceError("conflict")
-            try:
-                chunk = base64.b64decode(response["content"], validate=True)
-            except (KeyError, ValueError, TypeError):
-                raise WorkspaceError("invalid_response") from None
-            chunks.append(chunk)
-            next_offset = response.get("next_offset")
+            chunks.append(page.content)
+            next_offset = page.next_offset
             if next_offset is None:
-                if offset + len(chunk) != metadata.size_bytes:
-                    raise WorkspaceError("invalid_response")
                 break
-            if type(next_offset) is not int or next_offset != offset + len(chunk) or not chunk:
-                raise WorkspaceError("invalid_response")
-            if next_offset >= metadata.size_bytes:
-                raise WorkspaceError("invalid_response")
             offset = next_offset
         content = b"".join(chunks)
         if first.sha256 is not None and hashlib.sha256(content).hexdigest() != first.sha256:
@@ -394,7 +454,7 @@ class WorkspaceClient:
         canonical = normalize_path(path)
         if not isinstance(content, bytes):
             raise TypeError("content must be bytes.")
-        operation_id = operation_id or str(uuid.uuid4())
+        operation_id = str(uuid.uuid4()) if operation_id is None else operation_id
         try:
             _revision(operation_id, optional=False)
             _revision(expected_revision)
@@ -449,7 +509,7 @@ class WorkspaceClient:
         self, path: str, *, expected_revision: str, operation_id: str | None = None,
     ) -> WorkspaceMetadata:
         canonical = normalize_path(path)
-        operation_id = operation_id or str(uuid.uuid4())
+        operation_id = str(uuid.uuid4()) if operation_id is None else operation_id
         try:
             _revision(expected_revision, optional=False)
             _revision(operation_id, optional=False)

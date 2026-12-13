@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use infimount_core::SourceKind;
 use rmcp::model::{
-    CallToolRequestMethod, CallToolRequestParams, CallToolResult, ErrorData, Implementation,
-    ListToolsResult, ServerCapabilities, ServerInfo, Tool, ToolsCapability,
+    CacheScope, CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult,
+    ErrorData, Implementation, ListToolsResult, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::{ServerHandler, ServiceExt};
 use serde_json::{json, Map, Value};
@@ -555,14 +555,8 @@ fn prepare_task_mutation(name: &str, raw: &mut Value) -> McpResult<()> {
 }
 
 impl ServerHandler for AgentTaskMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
-            ServerCapabilities::builder()
-                .enable_tools_with(ToolsCapability {
-                    list_changed: Some(false),
-                })
-                .build(),
-        )
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(
             Implementation::new("infimount_agent_task", env!("CARGO_PKG_VERSION"))
                 .with_title("Infimount Agent Task MCP Server")
@@ -580,7 +574,9 @@ impl ServerHandler for AgentTaskMcpServer {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(self.tools()))
+        Ok(ListToolsResult::with_all_items(self.tools())
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -593,7 +589,7 @@ impl ServerHandler for AgentTaskMcpServer {
         &self,
         request: CallToolRequestParams,
         _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.to_string();
         if !self.is_tool_enabled(&name) {
             return Err(ErrorData::method_not_found::<CallToolRequestMethod>());
@@ -607,9 +603,9 @@ impl ServerHandler for AgentTaskMcpServer {
             .map(|ok| !ok)
             .unwrap_or(true);
         if is_error {
-            Ok(CallToolResult::structured_error(result))
+            Ok(CallToolResult::structured_error(result).into())
         } else {
-            Ok(CallToolResult::structured(result))
+            Ok(CallToolResult::structured(result).into())
         }
     }
 }
@@ -646,12 +642,13 @@ pub async fn serve_agent_task_stdio_with_limits(
         .map_err(|error| std::io::Error::other(error.message))?;
     let (stdin, stdout) = rmcp::transport::stdio();
     let running = service
-        .serve(crate::legacy_handshake::LegacyHandshakeTransport::new(
+        .serve(
             rmcp::transport::async_rw::AsyncRwTransport::new_server(
                 crate::runtime::BoundedStdioInput::new(stdin, byte_limits.max_request_bytes()),
                 stdout,
-            ),
-        ))
+            )
+            .with_max_line_length(byte_limits.max_request_bytes()),
+        )
         .await
         .map_err(rmcp::RmcpError::from)?;
     running.waiting().await.map_err(rmcp::RmcpError::from)?;
@@ -831,6 +828,113 @@ mod tests {
             .into_iter()
             .filter(|event| event.tool_name == "write_file" && event.path.as_deref() == Some(path))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn modern_task_stdio_preserves_output_scope_and_rechecks_workspace_revocation() {
+        use crate::protocol_tests::{exchange, modern_request};
+        use rmcp::transport::async_rw::AsyncRwTransport;
+        use tokio::io::BufReader;
+
+        let (dir, registry, scope) = fixture();
+        let root = dir.path().join("root/workspace/tasks/task-1");
+        std::fs::write(root.join("TASK.md"), "prepared task").unwrap();
+        let server = AgentTaskMcpServer::new(
+            registry.clone(),
+            vec![
+                "list_dir".into(),
+                "stat_path".into(),
+                "read_file".into(),
+                "write_file".into(),
+            ],
+            scope,
+        )
+        .unwrap()
+        .with_audit_store(AuditStore::new(Some(dir.path().join("audit.json"))));
+        let (client, transport) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(transport);
+        let task = tokio::spawn(async move {
+            let running = server
+                .serve(AsyncRwTransport::new_server(
+                    crate::runtime::BoundedStdioInput::new(read, 16 * 1024),
+                    write,
+                ))
+                .await
+                .unwrap();
+            running.waiting().await.unwrap();
+        });
+        let mut client = BufReader::new(client);
+        let discovered = exchange(
+            &mut client,
+            modern_request(json!(1), "server/discover", json!({})),
+        )
+        .await;
+        assert_eq!(
+            discovered["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "infimount_agent_task"
+        );
+        let read = exchange(&mut client, modern_request(json!(2), "tools/call", json!({
+            "name":"read_file", "arguments":{"path":"/Workspace storage/workspace/tasks/task-1/TASK.md", "as_text":true}
+        }))).await;
+        assert_eq!(
+            read["result"]["structuredContent"]["data"]["content"],
+            "prepared task"
+        );
+
+        let written = exchange(
+            &mut client,
+            modern_request(
+                json!(3),
+                "tools/call",
+                json!({
+                    "name":"write_file", "arguments":{
+                        "path":"/Workspace storage/workspace/tasks/task-1/outputs/result.txt",
+                        "content":"output", "encoding":"utf-8", "overwrite":false
+                    }
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(written["result"]["resultType"], "complete");
+        assert_eq!(
+            written["result"]["structuredContent"]["ok"], true,
+            "{written}"
+        );
+        assert_eq!(
+            std::fs::read(root.join("outputs/result.txt")).unwrap(),
+            b"output"
+        );
+
+        let denied = exchange(
+            &mut client,
+            modern_request(
+                json!(4),
+                "tools/call",
+                json!({
+                    "name":"write_file", "arguments":{
+                        "path":"/Workspace storage/workspace/tasks/task-1/TASK.md",
+                        "content":"change", "encoding":"utf-8", "overwrite":false
+                    }
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(
+            std::fs::read(root.join("TASK.md")).unwrap(),
+            b"prepared task"
+        );
+
+        let mut storage = registry.load_all().unwrap().remove(0);
+        storage.mcp_policy.rules[0].source = McpRuleSource::Manual;
+        registry.save_all_atomic(&[storage]).unwrap();
+        let revoked = exchange(&mut client, modern_request(json!(5), "tools/call", json!({
+            "name":"read_file", "arguments":{"path":"/Workspace storage/workspace/tasks/task-1/TASK.md", "as_text":true}
+        }))).await;
+        assert_eq!(revoked["result"]["isError"], true);
+        assert!(!revoked.to_string().contains("prepared task"));
+        drop(client);
+        task.await.unwrap();
     }
 
     #[tokio::test]
