@@ -27,10 +27,13 @@ a gateway in a platform tenant can serve an explicitly listed customer tenant.
 Serving another tenant requires another explicit delegation entry.
 
 The trusted gateway assertion is transmitted over authenticated TLS. It is not
-an independently verified end-user token. The existing Keycloak service-account
-profile is unchanged. Keycloak user tokens remain for the gateway to validate.
-A separate signed assertion would need its own qualified contract if it crosses
-an intermediary that may modify its scope.
+an independently verified end-user token. Infimount verifies the gateway's service
+access token using the documented RFC 9068 RS256 contract or the explicitly
+configured Keycloak service-account profile. Keycloak is a qualified provider
+option, not a requirement imposed by the backing storage. End-user login and
+membership remain the gateway's responsibility. An ordinary user token does not
+automatically select a workspace. A separate signed assertion would need its own
+qualified contract if it crosses an intermediary that may modify its scope.
 
 ## Permissions and storage
 
@@ -48,14 +51,25 @@ when a revision is accessed.
 
 The namespace uses hashed tenant, user and agent components. A logical path such
 as `notes/report.md` never becomes an ownership component. Revisions use
-canonical UUIDs beneath the private physical namespace. Ordinary artifact
-tools must not expose that namespace.
+canonical UUIDs beneath the private physical namespace. SQL maps scoped logical
+paths to those revisions. No per-user backend account or bucket is required.
+The storage authenticates Infimount's service identity, while Infimount enforces
+application ownership. Ordinary artifact tools must not expose that namespace.
 
 A scoped backend is useful only if broad credentials remain outside model and
 sandbox control. The gateway must not expose an additional generic storage tool
 that bypasses the scoped backend using the same broad service credential.
+Direct access to the backing bucket or a broad shared mount also bypasses this
+boundary. Namespaces alone do not enforce isolation.
 Sandboxes receive selected input files and return candidate changes. The
 trusted host commits those changes against their captured base revisions.
+
+The current workspace provider requires versioned S3. Generic core filesystem
+access does not qualify NFS or other mounted filesystems for this contract. A
+future file provider needs immutable revision publication, path confinement,
+durable recovery and exact retired-revision cleanup through OpenDAL. This is
+independent of identity-provider choice. See the
+[storage roles](../hosted-agent-workspaces.md#storage-without-application-users).
 
 ## Integration qualification
 
@@ -66,8 +80,10 @@ membership decisions.
 
 An actual gateway integration must verify resumed sessions, denied cross-user
 and cross-agent access, revoked membership, scheduled owner resolution and
-sandbox output commits. No live iQ Studio wiring is claimed without its source,
-configuration and end-to-end evidence.
+sandbox output commits. These are API/SDK acceptance tests through the external
+application. Proprietary applications such as iQ Studio do not need to expose
+their source to qualify the integration. No live application integration is
+claimed without the corresponding deployment evidence.
 
 This authority contract does not change the hosted service's single-process
 deployment boundary. PostgreSQL metadata alone does not make local transfer

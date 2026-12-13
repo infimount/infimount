@@ -769,6 +769,65 @@ def verify_attribution_audit(audit, evidence, issuer):
             assert reference is None, "authentication failure inherited unrelated attribution"
 
 
+def qualify_configured_inline_budget(fixture, service, backend, report):
+    # Keep the ordinary fixture's small budgets for its rejection scenarios.
+    # Only this restarted phase raises them, proving that deployment choices
+    # beyond the old 4 MiB inline / 6 MiB JSON ceilings work on real transport.
+    service.stop()
+    original_limits = dict(service.config["limits"])
+    original_delivery = service.config["delivery"]
+    service.config["limits"].update(inline_bytes=8 * 1024 * 1024, json_bytes=12 * 1024 * 1024)
+    service.config["delivery"] = {"mode": "proxy"}
+    try:
+        service.start()
+        alice = fixture.token(kid=fixture.active_keys[0])
+        payload_size = 5 * 1024 * 1024
+        for encoding in ("utf-8", "base64"):
+            if encoding == "utf-8":
+                text = b"configured-inline-text-"
+                payload = (text * (payload_size // len(text) + 1))[:payload_size]
+            else:
+                payload = bytes(range(256)) * (payload_size // 256)
+            assert len(payload) == payload_size
+            content = payload.decode() if encoding == "utf-8" else base64.b64encode(payload).decode()
+            path = ALICE + "/expanded-inline-" + encoding
+            written = fixture.tool(alice, "write_file", {"path": path, "content": content, "encoding": encoding})
+            assert written["written_bytes"] == payload_size and written["sha256"] == sha(payload)
+            download = fixture.tool(alice, "create_download", {"path": path})
+            assert download["delivery"] == "proxy" and download["sha256"] == sha(payload)
+            status, _, actual = fixture.request("GET", download["url"], alice)
+            assert status == 200 and actual == payload, "configured inline write changed streamed bytes"
+            assert fixture.request("GET", download["url"], alice)[0] == 404
+
+            # These JSON bodies fit the configured envelope. Rejection must
+            # come from the explicit decoded-content budget, for both forms.
+            too_large = b"x" * (service.config["limits"]["inline_bytes"] + 1)
+            content = too_large.decode() if encoding == "utf-8" else base64.b64encode(too_large).decode()
+            denied_path = path + "-over-budget"
+            denied = fixture.tool(alice, "write_file",
+                                  {"path": denied_path, "content": content, "encoding": encoding}, error=True)
+            assert denied == {"error": "limit_exceeded"}, "configured inline budget did not reject excess content"
+            assert fixture.tool(alice, "stat_path", {"path": denied_path}, error=True) == {"error": "not_found"}
+
+        # The JSON envelope remains an operator-selected pre-parser budget.
+        connection = http.client.HTTPConnection("127.0.0.1", fixture.backend_port, timeout=3)
+        try:
+            connection.putrequest("POST", "/mcp", skip_host=True)
+            connection.putheader("Host", urllib.parse.urlsplit(fixture.origin).netloc)
+            connection.putheader("Authorization", "Bearer " + alice)
+            connection.putheader("Content-Type", "application/json")
+            connection.putheader("Content-Length", str(service.config["limits"]["json_bytes"] + 1))
+            connection.endheaders()
+            assert connection.getresponse().status == 413
+        finally:
+            connection.close()
+    finally:
+        service.stop()
+        service.config["limits"] = original_limits
+        service.config["delivery"] = original_delivery
+    report.append(f"{backend}: configured 8 MiB inline / 12 MiB JSON budgets, 5 MiB UTF-8/base64 writes, exact streamed reads and explicit budget denials")
+
+
 def exercise(args, backend, report):
     with tempfile.TemporaryDirectory(prefix="infimount-process-") as temporary:
         directory = Path(temporary)
@@ -1180,6 +1239,7 @@ def exercise(args, backend, report):
             issuer_requests = json.dumps(fixture.issuer_requests)
             assert "acting_for" not in issuer_requests and all(reference not in issuer_requests for reference in attribution["refs"]), \
                 "delegation disclosed platform attribution outside the local audit contract"
+            qualify_configured_inline_budget(fixture, service, backend, report)
             service.stop()
             logs = service.log.read_text(errors="replace")
             for secret in (*fixture.tokens, ISSUER_SECRET, OTLP_SECRET, S3_SECRET, "chart.png", "tenants/alpha", "bob-only",

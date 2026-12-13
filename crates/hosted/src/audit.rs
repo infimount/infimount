@@ -10,7 +10,6 @@ use crate::auth::Principal;
 use crate::error::{HostedError, Result};
 
 pub const MAX_ACTING_FOR_BYTES: usize = 128;
-const MAX_ACTING_FOR_CLIENTS: usize = 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -38,11 +37,6 @@ impl ServiceClient {
 
 impl AuditConfig {
     pub fn validate(&self, issuer: &str) -> Result<()> {
-        if self.acting_for_clients.len() > MAX_ACTING_FOR_CLIENTS {
-            return Err(HostedError::Config(
-                "audit service client count exceeds limit",
-            ));
-        }
         let mut identities = HashSet::new();
         for client in &self.acting_for_clients {
             if client.issuer != issuer
@@ -374,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_configuration_rejects_unbounded_duplicate_or_ambiguous_identities() {
+    fn audit_configuration_rejects_invalid_duplicate_or_ambiguous_identities() {
         let principal = principal();
         let original = config(&principal);
         original.validate(&principal.issuer).unwrap();
@@ -394,15 +388,41 @@ mod tests {
             .acting_for_clients
             .push(duplicate.acting_for_clients[0].clone());
         assert!(duplicate.validate(&principal.issuer).is_err());
-        let mut oversized = original.clone();
-        oversized.acting_for_clients =
-            vec![original.acting_for_clients[0].clone(); MAX_ACTING_FOR_CLIENTS + 1];
-        assert!(oversized.validate(&principal.issuer).is_err());
         assert!(original.validate("https://different.example.test").is_err());
         let mut unknown = serde_json::to_value(&original).unwrap();
         unknown["acting_for_clients"][0]["allow_all_subjects"] = json!(true);
         assert!(serde_json::from_value::<AuditConfig>(unknown).is_err());
         assert!(serde_json::from_value::<AuditConfig>(json!({"typo":true})).is_err());
+    }
+
+    #[test]
+    fn audit_client_collection_has_no_legacy_count_ceiling() {
+        let mut principal = principal();
+        let mut configured = AuditConfig {
+            acting_for_clients: (0..1025)
+                .map(|index| ServiceClient {
+                    issuer: principal.issuer.clone(),
+                    subject: format!("service-{index}"),
+                    tenant: principal.tenant.clone(),
+                    client_id: format!("client-{index}"),
+                })
+                .collect(),
+        };
+        configured.validate(&principal.issuer).unwrap();
+        principal.subject = "service-1024".into();
+        principal.client_id = "client-1024".into();
+        let accepted = configured
+            .extract(&principal, &mut arguments(json!("user-1")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.as_str(), "user-1");
+        principal.tenant = "another-tenant".into();
+        assert_eq!(
+            configured.extract(&principal, &mut arguments(json!("user-1"))),
+            Err(HostedError::Forbidden)
+        );
+        configured.acting_for_clients[1024] = configured.acting_for_clients[0].clone();
+        assert!(configured.validate(&principal.issuer).is_err());
     }
 
     #[test]

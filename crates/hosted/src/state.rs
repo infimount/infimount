@@ -43,7 +43,6 @@ const SCHEMA_VERSION: u32 = 1;
 const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_OBJECTS: usize = 32_768;
 const MAX_TRANSIENT: usize = 4096;
-const MAX_RULES: usize = 1024;
 const MAX_EVENT_BYTES: usize = 8192;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIPT_SECONDS: u64 = 86_400;
@@ -204,8 +203,6 @@ impl StateConfig {
                     std::path::Component::CurDir | std::path::Component::ParentDir
                 )
             })
-            || quotas.len() > MAX_RULES
-            || retention.len() > MAX_RULES
         {
             return Err(HostedError::Config("shared state configuration is invalid"));
         }
@@ -1287,6 +1284,48 @@ fn set_private_directory(_: &Path) -> Result<()> {
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
+
+    #[test]
+    fn policy_collections_have_no_legacy_count_ceiling() {
+        let root = tempfile::tempdir().unwrap();
+        let quotas: Vec<PrefixQuota> = (0..1025)
+            .map(|index| PrefixQuota {
+                storage_id: "storage".into(),
+                prefix: format!("tenants/tenant-{index}"),
+                max_bytes: 1024,
+                max_objects: 1,
+            })
+            .collect();
+        let retention: Vec<RetentionRule> = (0..1025)
+            .map(|index| RetentionRule {
+                storage_id: "storage".into(),
+                prefix_pattern: format!("tenants/tenant-{index}/runs/*"),
+                seconds: 60,
+            })
+            .collect();
+        let config = StateConfig::Sqlite {
+            root: root.path().into(),
+            quotas,
+            retention,
+            capacities: StateCapacities::default(),
+        };
+        config.validate().unwrap();
+        for invalid_case in 0..4 {
+            let mut invalid = config.clone();
+            if let StateConfig::Sqlite {
+                quotas, retention, ..
+            } = &mut invalid
+            {
+                match invalid_case {
+                    0 => quotas[1024] = quotas[0].clone(),
+                    1 => quotas[1024].storage_id = "invalid\nstorage".into(),
+                    2 => retention[1024] = retention[0].clone(),
+                    _ => retention[1024].prefix_pattern = "../outside".into(),
+                }
+            }
+            assert!(invalid.validate().is_err());
+        }
+    }
 
     #[test]
     fn indexed_capacities_are_optional_without_an_artificial_numeric_ceiling() {
