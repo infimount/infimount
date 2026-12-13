@@ -45,6 +45,16 @@ pub struct HostedConfig {
     pub events: crate::events::EventsConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<crate::workspace_auth::WorkspaceConfig>,
+    /// An explicitly initialized PostgreSQL deployment with shared immutable
+    /// workspace content. The state root is disposable, private pod scratch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication: Option<ReplicationConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationConfig {
+    pub deployment_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,15 +219,31 @@ impl HostedConfig {
                 ));
             }
         }
+        let managed_workspace_only = self.workspace.is_some()
+            && self.grants.is_empty()
+            && (self.state.is_sqlite() || self.state.is_postgres())
+            && matches!(self.delivery, crate::delegation::DeliveryConfig::Proxy {})
+            && !self.events.enabled();
         if self.state.enabled()
-            && self
-                .storages
-                .iter()
-                .any(|storage| storage.record.backend != "s3")
+            && self.storages.iter().any(|storage| {
+                storage.record.backend != "s3"
+                    && !(managed_workspace_only && storage.record.backend == "local")
+            })
         {
             return Err(HostedError::Config(
-                "shared state requires S3 artifact storages",
+                "durable local content requires a proxy-only SQL workspace deployment",
             ));
+        }
+        if let Some(replication) = &self.replication {
+            if !self.state.is_postgres()
+                || !managed_workspace_only
+                || !uuid::Uuid::parse_str(&replication.deployment_id)
+                    .is_ok_and(|id| id.to_string() == replication.deployment_id)
+            {
+                return Err(HostedError::Config(
+                    "replication requires PostgreSQL, a canonical deployment UUID, proxy workspaces, and no artifact grants or events",
+                ));
+            }
         }
         if self.storages.is_empty() {
             return Err(HostedError::Config("at least one storage is required"));
@@ -754,6 +780,7 @@ mod tests {
             state: Default::default(),
             events: Default::default(),
             workspace: None,
+            replication: None,
         }
     }
 

@@ -6,9 +6,10 @@ Infimount's opt-in workspace API stores editable files for a stable owner tuple:
 
 Sessions and runs reuse that tuple. A user's different agents have separate
 workspaces, and two users with the same agent ID have separate workspaces. This
-is a remote file backend for distributed agents, served by one hosted service
-process. It does not provide a POSIX mount, sandbox execution, graph checkpoints
-or qualified storage-service replicas.
+is a remote file backend for distributed agents. SQLite provides the embedded
+single-process profile. The explicit PostgreSQL replicated profile accepts
+requests through any service replica. Neither profile provides a POSIX mount,
+sandbox execution or graph checkpoints.
 
 ## Deployment
 
@@ -25,7 +26,9 @@ State and staging require a local Linux filesystem with standard Linux flock
 semantics. Use a local disk or attached block volume. Do not place SQLite,
 state or staging on NFS, SMB or an object-store FUSE mount. Keep one replica and
 Recreate rollouts. SQLite does not make cross-host writes safe. Selecting
-PostgreSQL does not remove the current local-stage ownership requirement.
+PostgreSQL alone does not remove local-stage ownership. To run multiple replicas,
+use the [replicated workspace profile](replicated-agent-workspaces.md), which
+publishes immutable shared content before acknowledging upload completion.
 
 Enable S3 bucket versioning. Startup qualifies create-only writes and exact
 version deletion. Current file heads are pinned against ordinary retention.
@@ -39,10 +42,12 @@ Existing initialized artifact configurations retain their policy fingerprint.
 Enabling a workspace or changing its authority is not silently accepted as a
 policy migration. Keep the existing artifact deployment and initialize the
 workspace profile with its own empty state/prefix. Do not discard an existing
-database to bypass a configuration mismatch.
+database to bypass a configuration mismatch. Enabling the new library flags on
+an otherwise unchanged workspace authority is an explicitly supported additive
+upgrade. Existing agent heads, pending uploads and owner hashes are preserved.
 
-Indexed schema version 1 upgrades transactionally to version 2, including when
-the workspace feature is disabled. Older binaries refuse version 2. Back up the
+Indexed schema versions 1 and 2 upgrade transactionally to version 3, including
+when the workspace feature is disabled. Older binaries refuse version 3. Back up the
 metadata and local staging before upgrading. An older binary requires restoring
 its matching pre-upgrade backup, not just changing the image tag.
 
@@ -83,6 +88,13 @@ independently authenticate the end-user assertion or query that membership
 store. Sending an ordinary user token does not select a workspace automatically.
 See [the authority contract](proposals/workspace-gateway-authority.md).
 
+User uploads have a separate, explicitly enabled user library. Its originals
+belong to the user across sessions and agents. An agent sees only files selected
+by the user and authorized by the gateway, pinned to their exact revisions.
+See [persistent uploads and selected inputs](user-upload-library.md) for the UI,
+API, DeepAgents and sandbox integration. Workspace permissions do not grant
+library access.
+
 `acting_for` remains audit-only. An artifact `create` grant does not authorize
 workspace mutation. Workspace revisions are private even under an otherwise
 broad artifact grant. Workspace write permission authorizes logical create,
@@ -104,23 +116,25 @@ each application user. One private bucket and prefix can hold many workspaces.
 Hashed issuer, tenant, user and agent components separate physical revision keys,
 while SQL maps each scoped logical path to its current immutable revision.
 
-| Storage role | Current support | Requirement |
+| Storage role | Support | Requirement |
 | --- | --- | --- |
-| Workspace content | Versioned S3 through OpenDAL | Verified create-only writes, exact-version reads and deletion |
-| Metadata | SQLite or PostgreSQL | Transactional owner keys, revisions and accounting |
-| Transfer staging and local state files | Local Linux disk or attached block volume | Existing local ownership and `flock` behavior, one service process |
-| Workspace content on NFS or another mounted filesystem | Not implemented in the hosted workspace profile | Qualified immutable-file publication, confined paths, revision reads and recovery/cleanup |
+| Workspace content on S3 | Versioned S3 through OpenDAL | Qualified conditional create, exact-version access and deletion |
+| Workspace content on a mounted filesystem | Managed immutable file provider | Linux service-owned private directory, atomic hard-link install, rename, durable file/directory synchronization and confined traversal |
+| Embedded metadata and standalone staging | SQLite or standalone PostgreSQL | Private local Linux state directory, one service process |
+| Replicated metadata | Explicit PostgreSQL replicated profile | Shared content, durable PostgreSQL, stable deployment ID, explicit initialization |
+| Replicated runtime scratch | Per-pod private local directory | Disposable, never the only copy of acknowledged content |
 
-Core filesystem access through OpenDAL does not yet provide the hosted workspace
-contract for mounted storage. Such an adapter could use a service-owned directory
-without creating per-user filesystem accounts. It must establish durable
-create-only publication and safe deletion of the exact retired revision, including
-crash and concurrent-operation behavior. A vendor's product name alone does not
-establish these capabilities. Test the actual protocol and deployment.
+The managed file provider uses OpenDAL for bytes and pinned descriptors for
+namespace confinement. It persists an opaque revision reference based on key,
+size and content hash. It does not persist host-specific device or inode numbers.
+Atomic installation and retirement add the workspace semantics ordinary filesystem
+read/write operations do not provide. State/staging restrictions are separate
+from the content provider. SQLite must not be put on NFS.
 
-Using a network filesystem for content would be a separate feature from placing
-SQLite or the current local state/staging files there. The existing NFS, SMB and
-FUSE prohibition for those local files remains in force.
+A mounted NFS product is admitted only when the immutable-file capability probe
+passes. Qualification of the actual mount options, server durability and failover
+is still required. See the replicated profile for the exact evidence and tests.
+An S3 or filesystem product name by itself is not a capability guarantee.
 
 Keep storage credentials with the Infimount service. Broad direct bucket access,
 a shared root mount, or a generic storage tool available to agents can bypass
@@ -193,17 +207,19 @@ filesystem. The platform decides when outputs are accepted.
 
 ## HTTP contract
 
-The API is authenticated `POST /workspace`. Every request contains a fixed
-`scope` object with `user_issuer`, `tenant`, `user_subject` and `agent_id`, plus an
-`operation`. Requests reject unknown fields. Logical paths are canonical,
-relative and confined to the selected workspace.
+The API is authenticated `POST /workspace`. Agent workspace requests contain a
+fixed `scope` object with `user_issuer`, `tenant`, `user_subject` and `agent_id`,
+plus an `operation`. User library requests use the explicit
+`kind: "user_library"` and the same owner fields without `agent_id`. Requests
+reject unknown fields. Logical paths are canonical, relative and confined to
+the selected scope. Library paths are canonical UUID file IDs.
 
 | Operation | Parameters | Result |
 | --- | --- | --- |
 | `stat` | `path` | Metadata, including current revision or null for a never-created path |
 | `list` | `prefix`, `after`, `limit`, `include_deleted` | Recursive keyset page and `next_after` |
 | `read` | `path`, `offset`, `length`, optional `revision` | Metadata, base64 `content` and `next_offset` |
-| `create_upload` | `path`, `expected_revision`, `operation_id`, `size_bytes`, `sha256`, optional `content_type` | Bound proxy upload grant |
+| `create_upload` | `path`, `expected_revision`, `operation_id`, `size_bytes`, `sha256`, optional `content_type`, library-only `display_name` | Bound proxy upload grant |
 | `complete_upload` | `upload_id` | Durable commit result or Conflict |
 | `abort_upload` | `upload_id` | Abort of an unaccepted upload |
 | `delete` | `path`, `expected_revision`, `operation_id` | Tombstone with a fresh server revision |
@@ -217,7 +233,9 @@ After receipt expiry, reconcile by reading the current head before starting a
 new operation.
 
 A null expected revision means the path has never existed. A deleted path has a
-tombstone revision, which must be supplied to recreate it. The server generates
+tombstone revision, which must be supplied to recreate it in an agent workspace.
+Library uploads always require a null expected revision and cannot recreate a
+deleted file ID. A revised original receives a new file ID. The server generates
 revision IDs independently of caller operation IDs. Reusing a client retry ID
 cannot recreate an old revision token. Repeating a deletion returns the same
 result while its tombstone is current. After another write replaces that
@@ -254,6 +272,7 @@ An external application, including proprietary iQ Studio, can qualify the
 integration through the API and SDK without sharing its source. Verify stable
 ownership across sessions, denied cross-user and cross-agent requests, permission
 revocation and sandbox commits through the deployed application. This acceptance
-is separate from Infimount's own qualification. Cross-host service ownership and
-recovery still require implementation and qualification before enabling service
-replicas. The deployment renderer continues to refuse multiple replicas.
+is separate from Infimount's own qualification. The [replicated profile](replicated-agent-workspaces.md) has separate
+two-process race and crash qualification. The deployment renderer permits rolling
+replicas only for that explicit profile and keeps standalone SQLite/artifact
+deployments on one replica.

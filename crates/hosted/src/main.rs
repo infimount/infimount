@@ -17,11 +17,14 @@ async fn main() {
 async fn run() -> Result<(), HostedError> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or(HostedError::Config(
-        "usage: infimount-hosted <check|serve|migrate-state> [--config FILE]",
+        "usage: infimount-hosted <check|serve|init-state|migrate-state> [--config FILE]",
     ))?;
-    if command != "check" && command != "serve" && command != "migrate-state" {
+    if !matches!(
+        command.as_str(),
+        "check" | "serve" | "init-state" | "migrate-state"
+    ) {
         return Err(HostedError::Config(
-            "expected check, serve or migrate-state command",
+            "expected check, serve, init-state or migrate-state command",
         ));
     }
     let path = match args.next().as_deref() {
@@ -43,6 +46,9 @@ async fn run() -> Result<(), HostedError> {
         return Ok(());
     }
     if command == "migrate-state" {
+        if config.replication.is_some() {
+            return Err(HostedError::Config("migrate-state preserves the standalone transfer protocol, not replicated workspace state"));
+        }
         if config.state.is_sqlite() {
             infimount_hosted::state::migrate_to_sqlite(&config).await?;
             println!("Hosted state migrated to SQLite. No listener started.");
@@ -50,6 +56,12 @@ async fn run() -> Result<(), HostedError> {
             infimount_hosted::state::migrate_to_postgres(&config).await?;
             println!("Hosted state migrated to PostgreSQL. No listener started.");
         }
+        return Ok(());
+    }
+    if command == "init-state" {
+        let storage = infimount_hosted::storage::StoragePlane::new(std::sync::Arc::new(config))?;
+        storage.initialize_replicated_state().await?;
+        println!("Replicated workspace state initialized. No listener started.");
         return Ok(());
     }
     infimount_hosted::transport::serve(config).await

@@ -150,6 +150,47 @@ class DeploymentBoundaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.render(**arguments)
 
+    def test_replicated_workspace_uses_pod_scratch_and_rolling_updates(self):
+        self.config["state"] = {"mode": "postgres", "root": "/data/state",
+            "connection": {"kind": "env", "name": "INFIMOUNT_POSTGRES_URL"}}
+        self.config["workspace"] = {"storage_id": self.config["storages"][0]["record"]["id"], "prefix": "workspaces"}
+        self.config["grants"] = []
+        self.config["replication"] = {"deployment_id": "8fd953d7-2a99-4667-8b07-b7fbe4edf8b2"}
+        arguments = {"postgres_endpoint": "postgresql://db.internal:5432", "replicas": 3,
+            "dependency_cidrs": self.arguments["dependency_cidrs"] + ["db.internal=10.14.0.5/32"]}
+        result = self.render(**arguments)
+        deployment = next(item for item in result["items"] if item["kind"] == "Deployment")
+        self.assertEqual(deployment["spec"]["replicas"], 3)
+        self.assertEqual(deployment["spec"]["strategy"]["type"], "RollingUpdate")
+        pod = deployment["spec"]["template"]["spec"]
+        state = next(volume for volume in pod["volumes"] if volume["name"] == "state")
+        self.assertEqual(state, {"name": "state", "emptyDir": {}})
+        self.assertFalse(any("init-state" in item.get("args", []) for item in pod["initContainers"]))
+        with self.assertRaises(ValueError):
+            self.render(**arguments, state_pvc="unsafe-shared-scratch")
+        self.config["state"]["mode"] = "sqlite"
+        with self.assertRaises(ValueError):
+            self.render(**arguments)
+
+    def test_managed_file_content_has_a_separate_persistent_volume(self):
+        self.config["state"] = {"mode": "sqlite", "root": "/data/state"}
+        self.config["workspace"] = {"storage_id": self.config["storages"][0]["record"]["id"], "prefix": "workspaces"}
+        self.config["grants"] = []
+        storage = self.config["storages"][0]
+        storage["record"].update(backend="local", config={"root": "/data/content"})
+        storage.update(credentials={}, dedicated_local=True)
+        arguments = {"state_pvc": "metadata", "content_pvc": "content",
+                     "dependency_cidrs": ["issuer.internal=10.12.0.4/32"]}
+        result = self.render(**arguments)
+        deployment = next(item for item in result["items"] if item["kind"] == "Deployment")
+        pod = deployment["spec"]["template"]["spec"]
+        volumes = {volume["name"]: volume for volume in pod["volumes"]}
+        self.assertEqual(volumes["state"]["persistentVolumeClaim"]["claimName"], "metadata")
+        self.assertEqual(volumes["content"]["persistentVolumeClaim"]["claimName"], "content")
+        self.assertEqual({item["name"] for item in pod["initContainers"]}, {"prepare-state", "prepare-content"})
+        with self.assertRaises(ValueError):
+            self.render(**{**arguments, "content_pvc": None})
+
     def test_rejects_leaf_private_keys_and_http_dependencies(self):
         with self.assertRaises(ValueError):
             MODULE.render(self.config, self.ca + "\n-----BEGIN PRIVATE KEY-----", **self.arguments)

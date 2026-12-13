@@ -27,7 +27,7 @@ pub(super) struct SnapshotHeader {
 impl SnapshotHeader {
     fn validate(&self, binding: &str, fingerprint: &str) -> Result<()> {
         validate_id(&self.binding)?;
-        if !matches!(self.schema_version, 1 | 2)
+        if !matches!(self.schema_version, 1..=3)
             || self.binding != binding
             || self.fingerprint != fingerprint
             || !valid_hash(&self.fingerprint)
@@ -263,7 +263,7 @@ pub(super) async fn export_sqlite(
         ));
     }
     let header = SnapshotHeader {
-        schema_version: 2,
+        schema_version: 3,
         binding: binding.into(),
         fingerprint: fingerprint.into(),
         initialized: metadata.initialized,
@@ -556,6 +556,7 @@ mod tests {
         let mutation = WorkspaceMutation {
             scope_key: "a".repeat(64),
             path: "notes.txt".into(),
+            display_name: None,
             expected_revision: Some(Uuid::new_v4().to_string()),
             revision: Uuid::new_v4().to_string(),
             operation_id: Uuid::new_v4().to_string(),
@@ -566,6 +567,7 @@ mod tests {
             revision: mutation.revision,
             operation_id: mutation.operation_id,
             previous_revision: mutation.expected_revision,
+            display_name: mutation.display_name,
             object: None,
             updated_at: 100,
         };

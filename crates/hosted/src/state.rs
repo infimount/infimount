@@ -2,7 +2,8 @@
 //!
 //! Filesystem metadata uses bounded snapshots. SQLite and PostgreSQL use indexed
 //! records. All retain local stage inode locks through detached transfer I/O,
-//! and require atomic rename and durable fsync. One replica is supported.
+//! and require atomic rename and durable fsync. These standalone profiles support
+//! one replica. Explicit PostgreSQL replication uses portable workspace transfers.
 //! Advisory locking does not fence a writer after distributed lock loss.
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -432,6 +433,7 @@ pub struct SharedState {
 struct StateRoot {
     config: StateConfig,
     emit_events: bool,
+    replication: Option<crate::config::ReplicationConfig>,
     root: PathBuf,
     directory: File,
     postgres: tokio::sync::OnceCell<postgres_local::LocalPostgres>,
@@ -456,7 +458,18 @@ impl SharedState {
         config: &StateConfig,
         emit_events: bool,
     ) -> Result<Option<Self>> {
+        Self::open_with_replication(config, emit_events, None)
+    }
+
+    pub(crate) fn open_with_replication(
+        config: &StateConfig,
+        emit_events: bool,
+        replication: Option<crate::config::ReplicationConfig>,
+    ) -> Result<Option<Self>> {
         config.validate()?;
+        if replication.is_some() && !config.is_postgres() {
+            return Err(HostedError::Config("replicas require PostgreSQL metadata"));
+        }
         let Some(root) = config.root() else {
             return Ok(None);
         };
@@ -484,6 +497,7 @@ impl SharedState {
             inner: Arc::new(StateRoot {
                 config: config.clone(),
                 emit_events,
+                replication,
                 root: root.to_owned(),
                 directory,
                 postgres: tokio::sync::OnceCell::new(),
@@ -494,6 +508,24 @@ impl SharedState {
 
     pub fn config(&self) -> &StateConfig {
         &self.inner.config
+    }
+
+    pub(crate) fn replicated_binding(&self) -> Option<&str> {
+        self.inner
+            .replication
+            .as_ref()
+            .map(|value| value.deployment_id.as_str())
+    }
+
+    pub(crate) async fn bootstrap_replicated(&self) -> Result<()> {
+        let binding = self.replicated_binding().ok_or(HostedError::Config(
+            "init-state requires an explicit replicated workspace deployment",
+        ))?;
+        // Serving replicas never call this. Replacing a lost database must be
+        // an explicit operator action, followed by the empty-namespace check.
+        postgres::PgStore::open_replicated(self.config(), binding, self.inner.emit_events, true)
+            .await?;
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {

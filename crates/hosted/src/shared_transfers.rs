@@ -355,6 +355,7 @@ impl SharedTransfers {
         size: u64,
         sha256: &str,
         content_type: Option<&str>,
+        display_name: Option<&str>,
         expires_at: u64,
     ) -> Result<Value> {
         use crate::workspace_auth::{normalize_path, validate_revision, WorkspaceOperation};
@@ -362,6 +363,7 @@ impl SharedTransfers {
         if let Some(expected) = expected_revision {
             validate_revision(expected)?;
         }
+        scope.validate_upload(path, expected_revision, display_name)?;
         let path = normalize_path(path)?;
         validate_content_type(content_type)?;
         if sha256.len() != 64
@@ -392,6 +394,7 @@ impl SharedTransfers {
                 || workspace.mutation.path != path
                 || workspace.mutation.expected_revision.as_deref() != expected_revision
                 || workspace.mutation.operation_id != operation_id
+                || workspace.mutation.display_name.as_deref() != display_name
                 || data.size != size
                 || data.sha256 != sha256
                 || data.content_type.as_deref() != content_type
@@ -433,6 +436,7 @@ impl SharedTransfers {
         let mutation = crate::state::WorkspaceMutation {
             scope_key,
             path,
+            display_name: display_name.map(str::to_owned),
             expected_revision: expected_revision.map(str::to_owned),
             operation_id: operation_id.to_owned(),
             revision: Uuid::new_v4().to_string(),

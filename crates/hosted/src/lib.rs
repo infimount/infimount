@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod mcp;
 pub mod metrics;
+mod portable_transfers;
 pub mod presign;
 mod provider_probe;
 pub(crate) mod shared_io;

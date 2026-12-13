@@ -17,6 +17,7 @@ import re
 import ssl
 import subprocess
 import urllib.parse
+import uuid
 
 
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value) for value in
@@ -94,13 +95,24 @@ def secret_refs(config):
 
 def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secret,
            ingress_namespace, ingress_labels, dependency_cidrs, replicas=1, state_pvc=None,
-           dns_namespace="kube-system", dns_labels=None, postgres_endpoint=None):
+           dns_namespace="kube-system", dns_labels=None, postgres_endpoint=None, content_pvc=None):
     for name in (namespace, secret_name, image_pull_secret, ingress_namespace, dns_namespace):
         require_name(name)
     if not IMAGE.fullmatch(image) or image.rsplit(":", 1)[1] in {character * 64 for character in "0123456789abcdef"}:
         raise ValueError("a real private-registry image reference pinned by sha256 digest is required")
-    if replicas != 1:
-        raise ValueError("only one replica is supported until distributed locking and fencing are qualified")
+    replication = config.get("replication")
+    if replication is not None:
+        try:
+            valid_id = str(uuid.UUID(replication["deployment_id"])) == replication["deployment_id"]
+        except (ValueError, KeyError, TypeError):
+            valid_id = False
+        if (not valid_id or config.get("state", {}).get("mode") != "postgres"
+                or not config.get("workspace") or config.get("grants")
+                or config.get("delivery", {}).get("mode", "proxy") != "proxy"
+                or config.get("events", {}).get("mode", "disabled") != "disabled"):
+            raise ValueError("replicas require the PostgreSQL proxy workspace profile")
+    if replicas < 1 or (replicas != 1 and replication is None):
+        raise ValueError("multiple replicas require an explicitly initialized replicated workspace deployment")
     if not ingress_labels:
         raise ValueError("an explicit ingress pod selector is required")
     if len(dict(ingress_labels)) != len(ingress_labels):
@@ -115,11 +127,23 @@ def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secre
     if config.get("listen") != "0.0.0.0:8080" or config.get("allow_non_loopback") is not True:
         raise ValueError("deployment configuration must explicitly listen on 0.0.0.0:8080")
     dependencies = {endpoint(config["auth"]["issuer"]), endpoint(config["auth"]["jwks_url"])}
+    local_content = []
     for storage in config["storages"]:
         record = storage["record"]
-        if record["backend"] != "s3":
-            raise ValueError("private deployment renderer supports configured S3 storage only")
-        dependencies.add(endpoint(record["config"]["endpoint"]))
+        if record["backend"] == "local":
+            if (not content_pvc or record["config"].get("root") != "/data/content"
+                    or not storage.get("dedicated_local") or not config.get("workspace")
+                    or config.get("grants") or config.get("state", {}).get("mode") not in ("sqlite", "postgres")):
+                raise ValueError("managed file workspaces require a content PVC and dedicated /data/content root")
+            local_content.append(record)
+        elif record["backend"] == "s3":
+            dependencies.add(endpoint(record["config"]["endpoint"]))
+        else:
+            raise ValueError("private deployment renderer supports S3 or managed file workspaces")
+    if len(local_content) > 1 or (content_pvc and not local_content):
+        raise ValueError("a content PVC maps exactly one managed file storage")
+    if content_pvc:
+        require_name(content_pvc)
     for section, field in (("events", "endpoint"), ("telemetry", "endpoint"), ("delivery", "issuer_url")):
         value = config.get(section, {}).get(field)
         if value:
@@ -143,9 +167,12 @@ def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secre
         raise ValueError("each dependency hostname needs explicit private CIDRs, with no unused mappings")
     environment = secret_refs(config)
     shared = config.get("state", {}).get("mode") in ("shared_filesystem", "sqlite", "postgres")
-    if shared:
+    if replication:
+        if state_pvc or config["state"].get("root") != "/data/state":
+            raise ValueError("replicas require disposable pod state at /data/state, without a state PVC")
+    elif shared:
         if not state_pvc or config["state"].get("root") != "/data/state":
-            raise ValueError("shared state requires an existing PVC and root /data/state")
+            raise ValueError("standalone durable state requires an existing PVC and root /data/state")
         require_name(state_pvc)
     elif state_pvc:
         raise ValueError("a state PVC is only used by shared_filesystem, sqlite or postgres mode")
@@ -165,8 +192,12 @@ def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secre
         {"name": "scratch", "mountPath": "/tmp"},
     ]
     if shared:
-        volumes.append({"name": "state", "persistentVolumeClaim": {"claimName": state_pvc}})
+        volumes.append({"name": "state", **({"emptyDir": {}} if replication else
+                       {"persistentVolumeClaim": {"claimName": state_pvc}})})
         mounts.append({"name": "state", "mountPath": "/data/state", "subPath": "infimount"})
+    if local_content:
+        volumes.append({"name": "content", "persistentVolumeClaim": {"claimName": content_pvc}})
+        mounts.append({"name": "content", "mountPath": "/data/content", "subPath": "infimount-managed"})
     probe = {"httpGet": {"path": "/health/live", "port": "http", "httpHeaders": [{"name": "Host", "value": probe_host}]},
              "timeoutSeconds": 3, "periodSeconds": 10}
     ready_probe = json.loads(json.dumps(probe))
@@ -206,7 +237,8 @@ def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secre
          "data": {"ca.pem": ca_bundle}},
         {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": metadata("infimount-hosted"),
          "spec": {"replicas": replicas, "selector": {"matchLabels": labels},
-                  "strategy": {"type": "Recreate"},
+                  "strategy": ({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}}
+                               if replication else {"type": "Recreate"}),
                   "template": {"metadata": {"labels": labels, "annotations": {
                       "infimount.io/config-sha256": hashlib.sha256(config_text.encode()).hexdigest(),
                       "infimount.io/ca-sha256": hashlib.sha256(ca_bundle.encode()).hexdigest()}},
@@ -236,6 +268,16 @@ def render(config, ca_bundle, *, image, namespace, secret_name, image_pull_secre
             "resources": {"requests": {"cpu": "10m", "memory": "16Mi"},
                           "limits": {"cpu": "100m", "memory": "32Mi"}},
         }]
+    if local_content:
+        items[3]["spec"]["template"]["spec"].setdefault("initContainers", []).append({
+            "name": "prepare-content", "image": image, "imagePullPolicy": "IfNotPresent",
+            "command": ["/bin/sh", "-ec", "umask 077; test ! -L /data/pvc/infimount-managed; mkdir -p /data/pvc/infimount-managed; chmod 0700 /data/pvc/infimount-managed"],
+            "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                "capabilities": {"drop": ["ALL"]}},
+            "volumeMounts": [{"name": "content", "mountPath": "/data/pvc"}],
+            "resources": {"requests": {"cpu": "10m", "memory": "16Mi"},
+                          "limits": {"cpu": "100m", "memory": "32Mi"}},
+        })
     return {"apiVersion": "v1", "kind": "List", "items": items}
 
 
@@ -251,8 +293,9 @@ def main():
     parser.add_argument("--ingress-namespace", required=True)
     parser.add_argument("--ingress-label", action="append", type=label_pair, required=True)
     parser.add_argument("--dependency", action="append", required=True, help="exact dependency hostname=private-CIDR, repeat for every issuer/S3/webhook/collector host")
-    parser.add_argument("--replicas", type=int, default=1, help="must be 1 until distributed locking and fencing are qualified")
+    parser.add_argument("--replicas", type=int, default=1, help="multiple replicas require the replicated PostgreSQL workspace profile")
     parser.add_argument("--state-pvc")
+    parser.add_argument("--content-pvc", help="shared managed content volume mounted at /data/content")
     parser.add_argument("--postgres-endpoint", help="non-secret postgresql://host:port for explicit database egress")
     parser.add_argument("--dns-namespace", default="kube-system")
     parser.add_argument("--dns-label", action="append", type=label_pair)
@@ -267,7 +310,7 @@ def main():
                         namespace=args.namespace, secret_name=args.secret_name, image_pull_secret=args.image_pull_secret,
                         ingress_namespace=args.ingress_namespace, ingress_labels=args.ingress_label,
                         dependency_cidrs=args.dependency, replicas=args.replicas, state_pvc=args.state_pvc,
-                        dns_namespace=args.dns_namespace, dns_labels=args.dns_label, postgres_endpoint=args.postgres_endpoint)
+                        dns_namespace=args.dns_namespace, dns_labels=args.dns_label, postgres_endpoint=args.postgres_endpoint, content_pvc=args.content_pvc)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, indent=2) + "\n")
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, ssl.SSLError) as error:

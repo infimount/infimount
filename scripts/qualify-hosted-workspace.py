@@ -37,6 +37,9 @@ SHARED, PROCESS = SQLITE.SHARED, SQLITE.PROCESS
 READ_SCOPE = "infimount:workspace:read"
 WRITE_SCOPE = "infimount:workspace:write"
 WORKSPACE_SCOPES = READ_SCOPE + " " + WRITE_SCOPE
+LIBRARY_READ_SCOPE = "infimount:library:read"
+LIBRARY_WRITE_SCOPE = "infimount:library:write"
+LIBRARY_SCOPES = LIBRARY_READ_SCOPE + " " + LIBRARY_WRITE_SCOPE
 DEFAULT_TOKEN = object()
 
 
@@ -60,10 +63,11 @@ METADATA_FIELDS = (
 
 def assert_stat_matches(actual, receipt):
     """Compare the full stat contract, excluding transport-only receipt fields."""
-    assert set(actual) == set(METADATA_FIELDS), "stat returned unexpected metadata field names"
-    missing = [field for field in METADATA_FIELDS if field not in receipt]
+    fields = METADATA_FIELDS + (("display_name",) if "display_name" in receipt else ())
+    assert set(actual) == set(fields), "stat returned unexpected metadata field names"
+    missing = [field for field in fields if field not in receipt]
     assert not missing, "receipt omitted metadata fields: " + ", ".join(missing)
-    changed = [field for field in METADATA_FIELDS if actual[field] != receipt[field]]
+    changed = [field for field in fields if actual[field] != receipt[field]]
     assert not changed, "stat differs from committed metadata in: " + ", ".join(changed)
 
 
@@ -82,6 +86,7 @@ class Cluster(SQLITE.Cluster):
                 "tenant": "platform", "client_id": "platform-gateway",
                 "user_issuer": self.user_issuer, "workspace_tenant": "customer-a",
                 "read": True, "write": True,
+                "library_read": True, "library_write": True,
             }],
         }
         self.config["grants"] = self.config["grants"][:1] if broad_artifacts else []
@@ -102,6 +107,7 @@ class Cluster(SQLITE.Cluster):
             self.use_postgres(admin_url)
         scopes = WORKSPACE_SCOPES + (" " + PROCESS.SCOPES if broad_artifacts else "")
         self.token = self.token_for(scope=scopes)
+        self.library_token = self.token_for(scope=LIBRARY_SCOPES)
         self.peer_token = self.token_for(subject="platform-peer")
         self.test_contents = []
 
@@ -117,6 +123,12 @@ class Cluster(SQLITE.Cluster):
         return {
             "user_issuer": self.user_issuer, "tenant": "customer-a",
             "user_subject": user, "agent_id": agent, **changes,
+        }
+
+    def library_scope(self, user="alice", **changes):
+        return {
+            "kind": "user_library", "user_issuer": self.user_issuer,
+            "tenant": "customer-a", "user_subject": user, **changes,
         }
 
     def raw(self, payload, *, token=DEFAULT_TOKEN):
@@ -148,12 +160,14 @@ class Cluster(SQLITE.Cluster):
         return self.call(scope, "stat", path=path, **kwargs)
 
     def upload(self, scope, path, content, expected_revision=None, *, op=None,
-               content_type="application/octet-stream", **kwargs):
+               content_type="application/octet-stream", display_name=None, **kwargs):
         op = op or operation_id()
         arguments = {
             "path": path, "expected_revision": expected_revision, "operation_id": op,
             "size_bytes": len(content), "sha256": digest(content), "content_type": content_type,
         }
+        if display_name is not None:
+            arguments["display_name"] = display_name
         grant = self.call(scope, "create_upload", **arguments, **kwargs)
         if kwargs.get("expected", 200) == 200:
             assert grant["upload_id"] == op, "operation ID must identify the upload for safe replay"
@@ -196,7 +210,7 @@ class Cluster(SQLITE.Cluster):
         self.put_workspace(response, content)
         self.complete_workspace(scope, response, expected=409, error="conflict")
 
-    def read_workspace(self, scope, path, revision=None):
+    def read_workspace(self, scope, path, revision=None, *, token=DEFAULT_TOKEN):
         content = bytearray()
         offset = 0
         expected_revision = revision
@@ -204,7 +218,7 @@ class Cluster(SQLITE.Cluster):
             fields = {"path": path, "offset": offset, "length": 257}
             if expected_revision is not None:
                 fields["revision"] = expected_revision
-            response = self.call(scope, "read", **fields)
+            response = self.call(scope, "read", token=token, **fields)
             expected_revision = expected_revision or response["revision"]
             assert response["revision"] == expected_revision, "chunked reads mixed revisions"
             part = base64.b64decode(response["content"], validate=True)
@@ -523,6 +537,161 @@ def restart_and_pending_upload(cluster, report):
     record(report, "process death preserves current heads, completed replay and fully staged pending workspace uploads")
 
 
+def user_library(cluster, report):
+    """Exercise the production library API, storage and SQL through HTTPS."""
+    owner = cluster.library_scope("library-user")
+    token = cluster.library_token
+    file_id = operation_id()
+    content = b"persistent user original\x00\xff"
+    display_name = "User report.pdf"
+
+    # Workspace/artifact authority does not imply user-library authority.
+    for denied in (cluster.token, cluster.token_for(scope=PROCESS.SCOPES),
+                   cluster.token_for(scope=LIBRARY_SCOPES, client_id="other-client")):
+        cluster.stat(owner, file_id, token=denied, expected=403, error="forbidden")
+    reader = cluster.token_for(scope=LIBRARY_READ_SCOPE)
+    writer = cluster.token_for(scope=LIBRARY_WRITE_SCOPE)
+    cluster.stat(owner, file_id, token=reader)
+    cluster.stat(owner, file_id, token=writer, expected=403, error="forbidden")
+    cluster.upload(owner, file_id, content, display_name=display_name, token=reader,
+                   expected=403, error="forbidden")
+    cluster.stat(cluster.scope("library-user"), "private.txt", token=token,
+                 expected=403, error="forbidden")
+    for changed in ({**owner, "tenant": "unlisted"},
+                    {**owner, "user_issuer": "https://unlisted.invalid/identity"}):
+        cluster.stat(changed, file_id, token=token, expected=403, error="forbidden")
+    for changed in ({**owner, "agent_id": "writer"}, {**owner, "kind": "shared"}):
+        cluster.stat(changed, file_id, token=token, expected=400, error="invalid_request")
+    cluster.upload(owner, "filename.pdf", content, display_name=display_name, token=writer,
+                   expected=400, error="invalid_request")
+    cluster.upload(owner, file_id, content, token=writer, expected=400, error="invalid_request")
+    cluster.upload(owner, file_id, content, display_name="../report.pdf", token=writer,
+                   expected=400, error="invalid_request")
+    record(report, "library endpoints require independent token scopes, exact delegated identity, explicit kind and immutable UUID paths")
+
+    grant, arguments = cluster.upload(owner, file_id, content, display_name=display_name, token=writer)
+    cluster.put_workspace(grant, content, token=writer)
+    cluster.complete_workspace(cluster.library_scope("other-user"), grant, token=token,
+                               expected=(403, 404), error=("forbidden", "not_found"))
+    original = cluster.complete_workspace(owner, grant, token=writer)
+    Cluster.validate_file(original, file_id, content)
+    assert original["display_name"] == display_name
+    assert_stat_matches(cluster.stat(owner, file_id, token=reader), original)
+    assert cluster.read_workspace(owner, file_id, original["revision"], token=reader) == content
+    Cluster.validate_absent(cluster.stat(cluster.library_scope("other-user"), file_id, token=token), file_id)
+    for agent in ("writer", "research"):
+        Cluster.validate_absent(cluster.stat(cluster.scope("library-user", agent), file_id), file_id)
+    cluster.call(owner, "create_upload", token=token,
+                 **{**arguments, "display_name": "changed name.pdf"}, expected=409, error="conflict")
+    cluster.upload(owner, file_id, b"replace", display_name=display_name, token=token,
+                   expected=409, error="conflict")
+    cluster.upload(owner, file_id, b"replace", original["revision"], display_name=display_name,
+                   token=token, expected=400, error="invalid_request")
+    cluster.test_contents.append(content)
+
+    # Repeated names and empty/binary originals remain independently selectable.
+    records = [original]
+    for data in (b"", bytes(range(256)) * 3):
+        another_id = operation_id()
+        pending, _ = cluster.upload(owner, another_id, data, display_name=display_name, token=token)
+        cluster.put_workspace(pending, data, token=token)
+        uploaded = cluster.complete_workspace(owner, pending, token=token)
+        assert uploaded["display_name"] == display_name
+        assert cluster.read_workspace(owner, another_id, uploaded["revision"], token=token) == data
+        records.append(uploaded)
+    after, listed = None, []
+    while True:
+        page = cluster.call(owner, "list", token=reader, prefix="", after=after, limit=1)
+        listed.extend(page["entries"])
+        if page["next_after"] is None:
+            break
+        assert after is None or page["next_after"] > after
+        after = page["next_after"]
+    assert [entry["path"] for entry in listed] == sorted(entry["path"] for entry in records)
+    assert all(entry["display_name"] == display_name for entry in listed)
+    cluster.call(owner, "list", prefix="reports", token=reader, expected=400, error="invalid_request")
+
+    staged_id = operation_id()
+    staged, _ = cluster.upload(owner, staged_id, b"pending library input", display_name="pending.txt", token=token)
+    cluster.put_workspace(staged, b"pending library input", token=token)
+    cluster.stop(kill=True)
+    cluster.start()
+    assert_stat_matches(cluster.stat(owner, file_id, token=reader), original)
+    assert cluster.complete_workspace(owner, grant, token=token) == original
+    restored = cluster.complete_workspace(owner, staged, token=token)
+    assert restored["display_name"] == "pending.txt"
+    assert cluster.read_workspace(owner, staged_id, restored["revision"], token=reader) == b"pending library input"
+    record(report, "library names, paginated metadata, binary/empty bytes, committed receipts and pending uploads survive process loss without entering agent workspaces")
+
+    sys.path.insert(0, str(ROOT / "python"))
+    from infimount.library import InputSelection, UserLibraryClient
+    from infimount.workspace import UserLibraryScope, WorkspaceScope, WorkspaceError
+    library = UserLibraryClient(
+        cluster.fixture.origin,
+        UserLibraryScope(owner["user_issuer"], owner["tenant"], owner["user_subject"]),
+        lambda: cluster.library_token, ssl_context=cluster.fixture.context,
+        read_chunk_bytes=257, page_size=1,
+    )
+    agent_a = WorkspaceScope(**cluster.scope("library-user", "research"))
+    agent_b = WorkspaceScope(**cluster.scope("library-user", "writer"))
+    object_before = cluster.object_for(original["revision"])
+    library_objects = {
+        item["path"] for item in cluster.manifest()["objects"].values()
+        if "/library/versions/" in item["path"]
+    }
+    selection = library.select_inputs(agent_a, {"source/report.pdf": file_id})
+    restored_selection = InputSelection.from_dict(json.loads(json.dumps(selection.to_dict())))
+    inputs_a = library.inputs(restored_selection, agent_scope=agent_a)
+    inputs_b = library.inputs(library.select_inputs(agent_b, {"report.pdf": file_id}), agent_scope=agent_b)
+    assert inputs_a.read("/source/report.pdf").content == inputs_b.read("/report.pdf").content == content
+    assert [item.path for item in inputs_a.list()] == ["/source/report.pdf"]
+    assert not inputs_a.stat("/" + staged_id).exists
+    assert not inputs_b.stat("/source/report.pdf").exists
+    assert all(secret not in json.dumps(selection.to_dict()) for secret in cluster.fixture.tokens)
+    for action in (
+        lambda: library.inputs(selection, agent_scope=agent_b),
+        lambda: inputs_a.write("/source/report.pdf", b"tamper", expected_revision=original["revision"]),
+        lambda: library.select_inputs(WorkspaceScope(**cluster.scope("another-user")), {"file": file_id}),
+    ):
+        try:
+            action()
+        except WorkspaceError as error:
+            assert error.code == "forbidden"
+        else:
+            raise AssertionError("input selection widened owner or write authority")
+    assert display_name not in object_before["path"]
+    assert cluster.object_for(original["revision"]) == object_before
+    assert {
+        item["path"] for item in cluster.manifest()["objects"].values()
+        if "/library/versions/" in item["path"]
+    } == library_objects, "selecting inputs duplicated permanent objects per agent"
+
+    deletion_id = operation_id()
+    tombstone = cluster.delete_workspace(owner, file_id, original["revision"], op=deletion_id, token=token)
+    assert tombstone["display_name"] == display_name
+    Cluster.validate_absent(tombstone, file_id, tombstone=True)
+    assert cluster.delete_workspace(owner, file_id, original["revision"], op=deletion_id, token=token) == tombstone
+    assert cluster.complete_workspace(owner, grant, token=token) == original
+    assert cluster.stat(owner, file_id, token=reader) == tombstone
+    cluster.upload(owner, file_id, b"recreate", display_name=display_name, token=token,
+                   expected=409, error="conflict")
+    cluster.upload(owner, file_id, b"recreate", tombstone["revision"], display_name=display_name,
+                   token=token, expected=400, error="invalid_request")
+    try:
+        inputs_a.read("/source/report.pdf")
+    except WorkspaceError as error:
+        assert error.code == "not_found"
+    else:
+        raise AssertionError("deleted original remained readable through an old selection")
+    assert list(inputs_a.list()) == []
+    cluster.stop(kill=True)
+    cluster.start()
+    assert cluster.stat(owner, file_id, token=reader) == tombstone
+    cluster.upload(owner, file_id, b"recreate after restart", display_name=display_name, token=token,
+                   expected=409, error="conflict")
+    record(report, "trusted saved selections reuse one original across agents, remain read-only, and deletion permanently revokes later reads without ID resurrection")
+
+
 class FilesystemSandbox:
     """Only file bytes cross this disposable sandbox-protocol fixture."""
 
@@ -664,6 +833,7 @@ def run_backend(args, report, *, admin_url=None):
             operation_replay_and_tombstones(cluster, results)
             hierarchy_conflicts(cluster, results)
             restart_and_pending_upload(cluster, results)
+            user_library(cluster, results)
             adapter = adapter_integration(cluster, args, results)
             assert_redacted(cluster)
             record(results, "workspace successes and denials keep OAuth credentials and file contents out of audit logs")
@@ -734,6 +904,30 @@ def postgres_replacement(args, admin_url, report):
             tombstone = cluster.delete_workspace(scope, "deleted.txt", removed["revision"], op=deletion_id)
             pending, _ = cluster.upload(scope, "pending.txt", b"ready for database replacement")
             cluster.put_workspace(pending, b"ready for database replacement")
+            library_owner = cluster.library_scope("migration")
+            library_id = operation_id()
+            library_grant, library_arguments = cluster.upload(
+                library_owner, library_id, b"library before migration",
+                display_name="migration input.txt", token=cluster.library_token,
+            )
+            cluster.put_workspace(library_grant, b"library before migration", token=cluster.library_token)
+            library_head = cluster.complete_workspace(library_owner, library_grant, token=cluster.library_token)
+            removed_id = operation_id()
+            removed_grant, _ = cluster.upload(
+                library_owner, removed_id, b"deleted library before migration",
+                display_name="deleted input.txt", token=cluster.library_token,
+            )
+            cluster.put_workspace(removed_grant, b"deleted library before migration", token=cluster.library_token)
+            removed_head = cluster.complete_workspace(library_owner, removed_grant, token=cluster.library_token)
+            library_tombstone = cluster.delete_workspace(
+                library_owner, removed_id, removed_head["revision"], token=cluster.library_token,
+            )
+            library_pending_id = operation_id()
+            library_pending, _ = cluster.upload(
+                library_owner, library_pending_id, b"library pending migration",
+                display_name="pending input.txt", token=cluster.library_token,
+            )
+            cluster.put_workspace(library_pending, b"library pending migration", token=cluster.library_token)
             cluster.stop()
             cluster.use_postgres(admin_url)
             SQLITE.cli(cluster)
@@ -750,7 +944,22 @@ def postgres_replacement(args, admin_url, report):
             recreated, _, _ = cluster.write_workspace(scope, "deleted.txt", b"recreated", tombstone["revision"])
             cluster.conflicting_write(scope, "deleted.txt", b"stale", removed["revision"])
             assert_stat_matches(cluster.stat(scope, "deleted.txt"), recreated)
+            assert_stat_matches(cluster.stat(library_owner, library_id, token=cluster.library_token), library_head)
+            assert cluster.read_workspace(
+                library_owner, library_id, library_head["revision"], token=cluster.library_token,
+            ) == b"library before migration"
+            assert cluster.stat(library_owner, removed_id, token=cluster.library_token) == library_tombstone
+            library_replay = cluster.call(library_owner, "create_upload", token=cluster.library_token,
+                                          **library_arguments)
+            assert library_replay["display_name"] == library_head["display_name"]
+            assert library_replay["revision"] == library_head["revision"]
+            library_completed = cluster.complete_workspace(library_owner, library_pending, token=cluster.library_token)
+            assert library_completed["display_name"] == "pending input.txt"
+            assert cluster.read_workspace(library_owner, library_pending_id, token=cluster.library_token) == b"library pending migration"
+            cluster.upload(library_owner, removed_id, b"recreate", display_name="deleted input.txt",
+                           token=cluster.library_token, expected=409, error="conflict")
             record(report, "offline SQLite-to-PostgreSQL replacement preserves heads, tombstones, durable operation replay and pending workspace writes")
+            record(report, "offline replacement preserves user-library ownership, original names, immutable IDs, deletion and pending uploads")
             assert_redacted(cluster)
         except BaseException:
             print(safe_logs(cluster)[-8000:])

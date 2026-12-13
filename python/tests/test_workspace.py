@@ -49,13 +49,15 @@ class FakeService:
         record = self.files.get(self.key(scope, path))
         return dict(record["metadata"]) if record else self.missing(path)
 
-    def apply(self, scope, path, revision, content, content_type=None):
+    def apply(self, scope, path, revision, content, content_type=None, display_name=None):
         metadata = {
             "path": path, "revision": revision, "exists": content is not None,
             "size_bytes": len(content) if content is not None else 0,
             "sha256": hashlib.sha256(content).hexdigest() if content is not None else None,
             "content_type": content_type, "updated_at_unix_seconds": 1,
         }
+        if display_name is not None:
+            metadata["display_name"] = display_name
         self.files[self.key(scope, path)] = {"metadata": metadata, "content": content}
         return dict(metadata)
 
@@ -136,7 +138,7 @@ class FakeService:
                     return 409, {"error": "conflict"}
                 result = self.apply(
                     scope, grant["path"], str(uuid.uuid4()),
-                    grant["content"], grant.get("content_type"),
+                    grant["content"], grant.get("content_type"), grant.get("display_name"),
                 )
                 result["upload_id"] = request["upload_id"]
                 self.receipts[self.key(scope, grant["operation_id"])] = result
@@ -150,7 +152,10 @@ class FakeService:
                 current = self.metadata(scope, path)
                 if not current["exists"] or current["revision"] != request["expected_revision"]:
                     return 409, {"error": "conflict"}
-                result = self.apply(scope, path, str(uuid.uuid4()), None)
+                result = self.apply(
+                    scope, path, str(uuid.uuid4()), None,
+                    display_name=current.get("display_name"),
+                )
                 self.receipts[key] = result
                 return 200, result
             if operation == "abort_upload":

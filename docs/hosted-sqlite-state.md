@@ -1,5 +1,9 @@
 # Embedded SQLite state with optional PostgreSQL
 
+This page describes the standalone state profile. For multiple service replicas,
+use the explicit [replicated workspace profile](replicated-agent-workspaces.md).
+Changing the metadata engine alone does not select that transfer protocol.
+
 SQLite is the recommended durable metadata backend for a new standalone hosted
 deployment. It is compiled into `infimount-hosted` and its production container.
 No database service, SQLite package installation or runtime download is needed.
@@ -46,7 +50,7 @@ failure, rename an open database or copy only the main file as a live backup.
 See SQLite's [WAL documentation](https://www.sqlite.org/wal.html) and
 [backup guidance](https://www.sqlite.org/backup.html).
 
-The current service remains single-replica with either database. PostgreSQL
+The standalone service remains single-replica with either database. PostgreSQL
 does not make local stage bytes available on another host or fence a stale
 provider writer. The deployment renderer retains one replica and `Recreate`.
 Many agents, sessions and sandboxes can use that one service concurrently within

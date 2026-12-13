@@ -160,7 +160,7 @@ impl SqliteStore {
                     .await
                     .map_err(db_error)?;
                 let key = CursorKey::generate();
-                let inserted = sqlx::query("INSERT INTO infimount_metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key) SELECT true,2,?1,'',false,?2 WHERE NOT EXISTS(SELECT 1 FROM infimount_metadata WHERE singleton)")
+                let inserted = sqlx::query("INSERT INTO infimount_metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key) SELECT true,3,?1,'',false,?2 WHERE NOT EXISTS(SELECT 1 FROM infimount_metadata WHERE singleton)")
                     .bind(binding).bind(key.as_bytes().as_slice()).execute(&mut *transaction).await.map_err(db_error)?.rows_affected();
                 if inserted == 1 {
                     for quota in config.quotas() {
@@ -545,6 +545,7 @@ impl SqliteTransaction {
             revision: mutation.revision.clone(),
             operation_id: mutation.operation_id.clone(),
             previous_revision: mutation.expected_revision.clone(),
+            display_name: mutation.display_name.clone(),
             object: Some(reference.clone()),
             updated_at: now,
         };
@@ -593,6 +594,7 @@ impl SqliteTransaction {
             revision: mutation.revision.clone(),
             operation_id: mutation.operation_id.clone(),
             previous_revision: mutation.expected_revision.clone(),
+            display_name: current.as_ref().and_then(|head| head.display_name.clone()),
             object: None,
             updated_at: now,
         })
@@ -1778,7 +1780,7 @@ impl SqliteTransaction {
 /// The local lifetime lock excludes another hosted process during this upgrade.
 /// Rebuilding only the metadata table changes its version CHECK atomically and
 /// preserves every counter, source binding and cursor secret. Older binaries
-/// reject version two before they can ignore a live head or tombstone.
+/// reject version three before they can ignore library metadata or newer state.
 async fn upgrade_schema(pool: &SqlitePool, binding: &str) -> Result<()> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
     let row = sqlx::query("SELECT * FROM infimount_metadata WHERE singleton")
@@ -1787,8 +1789,8 @@ async fn upgrade_schema(pool: &SqlitePool, binding: &str) -> Result<()> {
         .map_err(db_error)?
         .ok_or(HostedError::Unavailable)?;
     let version: i32 = row.try_get("schema_version").map_err(db_error)?;
-    if version == 1 {
-        validate_metadata_version(&row, binding, 1)?;
+    if matches!(version, 1 | 2) {
+        validate_metadata_version(&row, binding, version)?;
         sqlx::query("ALTER TABLE infimount_metadata RENAME TO infimount_metadata_v1")
             .execute(&mut *transaction)
             .await
@@ -1796,7 +1798,7 @@ async fn upgrade_schema(pool: &SqlitePool, binding: &str) -> Result<()> {
         sqlx::Executor::execute(&mut *transaction, SCHEMA)
             .await
             .map_err(db_error)?;
-        sqlx::query("INSERT INTO infimount_metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key,migration_hash,generation,reservation_count,reserved_bytes,pending_uploads,object_count,receipt_count,event_count,cursor_count,active_grant_count,completed_grant_count) SELECT singleton,2,binding,fingerprint,initialized,cursor_key,migration_hash,generation,reservation_count,reserved_bytes,pending_uploads,object_count,receipt_count,event_count,cursor_count,active_grant_count,completed_grant_count FROM infimount_metadata_v1")
+        sqlx::query("INSERT INTO infimount_metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key,migration_hash,generation,reservation_count,reserved_bytes,pending_uploads,object_count,receipt_count,event_count,cursor_count,active_grant_count,completed_grant_count) SELECT singleton,3,binding,fingerprint,initialized,cursor_key,migration_hash,generation,reservation_count,reserved_bytes,pending_uploads,object_count,receipt_count,event_count,cursor_count,active_grant_count,completed_grant_count FROM infimount_metadata_v1")
             .execute(&mut *transaction)
             .await
             .map_err(db_error)?;
@@ -1811,7 +1813,7 @@ async fn upgrade_schema(pool: &SqlitePool, binding: &str) -> Result<()> {
 }
 
 fn validate_metadata(row: &SqliteRow, binding: &str) -> Result<StoreMetadata> {
-    validate_metadata_version(row, binding, 2)
+    validate_metadata_version(row, binding, 3)
 }
 
 fn validate_metadata_version(
@@ -2699,7 +2701,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_v1_upgrade_preserves_authority_and_counters() {
+    async fn sqlite_prior_schemas_preserve_authority_and_counters() {
+        for version in [1, 2] {
+            verify_prior_schema_upgrade(version).await;
+        }
+    }
+
+    async fn verify_prior_schema_upgrade(version: i32) {
         let root = private_root();
         let config = basic_config(root.path());
         let binding = Uuid::new_v4().to_string();
@@ -2712,12 +2720,19 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        sqlx::Executor::execute(&pool, include_str!("testdata/sqlite_schema_v1.sql"))
-            .await
-            .unwrap();
+        sqlx::Executor::execute(
+            &pool,
+            if version == 1 {
+                include_str!("testdata/sqlite_schema_v1.sql")
+            } else {
+                include_str!("testdata/sqlite_schema_v2.sql")
+            },
+        )
+        .await
+        .unwrap();
         let key = vec![7_u8; 32];
-        sqlx::query("INSERT INTO infimount_metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key,object_count) VALUES(1,1,?1,?2,1,?3,1)")
-            .bind(&binding).bind(OWNER).bind(&key).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO infimount_metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key,object_count) VALUES(1,?4,?1,?2,1,?3,1)")
+            .bind(&binding).bind(OWNER).bind(&key).bind(version).execute(&pool).await.unwrap();
         let id = Uuid::new_v4().to_string();
         let object = CommittedObject {
             publication_id: id.clone(),
@@ -2771,8 +2786,8 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(row.try_get::<i32, _>("schema_version").unwrap(), 2);
-        assert!(validate_metadata_version(&row, &binding, 1).is_err());
+        assert_eq!(row.try_get::<i32, _>("schema_version").unwrap(), 3);
+        assert!(validate_metadata_version(&row, &binding, version).is_err());
         store.pool.close().await;
     }
 
@@ -2786,6 +2801,7 @@ mod tests {
         WorkspaceMutation {
             scope_key: OWNER.into(),
             path: path.into(),
+            display_name: None,
             expected_revision: expected_revision.map(str::to_owned),
             revision: Uuid::new_v4().to_string(),
             operation_id: Uuid::new_v4().to_string(),

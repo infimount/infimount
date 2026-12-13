@@ -69,6 +69,15 @@ pub struct PinnedFile {
 }
 
 impl PinnedFile {
+    pub(crate) fn from_file(file: File) -> Result<Self> {
+        let (operator, key) = descriptor_operator(&file)?;
+        Ok(Self {
+            file: Arc::new(file),
+            operator,
+            key,
+        })
+    }
+
     pub fn operator(&self) -> &Operator {
         &self.operator
     }
@@ -79,6 +88,10 @@ impl PinnedFile {
 
     pub fn identity(&self) -> io::Result<FileIdentity> {
         platform::identity(&self.file)
+    }
+
+    pub(crate) fn sync_all(&self) -> io::Result<()> {
+        self.file.sync_all()
     }
 
     pub async fn metadata_with_retention(
@@ -646,7 +659,7 @@ impl StagedFile {
         Ok(stage)
     }
 
-    fn in_directory(
+    pub(crate) fn in_directory(
         directory: File,
         expected_bytes: u64,
         temporary: Option<tempfile::TempDir>,
@@ -682,6 +695,37 @@ impl StagedFile {
     }
     pub fn sha256(&self) -> Option<&str> {
         self.sha256.as_deref()
+    }
+
+    pub(crate) fn resource_retention(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.retention.clone()
+    }
+
+    /// A newly created inode already represents an empty completed file. No
+    /// data write is needed, but install_named still explicitly syncs it.
+    pub(crate) fn empty_in_directory(directory: File) -> Result<Self> {
+        let mut stage = Self::in_directory(directory, 0, None)?;
+        stage.sha256 = Some(format!("{:x}", Sha256::digest([])));
+        stage.finished = true;
+        Ok(stage)
+    }
+
+    /// Durable namespace boundary for immutable managed files. A create-only
+    /// link is followed by removal of its private staging name. Managed-file
+    /// recovery can finish that removal after a crash between the operations.
+    /// An ambiguous fsync result never causes deletion of the destination.
+    pub(crate) fn install_named(&mut self, parent: &File, leaf: &str, replace: bool) -> Result<()> {
+        if !self.finished {
+            return Err(CoreError::Config("staging file is not complete".into()));
+        }
+        let name = self.name.as_deref().ok_or_else(invalid_path)?;
+        // Includes zero-byte stages, which never open an OpenDAL writer.
+        self.file.sync_all()?;
+        platform::install(&self.directory, name, &self.file, parent, leaf, replace)?;
+        self.name = None;
+        parent.sync_all()?;
+        self.directory.sync_all()?;
+        Ok(())
     }
 
     /// Resource ownership only. Idle grants retain their quota, and active
@@ -931,7 +975,7 @@ fn descriptor_operator(file: &File) -> Result<(Operator, String)> {
 }
 
 #[cfg(target_os = "linux")]
-mod platform {
+pub(crate) mod platform {
     use super::*;
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -1013,6 +1057,13 @@ mod platform {
         Ok(())
     }
     pub fn open_entry(parent: &File, segment: &str) -> io::Result<(File, bool)> {
+        open_entry_with_links(parent, segment, false)
+    }
+    fn open_entry_with_links(
+        parent: &File,
+        segment: &str,
+        managed_link: bool,
+    ) -> io::Result<(File, bool)> {
         let segment = name(segment)?;
         // O_PATH does not open FIFOs or devices for I/O. Inspect the pinned
         // inode before obtaining a readable descriptor through procfs.
@@ -1026,7 +1077,10 @@ mod platform {
         })?;
         let metadata = pinned.metadata()?;
         let is_dir = metadata.is_dir();
-        if !is_dir && (!metadata.is_file() || metadata.nlink() != 1) {
+        if !is_dir
+            && (!metadata.is_file()
+                || !(metadata.nlink() == 1 || (managed_link && metadata.nlink() == 2)))
+        {
             return Err(invalid_path());
         }
         let proc_path = CString::new(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
@@ -1043,6 +1097,26 @@ mod platform {
             return Err(invalid_path());
         }
         Ok(file)
+    }
+    /// This does not authorize a two-link inode for byte reads. The managed
+    /// provider must prove and retire its exact private per-key stage first.
+    pub fn open_managed_regular(parent: &File, segment: &str) -> io::Result<File> {
+        let (file, is_dir) = open_entry_with_links(parent, segment, true)?;
+        if is_dir {
+            return Err(invalid_path());
+        }
+        Ok(file)
+    }
+    pub fn same_inode(first: &File, second: &File) -> io::Result<bool> {
+        let first = first.metadata()?;
+        let second = second.metadata()?;
+        Ok(first.is_file()
+            && second.is_file()
+            && first.dev() == second.dev()
+            && first.ino() == second.ino())
+    }
+    pub fn link_count(file: &File) -> io::Result<u64> {
+        Ok(file.metadata()?.nlink())
     }
     pub fn identity(file: &File) -> io::Result<FileIdentity> {
         let meta = file.metadata()?;
@@ -1153,10 +1227,55 @@ mod platform {
         }
         Ok(())
     }
+
+    /// Only namespace operations bypass OpenDAL: its ordinary FS rename does
+    /// not combine descriptor confinement with atomic no-replace semantics.
+    pub fn install(
+        stage: &File,
+        value: &str,
+        file: &File,
+        parent: &File,
+        leaf: &str,
+        replace: bool,
+    ) -> io::Result<()> {
+        if !replace {
+            // NFS does not implement RENAME_NOREPLACE. linkat supplies the same
+            // atomic create-only destination decision without a lock lease.
+            publish(stage, value, file, parent, leaf)?;
+            return match unlink(stage, value) {
+                Ok(()) => Ok(()),
+                // A concurrent verifier may already have recovered this exact
+                // link, or a terminal-key reconciler may have fenced it.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
+        let (named, directory) = open_entry(stage, value)?;
+        if directory || identity(&named)? != identity(file)? {
+            return Err(invalid_path());
+        }
+        let value = name(value)?;
+        let leaf = name(leaf)?;
+        // SAFETY: both directories are pinned and the single-component names
+        // remain valid. The source has just been checked against its held fd.
+        let result = unsafe {
+            libc::renameat(
+                stage.as_raw_fd(),
+                value.as_ptr(),
+                parent.as_raw_fd(),
+                leaf.as_ptr(),
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
-mod platform {
+pub(crate) mod platform {
     use super::*;
     fn unsupported<T>() -> io::Result<T> {
         Err(io::Error::new(
@@ -1182,6 +1301,15 @@ mod platform {
     pub fn open_regular(_: &File, _: &str) -> io::Result<File> {
         unsupported()
     }
+    pub fn open_managed_regular(_: &File, _: &str) -> io::Result<File> {
+        unsupported()
+    }
+    pub fn same_inode(_: &File, _: &File) -> io::Result<bool> {
+        unsupported()
+    }
+    pub fn link_count(_: &File) -> io::Result<u64> {
+        unsupported()
+    }
     pub fn identity(_: &File) -> io::Result<FileIdentity> {
         unsupported()
     }
@@ -1195,6 +1323,9 @@ mod platform {
         unsupported()
     }
     pub fn publish(_: &File, _: &str, _: &File, _: &File, _: &str) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn install(_: &File, _: &str, _: &File, _: &File, _: &str, _: bool) -> io::Result<()> {
         unsupported()
     }
 }

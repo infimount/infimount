@@ -19,6 +19,8 @@ pub struct WorkspaceMutation {
     pub expected_revision: Option<String>,
     pub revision: String,
     pub operation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +44,8 @@ pub struct WorkspaceHead {
     pub previous_revision: Option<String>,
     pub object: Option<WorkspaceObjectRef>,
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 pub(super) fn valid_revision(value: &str) -> bool {
@@ -92,6 +96,9 @@ pub(super) fn list_bounds(
 impl WorkspaceMutation {
     pub fn validate(&self) -> Result<()> {
         validate_location(&self.scope_key, &self.path)?;
+        if let Some(name) = &self.display_name {
+            crate::workspace_auth::validate_display_name(name)?;
+        }
         if !valid_revision(&self.revision)
             || !valid_revision(&self.operation_id)
             || self
@@ -142,6 +149,10 @@ impl WorkspaceObjectRef {
 impl Record for WorkspaceHead {
     fn validate_record(&self) -> Result<()> {
         validate_location(&self.scope_key, &self.path).map_err(|_| HostedError::Unavailable)?;
+        if let Some(name) = &self.display_name {
+            crate::workspace_auth::validate_display_name(name)
+                .map_err(|_| HostedError::Unavailable)?;
+        }
         if !valid_revision(&self.revision)
             || !valid_revision(&self.operation_id)
             || self

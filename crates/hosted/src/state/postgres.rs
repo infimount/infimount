@@ -1,6 +1,7 @@
-//! Indexed metadata for one process with durable local Linux staging.
+//! Indexed metadata for standalone and portable workspace deployments.
 //!
-//! The local state.lock lifetime guard is owned by the state facade. A short
+//! Standalone stages retain a local state.lock lifetime guard. Portable workspace
+//! replicas instead use immutable shared revisions and durable retirement fences. A short
 //! PostgreSQL metadata row lock serializes mutations, while read transactions
 //! never acquire that lock. Provider I/O, streaming and hashing are outside
 //! transactions. Short local stage lock/unlink/fsync operations stay inside a
@@ -106,6 +107,15 @@ impl Usage {
 }
 
 impl PgStore {
+    pub(crate) async fn open_replicated(
+        config: &StateConfig,
+        binding: &str,
+        emit_events: bool,
+        initialize: bool,
+    ) -> Result<Self> {
+        Self::connect(config, binding, initialize, emit_events).await
+    }
+
     pub(crate) async fn connect(
         config: &StateConfig,
         binding: &str,
@@ -138,11 +148,17 @@ impl PgStore {
             .connect_with(options).await.map_err(db_error)?;
         if allow_create {
             let mut transaction = pool.begin().await.map_err(db_error)?;
+            // Serialize explicit bootstrap before any schema object exists.
+            // Normal requests use indexed rows and never take this DDL lock.
+            sqlx::query("SELECT pg_advisory_xact_lock(6145984211071123)")
+                .execute(&mut *transaction)
+                .await
+                .map_err(db_error)?;
             sqlx::Executor::execute(&mut *transaction, SCHEMA)
                 .await
                 .map_err(db_error)?;
             let key = CursorKey::generate();
-            let inserted = sqlx::query("INSERT INTO infimount_state.metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key) SELECT true,2,$1,'',false,$2 WHERE NOT EXISTS(SELECT 1 FROM infimount_state.metadata WHERE singleton)")
+            let inserted = sqlx::query("INSERT INTO infimount_state.metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key) SELECT true,3,$1,'',false,$2 WHERE NOT EXISTS(SELECT 1 FROM infimount_state.metadata WHERE singleton)")
                 .bind(binding).bind(key.as_bytes().as_slice()).execute(&mut *transaction).await.map_err(db_error)?.rows_affected();
             if inserted == 1 {
                 for quota in config.quotas() {
@@ -729,6 +745,7 @@ impl PgTransaction {
             revision: mutation.revision.clone(),
             operation_id: mutation.operation_id.clone(),
             previous_revision: mutation.expected_revision.clone(),
+            display_name: mutation.display_name.clone(),
             object: Some(reference.clone()),
             updated_at: now,
         };
@@ -777,6 +794,7 @@ impl PgTransaction {
             revision: mutation.revision.clone(),
             operation_id: mutation.operation_id.clone(),
             previous_revision: mutation.expected_revision.clone(),
+            display_name: current.as_ref().and_then(|head| head.display_name.clone()),
             object: None,
             updated_at: now,
         })
@@ -1898,19 +1916,19 @@ async fn upgrade_schema(pool: &PgPool, binding: &str) -> Result<()> {
         .map_err(db_error)?
         .ok_or(HostedError::Unavailable)?;
     let version: i32 = row.try_get("schema_version").map_err(db_error)?;
-    if version == 1 {
-        validate_metadata_version(&row, binding, 1)?;
+    if matches!(version, 1 | 2) {
+        validate_metadata_version(&row, binding, version)?;
         sqlx::query(
             "ALTER TABLE infimount_state.metadata DROP CONSTRAINT metadata_schema_version_check",
         )
         .execute(&mut *transaction)
         .await
         .map_err(db_error)?;
-        sqlx::query("UPDATE infimount_state.metadata SET schema_version=2 WHERE singleton")
+        sqlx::query("UPDATE infimount_state.metadata SET schema_version=3 WHERE singleton")
             .execute(&mut *transaction)
             .await
             .map_err(db_error)?;
-        sqlx::query("ALTER TABLE infimount_state.metadata ADD CONSTRAINT metadata_schema_version_check CHECK(schema_version=2)")
+        sqlx::query("ALTER TABLE infimount_state.metadata ADD CONSTRAINT metadata_schema_version_check CHECK(schema_version=3)")
             .execute(&mut *transaction)
             .await
             .map_err(db_error)?;
@@ -1924,7 +1942,7 @@ async fn upgrade_schema(pool: &PgPool, binding: &str) -> Result<()> {
 }
 
 fn validate_metadata(row: &PgRow, binding: &str) -> Result<StoreMetadata> {
-    validate_metadata_version(row, binding, 2)
+    validate_metadata_version(row, binding, 3)
 }
 
 fn validate_metadata_version(row: &PgRow, binding: &str, version: i32) -> Result<StoreMetadata> {
@@ -2633,7 +2651,9 @@ mod tests {
         reset_schema(&connection).await;
         verify_workspace(config.clone(), &binding).await;
         reset_schema(&connection).await;
-        verify_workspace_schema_upgrade(&connection, &config, &binding).await;
+        verify_workspace_schema_upgrade(&connection, &config, &binding, 1).await;
+        reset_schema(&connection).await;
+        verify_workspace_schema_upgrade(&connection, &config, &binding, 2).await;
         reset_schema(&connection).await;
         verify_workspace_snapshot_import(config.clone(), &binding).await;
         reset_schema(&connection).await;
@@ -2645,6 +2665,7 @@ mod tests {
         WorkspaceMutation {
             scope_key: OWNER.into(),
             path: path.into(),
+            display_name: None,
             expected_revision: expected_revision.map(str::to_owned),
             revision: Uuid::new_v4().to_string(),
             operation_id: Uuid::new_v4().to_string(),
@@ -3058,18 +3079,26 @@ mod tests {
         connection: &str,
         config: &StateConfig,
         binding: &str,
+        version: i32,
     ) {
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .connect_with(connection_options(connection, None).unwrap())
             .await
             .unwrap();
-        sqlx::Executor::execute(&pool, include_str!("testdata/postgres_schema_v1.sql"))
-            .await
-            .unwrap();
+        sqlx::Executor::execute(
+            &pool,
+            if version == 1 {
+                include_str!("testdata/postgres_schema_v1.sql")
+            } else {
+                include_str!("testdata/postgres_schema_v2.sql")
+            },
+        )
+        .await
+        .unwrap();
         let key = vec![7_u8; 32];
-        sqlx::query("INSERT INTO infimount_state.metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key,object_count) VALUES(true,1,$1,$2,true,$3,1)")
-            .bind(binding).bind(OWNER).bind(&key).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO infimount_state.metadata(singleton,schema_version,binding,fingerprint,initialized,cursor_key,object_count) VALUES(true,$4,$1,$2,true,$3,1)")
+            .bind(binding).bind(OWNER).bind(&key).bind(version).execute(&pool).await.unwrap();
         let id = Uuid::new_v4().to_string();
         let object = CommittedObject {
             publication_id: id.clone(),
@@ -3123,8 +3152,8 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(row.try_get::<i32, _>("schema_version").unwrap(), 2);
-        assert!(validate_metadata_version(&row, binding, 1).is_err());
+        assert_eq!(row.try_get::<i32, _>("schema_version").unwrap(), 3);
+        assert!(validate_metadata_version(&row, binding, version).is_err());
         store.pool.close().await;
     }
 
@@ -3162,6 +3191,7 @@ mod tests {
         let live = WorkspaceHead {
             scope_key: OWNER.into(),
             path: "live.txt".into(),
+            display_name: Some("source.txt".into()),
             revision: Uuid::new_v4().to_string(),
             operation_id: object.publication_id.clone(),
             previous_revision: None,
@@ -3171,6 +3201,7 @@ mod tests {
         let deleted = WorkspaceHead {
             scope_key: OWNER.into(),
             path: "deleted.txt".into(),
+            display_name: None,
             revision: Uuid::new_v4().to_string(),
             operation_id: Uuid::new_v4().to_string(),
             previous_revision: Some(Uuid::new_v4().to_string()),
@@ -3184,7 +3215,7 @@ mod tests {
         let mut records = vec![
             SnapshotRecord::Header {
                 header: SnapshotHeader {
-                    schema_version: 2,
+                    schema_version: 3,
                     binding: binding.into(),
                     fingerprint: OWNER.into(),
                     initialized: true,

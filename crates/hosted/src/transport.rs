@@ -968,6 +968,7 @@ mod tests {
             state: Default::default(),
             events: Default::default(),
             workspace: None,
+            replication: None,
         });
         config.validate().unwrap();
         let storage = Arc::new(StoragePlane::new(config.clone()).unwrap());
