@@ -117,7 +117,7 @@ impl ManagedFileRoot {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
                 Err(error) => return Err(error.into()),
             };
-            for entry in std::fs::read_dir(descriptor_path(&directory)?)? {
+            for entry in directory_entries(&directory)? {
                 if entry?.file_name() != STAGING_SEGMENT {
                     return Ok(true);
                 }
@@ -182,7 +182,7 @@ impl ManagedFileRoot {
         let stages = platform::open_directory(&staging, &key_digest(key), false)
             .map_err(missing_stage_is_unproven_link)?;
         platform::require_private_directory(&stages)?;
-        for entry in std::fs::read_dir(descriptor_path(&stages)?)? {
+        for entry in directory_entries(&stages)? {
             if platform::link_count(file)? == 1 {
                 break;
             }
@@ -191,8 +191,8 @@ impl ManagedFileRoot {
             let Some(name) = name.to_str().filter(|name| private_stage_name(name)) else {
                 continue;
             };
-            let candidate = match platform::open_managed_regular(&stages, name) {
-                Ok(candidate) => candidate,
+            let matches = match platform::stage_link_matches(&stages, name, file) {
+                Ok(matches) => matches,
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -203,7 +203,7 @@ impl ManagedFileRoot {
                 }
                 Err(error) => return Err(error.into()),
             };
-            if platform::same_inode(file, &candidate)? && platform::link_count(file)? == 2 {
+            if matches {
                 match platform::unlink(&stages, name) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -416,7 +416,7 @@ impl ManagedFileRoot {
             Err(error) => return Err(error),
         }
         let staging = self.stage_directory(&parent, key)?;
-        let mut fence = StagedFile::empty_in_directory(staging.try_clone()?)?;
+        let fence = StagedFile::empty_in_directory(staging.try_clone()?)?;
         fence.install_named(&parent, &leaf, true)?;
         persist_terminal_marker(&staging)?;
         cleanup_terminal_stages(&staging)?;
@@ -444,9 +444,8 @@ impl ManagedFileRoot {
         probe.write_chunk(b"probe").await?;
         probe.finish(None).await?;
         let (staging, probe_name, pinned) = namespace(retention.clone(), move || {
-            let mut probe = probe.into_inner();
+            let probe = probe.into_inner();
             probe.install_named(&staging, &probe_name, false)?;
-            drop(probe);
             let pinned = PinnedFile::from_file(platform::open_regular(&staging, &probe_name)?)?;
             Ok((staging, probe_name, pinned))
         })
@@ -461,17 +460,18 @@ impl ManagedFileRoot {
                 if bytes != b"probe" {
                     return Err(conflict("managed filesystem probe read changed"));
                 }
-                let mut collision = StagedFile::empty_in_directory(staging.try_clone()?)?;
+                let collision = StagedFile::empty_in_directory(staging.try_clone()?)?;
                 match collision.install_named(&staging, &probe_name, false) {
                     Err(CoreError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(error),
                     Ok(()) => return Err(conflict("managed filesystem replaced an immutable key")),
                 }
-                let mut fence = StagedFile::empty_in_directory(staging.try_clone()?)?;
+                let fence = StagedFile::empty_in_directory(staging.try_clone()?)?;
                 fence.install_named(&staging, &probe_name, true)?;
                 if platform::identity(&platform::open_regular(&staging, &probe_name)?)?.size != 0 {
                     return Err(conflict("managed filesystem fence was not installed"));
                 }
+                let collision = StagedFile::empty_in_directory(staging.try_clone()?)?;
                 match collision.install_named(&staging, &probe_name, false) {
                     Err(CoreError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(error),
@@ -573,6 +573,11 @@ fn descriptor_path(directory: &File) -> io::Result<String> {
     ))
 }
 
+fn directory_entries(directory: &File) -> io::Result<std::fs::ReadDir> {
+    platform::refresh_metadata(directory)?;
+    std::fs::read_dir(descriptor_path(directory)?)
+}
+
 fn missing_stage_is_unproven_link(error: io::Error) -> io::Error {
     if error.kind() == io::ErrorKind::NotFound {
         io::Error::new(
@@ -621,11 +626,14 @@ fn delete_terminal_stage(directory: &File, name: &str) -> Result<bool> {
         return Err(invalid("invalid stage name"));
     }
     match platform::open_regular(directory, name) {
-        Ok(_) => match platform::unlink(directory, name) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
-        },
+        Ok(file) => {
+            drop(file);
+            match platform::unlink(directory, name) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
@@ -633,7 +641,7 @@ fn delete_terminal_stage(directory: &File, name: &str) -> Result<bool> {
 
 fn cleanup_terminal_stages(directory: &File) -> Result<()> {
     let mut first_error = None;
-    for entry in std::fs::read_dir(descriptor_path(directory)?)? {
+    for entry in directory_entries(directory)? {
         let result = (|| -> Result<()> {
             let entry = entry?;
             let name = entry.file_name();
@@ -666,7 +674,7 @@ struct SweepFrame {
 impl SweepFrame {
     fn new(directory: File, kind: SweepKind) -> Result<Self> {
         platform::require_private_directory(&directory)?;
-        let entries = std::fs::read_dir(descriptor_path(&directory)?)?;
+        let entries = directory_entries(&directory)?;
         Ok(Self {
             directory: Arc::new(directory),
             entries,
@@ -962,6 +970,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_refreshes_cached_absence_publication_and_retirement() {
+        let temporary = private_root();
+        let writer = ManagedFileRoot::open(temporary.path()).unwrap();
+        let reader = ManagedFileRoot::open(&peer_path(&temporary)).unwrap();
+        let key = "nested/revision";
+        writer.ensure_directory("nested").unwrap();
+        // Warm the peer's negative dentries and directory attributes before
+        // publication changes them through another independently cached mount.
+        assert!(!reader.has_entries("nested").await.unwrap());
+        assert!(reader.inspect(key).await.unwrap().is_none());
+        let revision = writer
+            .publish(&stage(b"published").await, key)
+            .await
+            .unwrap();
+        assert!(reader.has_entries("nested").await.unwrap());
+        assert_eq!(reader.inspect(key).await.unwrap(), Some(revision.clone()));
+        assert_eq!(
+            read(
+                &reader.pin(key, &revision.provider_ref).unwrap(),
+                revision.size
+            )
+            .await,
+            b"published"
+        );
+        // The peer has also cached a missing terminal marker. The next pin
+        // must observe retirement without an attribute-timeout sleep.
+        writer.retire(key).unwrap();
+        assert!(reader.pin(key, &revision.provider_ref).is_err());
+        assert!(reader
+            .publish(&stage(b"published").await, key)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn empty_revisions_and_durable_fences_survive_root_reopen() {
         let temporary = private_root();
         let root = ManagedFileRoot::open(temporary.path()).unwrap();
@@ -989,7 +1032,7 @@ mod tests {
         // hash. SQL phase is authoritative, while no-replace still bars writes.
         let (parent, leaf) = reopened.parent("nested/empty", false).unwrap();
         let staging = reopened.stage_directory(&parent, "nested/empty").unwrap();
-        let mut late = StagedFile::empty_in_directory(staging).unwrap();
+        let late = StagedFile::empty_in_directory(staging).unwrap();
         assert!(
             matches!(late.install_named(&parent, &leaf, false), Err(CoreError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists)
         );
@@ -1046,27 +1089,11 @@ mod tests {
         dead.write_chunk(b"dead").await.unwrap();
         dead.finish(None).await.unwrap();
         let second = ManagedFileRoot::open(&peer_path(&temporary)).unwrap();
-        assert_eq!(
-            std::fs::read_dir(descriptor_path(&live_directory).unwrap())
-                .unwrap()
-                .count(),
-            1
-        );
+        assert_eq!(directory_entries(&live_directory).unwrap().count(), 1);
         second.retire("dead").unwrap();
         assert!(dead.install_named(&parent, "dead", false).is_err());
-        drop(dead);
-        assert_eq!(
-            std::fs::read_dir(descriptor_path(&dead_directory).unwrap())
-                .unwrap()
-                .count(),
-            1
-        );
-        assert_eq!(
-            std::fs::read_dir(descriptor_path(&live_directory).unwrap())
-                .unwrap()
-                .count(),
-            1
-        );
+        assert_eq!(directory_entries(&dead_directory).unwrap().count(), 1);
+        assert_eq!(directory_entries(&live_directory).unwrap().count(), 1);
         live.install_named(&parent, "live", false).unwrap();
         assert_eq!(second.inspect("live").await.unwrap().unwrap().size, 4);
     }
@@ -1090,21 +1117,20 @@ mod tests {
         // This also avoids modeling a live client's NFS silly-rename as a crash.
         drop(file);
         let second = ManagedFileRoot::open(&peer_path(&temporary)).unwrap();
-        let recovered = second
-            .verify(key, 5, &format!("{:x}", Sha256::digest(b"crash")))
-            .await
-            .unwrap()
-            .unwrap();
+        let checksum = format!("{:x}", Sha256::digest(b"crash"));
+        // Two recoverers must not hold one another's staging dentry open
+        // during unlink, or an NFS sillyrename can preserve the second link.
+        let (one, two) = tokio::join!(
+            first.verify(key, 5, &checksum),
+            second.verify(key, 5, &checksum)
+        );
+        let recovered = one.unwrap().unwrap();
+        assert_eq!(two.unwrap(), Some(recovered.clone()));
         assert_eq!(
             platform::link_count(&platform::open_regular(&parent, &leaf).unwrap()).unwrap(),
             1
         );
-        assert_eq!(
-            std::fs::read_dir(descriptor_path(&staging).unwrap())
-                .unwrap()
-                .count(),
-            0
-        );
+        assert_eq!(directory_entries(&staging).unwrap().count(), 0);
         assert_eq!(
             read(&second.pin(key, &recovered.provider_ref).unwrap(), 5).await,
             b"crash"

@@ -2689,23 +2689,36 @@ mod tests {
         let (root, manager, alice, _, _issuer) =
             delegated_fixture(Mode::Valid, Duration::from_secs(1)).await;
         std::fs::write(root.path().join("users/alice/expiry.bin"), b"expired").unwrap();
-        let link = manager
-            .create_download(&alice, "/artifacts/users/alice/expiry.bin", Some(1))
-            .await
-            .unwrap();
-        let epoch = link["expires_at_unix_seconds"].as_u64().unwrap();
-        let remaining = (std::time::UNIX_EPOCH + Duration::from_secs(epoch))
-            .duration_since(std::time::SystemTime::now())
-            .unwrap_or_default();
-        tokio::time::sleep(remaining + Duration::from_millis(25)).await;
-        assert_eq!(
-            manager
-                .download(&alice, &id(&link, "download_id"), None)
+        for expire_epoch in [false, true] {
+            let link = manager
+                .create_download(&alice, "/artifacts/users/alice/expiry.bin", Some(30))
                 .await
-                .unwrap_err(),
-            HostedError::NotFound
-        );
-        assert_eq!(manager.inner.budget.lock().unwrap().bytes, 0);
+                .unwrap();
+            let download_id = id(&link, "download_id");
+            // Issue a live grant, then expire each clock independently. A
+            // one-second TTL can expire during issuance at an epoch boundary.
+            {
+                let mut entries = manager.inner.entries.lock().unwrap();
+                let entry = Arc::get_mut(entries.get_mut(&download_id).unwrap()).unwrap();
+                assert!(entry.active());
+                if expire_epoch {
+                    entry.expires_epoch = 0;
+                } else {
+                    entry.expires = Instant::now();
+                }
+            }
+            assert_eq!(
+                manager
+                    .download(&alice, &download_id, None)
+                    .await
+                    .unwrap_err(),
+                HostedError::NotFound
+            );
+            let budget = manager.inner.budget.lock().unwrap();
+            assert_eq!(budget.bytes, 0);
+            assert_eq!(budget.count, 0);
+            assert!(budget.owners.is_empty());
+        }
     }
 
     #[tokio::test]

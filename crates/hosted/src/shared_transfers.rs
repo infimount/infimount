@@ -448,21 +448,13 @@ impl SharedTransfers {
             WorkspaceOperation::Write,
         )?;
         StoragePlane::check_content_type(&object, content_type)?;
-        tx.reserve(
-            operation_id,
-            ReservationRecord {
-                kind: ReservationKind::Upload,
-                owner: context.principal.owner_key(),
-                storage_id: object.storage.record.id.clone(),
-                path: object.relative.clone(),
-                size_bytes: size,
-                sha256: sha256.to_owned(),
-                expires_at,
-                phase: ReservationPhase::Reserved,
-            },
-            &self.storage.config().limits,
-        )
-        .await?;
+        let publication_head = mutation.validate_publication_metadata(
+            &object.storage.record.id,
+            &object.relative,
+            size,
+            sha256,
+            content_type,
+        )?;
         let data = TransferData {
             audit_identity: AuditIdentity::from_principal(context.principal),
             size,
@@ -485,6 +477,22 @@ impl SharedTransfers {
             kind: "upload".into(),
             data: encode(&data)?,
         };
+        publication_head.validate_completed_grant_metadata(&grant, false)?;
+        tx.reserve(
+            operation_id,
+            ReservationRecord {
+                kind: ReservationKind::Upload,
+                owner: context.principal.owner_key(),
+                storage_id: object.storage.record.id.clone(),
+                path: object.relative,
+                size_bytes: size,
+                sha256: sha256.to_owned(),
+                expires_at,
+                phase: ReservationPhase::Reserved,
+            },
+            &self.storage.config().limits,
+        )
+        .await?;
         tx.put_grant(operation_id, grant.clone()).await?;
         tx.commit().await?;
         Ok(workspace_upload_response(

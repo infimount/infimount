@@ -52,6 +52,33 @@ recommendation. The Linux NFS manual describes consistency risks when multiple
 independent caches operate on mutable files. Infimount's managed content uses
 immutable revisions and its own publication and retirement protocol.
 
+## Cache and open-file semantics
+
+The gate keeps ordinary NFS attribute and lookup caching enabled. The managed
+namespace refreshes pinned directory and inode metadata with Linux
+`statx(AT_EMPTY_PATH | AT_STATX_FORCE_SYNC)` before inspecting namespace entries
+or link counts. A directory refresh makes a peer's changes visible before a
+cached lookup is used. A regular-file refresh prevents an old link count from
+being mistaken for an unauthorized hard link. Linux and the mounted filesystem
+must implement this synchronized metadata operation. Failure is returned to the
+caller, without substituting stale cached metadata.
+
+Create-only publication validates and closes the finished staging descriptor
+before creating the destination link. This also prevents a concurrent verifier
+from removing a source dentry that the publisher still holds open. Recovery
+proves the exact second link with synchronized, no-follow metadata through its
+pinned private directory, without opening the staging entry. Otherwise Linux
+NFS may rename the still-open staging entry to `.nfs...` and defer its removal,
+leaving two links after the namespace operation appears to have completed.
+Private random stage names are never reused. The published descriptor remains
+pinned during recovery, and arbitrary external hard links remain rejected.
+OpenDAL still owns all file-content reads and writes.
+
+The core gate includes a peer that caches missing revision and terminal-marker
+lookups before another client publishes and retires the revision. Visibility
+is required on the next operation, with no cache-expiry sleeps, disabled caches,
+or retry loop used to hide stale metadata.
+
 The export's `no_root_squash` and `insecure` options simplify this isolated
 loopback fixture. They are not a deployment security recipe. Production storage
 must preserve the service identity and required namespace/durability semantics
@@ -78,5 +105,7 @@ and the script fails instead of deleting through the live mount.
 Primary references:
 
 - [Linux NFS mount and cache behavior](https://man7.org/linux/man-pages/man5/nfs.5.html)
+- [Synchronized descriptor metadata with statx](https://man7.org/linux/man-pages/man2/statx.2.html)
+- [Linux NFS unlink and deferred sillyrename behavior](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/nfs/dir.c)
 - [Linux export options](https://man7.org/linux/man-pages/man5/exports.5.html)
 - [Adding and removing an explicit runtime export](https://man7.org/linux/man-pages/man8/exportfs.8.html)

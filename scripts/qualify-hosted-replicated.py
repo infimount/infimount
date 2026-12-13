@@ -446,10 +446,20 @@ def expiry_and_retirement(cluster, report):
 def user_library(cluster, report):
     scope, file_id = cluster.library_scope(), str(uuid.uuid4())
     token = cluster.library_token
+    for name in ("x" * 40_000, "原" * 12_000, '"' * 20_000):
+        rejected_id, operation = str(uuid.uuid4()), str(uuid.uuid4())
+        cluster.upload(scope, rejected_id, b"must not be allocated", op=operation,
+                       display_name=name, token=token, replica="a",
+                       expected=413, error="limit_exceeded")
+        state = cluster.manifest()
+        assert operation not in state["grants"]
+        assert operation not in state["reservations"]
+        assert operation not in state["receipts"]
+        assert cluster.stat(scope, rejected_id, replica="b", token=token)["exists"] is False
     content = b"one original user upload is reusable from multiple agent sessions"
     arguments = {"path": file_id, "expected_revision": None, "operation_id": str(uuid.uuid4()),
                  "size_bytes": len(content), "sha256": WORKSPACE.digest(content),
-                 "content_type": "text/plain", "display_name": "Quarterly report.txt"}
+                 "content_type": "text/plain", "display_name": "report-" * 4_000 + '原始"file".txt'}
     grant = cluster.call(scope, "create_upload", replica="a", token=token, **arguments)
     cluster.put_workspace(grant, content, replica="b", token=token)
     receipt = cluster.complete_workspace(scope, grant, replica="a", token=token)

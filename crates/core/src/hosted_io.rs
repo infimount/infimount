@@ -714,17 +714,43 @@ impl StagedFile {
     /// link is followed by removal of its private staging name. Managed-file
     /// recovery can finish that removal after a crash between the operations.
     /// An ambiguous fsync result never causes deletion of the destination.
-    pub(crate) fn install_named(&mut self, parent: &File, leaf: &str, replace: bool) -> Result<()> {
+    pub(crate) fn install_named(mut self, parent: &File, leaf: &str, replace: bool) -> Result<()> {
         if !self.finished {
             return Err(CoreError::Config("staging file is not complete".into()));
         }
         let name = self.name.as_deref().ok_or_else(invalid_path)?;
         // Includes zero-byte stages, which never open an OpenDAL writer.
         self.file.sync_all()?;
-        platform::install(&self.directory, name, &self.file, parent, leaf, replace)?;
+        let directory = self.directory.try_clone()?;
+        let name = name.to_owned();
+        // Keep resources and any temporary directory until the namespace
+        // operation settles, even after closing the staging inode below.
+        let _retention = self.retention.clone();
+        let _temporary = self._temporary.take();
+        platform::validate_staging_file(&directory, &name, &self.file)?;
         self.name = None;
+        // An NFS unlink of an open staging dentry is a .nfs sillyrename, which
+        // can retain the second link after the call returns. Close our source
+        // before the destination becomes visible, including to another
+        // verifier that could recover the link before this publisher unlinks.
+        // Private random stage names are never reused. Concurrent terminal
+        // cleanup can remove this name, but cannot replace its contents.
+        drop(self);
+        let installed = platform::install_closed_stage(&directory, &name, parent, leaf, replace);
+        let cleanup = if !replace || installed.is_err() {
+            match platform::unlink(&directory, &name) {
+                Ok(()) => Ok(()),
+                // A concurrent verifier can finish this exact stage removal.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(())
+        };
+        installed?;
+        cleanup?;
         parent.sync_all()?;
-        self.directory.sync_all()?;
+        directory.sync_all()?;
         Ok(())
     }
 
@@ -977,7 +1003,7 @@ fn descriptor_operator(file: &File) -> Result<(Operator, String)> {
 #[cfg(target_os = "linux")]
 pub(crate) mod platform {
     use super::*;
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::MetadataExt;
 
@@ -997,6 +1023,33 @@ pub(crate) mod platform {
     }
     pub fn descriptor(file: &File) -> io::Result<i32> {
         Ok(file.as_raw_fd())
+    }
+    /// Namespace decisions cannot use an NFS client's cached link counts or
+    /// directory change attributes. Refresh the pinned inode, without looking
+    /// up any caller-provided path. Refreshing a directory also invalidates its
+    /// stale LOOKUP results when another client changed that directory.
+    fn synchronized_stat(file: &File, path: &CStr, flags: libc::c_int) -> io::Result<libc::statx> {
+        let mut metadata = std::mem::MaybeUninit::<libc::statx>::uninit();
+        // SAFETY: the fd stays alive, the path is NUL-terminated and
+        // statx writes only to the correctly sized, writable output structure.
+        let result = unsafe {
+            libc::statx(
+                file.as_raw_fd(),
+                path.as_ptr(),
+                flags | libc::AT_STATX_FORCE_SYNC,
+                libc::STATX_BASIC_STATS,
+                metadata.as_mut_ptr(),
+            )
+        };
+        if result == 0 {
+            // SAFETY: a successful statx initialized the entire output.
+            Ok(unsafe { metadata.assume_init() })
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    pub fn refresh_metadata(file: &File) -> io::Result<()> {
+        synchronized_stat(file, c"", libc::AT_EMPTY_PATH).map(|_| ())
     }
     pub fn open_root(path: &Path) -> io::Result<File> {
         if !path.is_absolute() {
@@ -1025,6 +1078,7 @@ pub(crate) mod platform {
         Ok(current)
     }
     pub fn open_directory(parent: &File, segment: &str, create: bool) -> io::Result<File> {
+        refresh_metadata(parent)?;
         let segment = name(segment)?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: descriptor and CString live throughout the syscall.
@@ -1042,10 +1096,12 @@ pub(crate) mod platform {
         {
             return Err(io::Error::last_os_error());
         }
+        refresh_metadata(parent)?;
         // SAFETY: reopening with O_NOFOLLOW rejects a concurrent symlink swap.
         opened(unsafe { libc::openat(parent.as_raw_fd(), segment.as_ptr(), flags) })
     }
     pub fn require_private_directory(file: &File) -> io::Result<()> {
+        refresh_metadata(file)?;
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no parameters or ownership effects.
         if !metadata.is_dir()
@@ -1064,6 +1120,7 @@ pub(crate) mod platform {
         segment: &str,
         managed_link: bool,
     ) -> io::Result<(File, bool)> {
+        refresh_metadata(parent)?;
         let segment = name(segment)?;
         // O_PATH does not open FIFOs or devices for I/O. Inspect the pinned
         // inode before obtaining a readable descriptor through procfs.
@@ -1075,6 +1132,7 @@ pub(crate) mod platform {
                 libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         })?;
+        refresh_metadata(&pinned)?;
         let metadata = pinned.metadata()?;
         let is_dir = metadata.is_dir();
         if !is_dir
@@ -1107,18 +1165,29 @@ pub(crate) mod platform {
         }
         Ok(file)
     }
-    pub fn same_inode(first: &File, second: &File) -> io::Result<bool> {
-        let first = first.metadata()?;
-        let second = second.metadata()?;
-        Ok(first.is_file()
-            && second.is_file()
-            && first.dev() == second.dev()
-            && first.ino() == second.ino())
+    /// Prove the exact second link without opening its staging dentry. An
+    /// open proof handle could make another verifier's unlink a sillyrename.
+    pub fn stage_link_matches(parent: &File, value: &str, file: &File) -> io::Result<bool> {
+        refresh_metadata(parent)?;
+        let value = name(value)?;
+        let candidate = synchronized_stat(parent, &value, libc::AT_SYMLINK_NOFOLLOW)?;
+        let pinned = synchronized_stat(file, c"", libc::AT_EMPTY_PATH)?;
+        Ok(
+            u32::from(candidate.stx_mode) & libc::S_IFMT == libc::S_IFREG
+                && u32::from(pinned.stx_mode) & libc::S_IFMT == libc::S_IFREG
+                && candidate.stx_nlink == 2
+                && pinned.stx_nlink == 2
+                && candidate.stx_dev_major == pinned.stx_dev_major
+                && candidate.stx_dev_minor == pinned.stx_dev_minor
+                && candidate.stx_ino == pinned.stx_ino,
+        )
     }
     pub fn link_count(file: &File) -> io::Result<u64> {
+        refresh_metadata(file)?;
         Ok(file.metadata()?.nlink())
     }
     pub fn identity(file: &File) -> io::Result<FileIdentity> {
+        refresh_metadata(file)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(invalid_path());
@@ -1203,14 +1272,23 @@ pub(crate) mod platform {
         parent: &File,
         leaf: &str,
     ) -> io::Result<()> {
-        let value = name(value)?;
-        let leaf = name(leaf)?;
-        // The staging directory is private and only this process writes its
-        // random names. Still check the name resolves to our exact held inode.
-        let (named, directory) = open_entry(stage, value.to_str().map_err(|_| invalid_path())?)?;
+        validate_staging_file(stage, value, file)?;
+        link_entry(stage, value, parent, leaf)
+    }
+
+    pub fn validate_staging_file(stage: &File, value: &str, file: &File) -> io::Result<()> {
+        // The private random name is never reused. Terminal cleanup may
+        // remove it after validation, causing installation to fail safely.
+        let (named, directory) = open_entry(stage, value)?;
         if directory || identity(&named)? != identity(file)? {
             return Err(invalid_path());
         }
+        Ok(())
+    }
+
+    fn link_entry(stage: &File, value: &str, parent: &File, leaf: &str) -> io::Result<()> {
+        let value = name(value)?;
+        let leaf = name(leaf)?;
         // SAFETY: two pinned directories, valid names. flags=0 never follows
         // source symlinks, and linkat never replaces a destination entry.
         if unsafe {
@@ -1230,10 +1308,11 @@ pub(crate) mod platform {
 
     /// Only namespace operations bypass OpenDAL: its ordinary FS rename does
     /// not combine descriptor confinement with atomic no-replace semantics.
-    pub fn install(
+    /// The caller validated and closed the completed source before making the
+    /// destination visible. No actor is permitted to reuse a private stage name.
+    pub fn install_closed_stage(
         stage: &File,
         value: &str,
-        file: &File,
         parent: &File,
         leaf: &str,
         replace: bool,
@@ -1241,23 +1320,13 @@ pub(crate) mod platform {
         if !replace {
             // NFS does not implement RENAME_NOREPLACE. linkat supplies the same
             // atomic create-only destination decision without a lock lease.
-            publish(stage, value, file, parent, leaf)?;
-            return match unlink(stage, value) {
-                Ok(()) => Ok(()),
-                // A concurrent verifier may already have recovered this exact
-                // link, or a terminal-key reconciler may have fenced it.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            };
-        }
-        let (named, directory) = open_entry(stage, value)?;
-        if directory || identity(&named)? != identity(file)? {
-            return Err(invalid_path());
+            return link_entry(stage, value, parent, leaf);
         }
         let value = name(value)?;
         let leaf = name(leaf)?;
         // SAFETY: both directories are pinned and the single-component names
-        // remain valid. The source has just been checked against its held fd.
+        // remain valid. The private source name was validated before its
+        // completed descriptor was closed and is never reused.
         let result = unsafe {
             libc::renameat(
                 stage.as_raw_fd(),
@@ -1286,6 +1355,9 @@ pub(crate) mod platform {
     pub fn descriptor(_: &File) -> io::Result<i32> {
         unsupported()
     }
+    pub fn refresh_metadata(_: &File) -> io::Result<()> {
+        unsupported()
+    }
     pub fn open_root(_: &Path) -> io::Result<File> {
         unsupported()
     }
@@ -1304,7 +1376,7 @@ pub(crate) mod platform {
     pub fn open_managed_regular(_: &File, _: &str) -> io::Result<File> {
         unsupported()
     }
-    pub fn same_inode(_: &File, _: &File) -> io::Result<bool> {
+    pub fn stage_link_matches(_: &File, _: &str, _: &File) -> io::Result<bool> {
         unsupported()
     }
     pub fn link_count(_: &File) -> io::Result<u64> {
@@ -1325,7 +1397,10 @@ pub(crate) mod platform {
     pub fn publish(_: &File, _: &str, _: &File, _: &File, _: &str) -> io::Result<()> {
         unsupported()
     }
-    pub fn install(_: &File, _: &str, _: &File, _: &File, _: &str, _: bool) -> io::Result<()> {
+    pub fn validate_staging_file(_: &File, _: &str, _: &File) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn install_closed_stage(_: &File, _: &str, _: &File, _: &str, _: bool) -> io::Result<()> {
         unsupported()
     }
 }

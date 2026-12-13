@@ -3,7 +3,8 @@ use serde::{de::DeserializeOwned, Serialize};
 
 use super::{
     valid_canonical, valid_hash, validate_id, CommittedObject, CursorRecord, GrantRecord,
-    OutboxEvent, PublicationReceipt, ReservationRecord, MAX_EVENT_BYTES,
+    OutboxEvent, PublicationReceipt, ReservationRecord, MAX_EVENT_BYTES, MAX_GRANT_PAYLOAD_BYTES,
+    MAX_PROVIDER_REFERENCE_BYTES,
 };
 use crate::config::{canonical_prefix, valid_identity};
 use crate::error::{HostedError, Result};
@@ -14,6 +15,41 @@ pub(super) trait Record: Serialize + DeserializeOwned {
 
 fn integer(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(|_| HostedError::Limit)
+}
+
+// PostgreSQL jsonb adds separator spaces to the compact JSON representation.
+// Hosted metadata contains strings and integer fields. Use the stricter SQL
+// representation consistently for SQLite, PostgreSQL and snapshot migration.
+pub(super) fn jsonb_text_bytes(value: &serde_json::Value) -> Result<usize> {
+    fn separator_spaces(value: &serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::Object(entries) => {
+                entries.len()
+                    + entries.len().saturating_sub(1)
+                    + entries.values().map(separator_spaces).sum::<usize>()
+            }
+            serde_json::Value::Array(entries) => {
+                entries.len().saturating_sub(1)
+                    + entries.iter().map(separator_spaces).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+    serde_json::to_vec(value)
+        .map_err(|_| HostedError::Internal)?
+        .len()
+        .checked_add(separator_spaces(value))
+        .ok_or(HostedError::Limit)
+}
+
+impl GrantRecord {
+    pub(super) fn validate_payload(&self) -> Result<()> {
+        let value = serde_json::to_value(self).map_err(|_| HostedError::Internal)?;
+        if jsonb_text_bytes(&value)? > MAX_GRANT_PAYLOAD_BYTES {
+            return Err(HostedError::Unavailable);
+        }
+        Ok(())
+    }
 }
 
 impl Record for GrantRecord {
@@ -29,12 +65,11 @@ impl Record for GrantRecord {
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
             })
-            || serde_json::to_vec(&self.data).map_or(true, |bytes| bytes.len() > 64 * 1024)
         {
             return Err(HostedError::Unavailable);
         }
         integer(self.expires_at)?;
-        Ok(())
+        self.validate_payload()
     }
 }
 
@@ -54,8 +89,14 @@ impl Record for CommittedObject {
             || !valid_identity(&self.storage_id)
             || !canonical_prefix(&self.path)
             || !valid_hash(&self.sha256)
-            || self.version.as_ref().is_some_and(|v| v.len() > 2048)
-            || self.etag.as_ref().is_some_and(|v| v.len() > 2048)
+            || self
+                .version
+                .as_ref()
+                .is_some_and(|v| v.len() > MAX_PROVIDER_REFERENCE_BYTES)
+            || self
+                .etag
+                .as_ref()
+                .is_some_and(|v| v.len() > MAX_PROVIDER_REFERENCE_BYTES)
         {
             return Err(HostedError::Unavailable);
         }

@@ -69,6 +69,12 @@ never a storage key or authorization boundary. Updating an original means a new
 upload and a new ID. The API rejects replacement and also rejects reusing a
 deleted ID. This prevents a saved attachment from silently changing meaning.
 
+The API checks that upload metadata and its eventual completion receipt fit the
+existing database record capacities before allocating an upload or accepting
+file bytes. Metadata that cannot be stored returns HTTP 413. The check measures
+the encoded record, including Unicode and JSON escaping, rather than imposing
+a separate filename-length cap. Long names that fit can still commit and replay.
+
 Applications may allocate `file_id` and `operation_id` before sending bytes.
 For an ambiguous network failure, reuse both IDs with exactly the same name,
 bytes and content type. The SDK attaches both IDs to `WorkspaceError` if it

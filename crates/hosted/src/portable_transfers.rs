@@ -21,7 +21,7 @@ use crate::error::{HostedError, Result};
 use crate::state::{
     object_key, CommittedObject, GrantRecord, PublicationReceipt, ReservationKind,
     ReservationPhase, ReservationRecord, SharedState, StateStore, StoreTransaction,
-    WorkspaceMutation,
+    WorkspaceMutation, MAX_PROVIDER_REFERENCE_BYTES,
 };
 use crate::storage::{map_core, validate_content_type, ObjectIdentity, StoragePlane};
 use crate::workspace_auth::{validate_revision, WorkspaceOperation, WorkspaceScope};
@@ -339,21 +339,13 @@ impl PortableTransfers {
             WorkspaceOperation::Write,
         )?;
         StoragePlane::check_content_type(&object, content_type)?;
-        tx.reserve(
-            operation_id,
-            ReservationRecord {
-                kind: ReservationKind::Upload,
-                owner: context.principal.owner_key(),
-                storage_id: object.storage.record.id.clone(),
-                path: object.relative,
-                size_bytes: size,
-                sha256: sha256.to_owned(),
-                expires_at,
-                phase: ReservationPhase::Reserved,
-            },
-            &self.storage.config().limits,
-        )
-        .await?;
+        let publication_head = mutation.validate_publication_metadata(
+            &object.storage.record.id,
+            &object.relative,
+            size,
+            sha256,
+            content_type,
+        )?;
         let data = TransferData {
             protocol: PROTOCOL.to_owned(),
             audit_identity: AuditIdentity::from_principal(context.principal),
@@ -376,6 +368,22 @@ impl PortableTransfers {
             kind: "upload".into(),
             data: encode(&data)?,
         };
+        publication_head.validate_completed_grant_metadata(&grant, true)?;
+        tx.reserve(
+            operation_id,
+            ReservationRecord {
+                kind: ReservationKind::Upload,
+                owner: context.principal.owner_key(),
+                storage_id: object.storage.record.id.clone(),
+                path: object.relative,
+                size_bytes: size,
+                sha256: sha256.to_owned(),
+                expires_at,
+                phase: ReservationPhase::Reserved,
+            },
+            &self.storage.config().limits,
+        )
+        .await?;
         tx.put_grant(operation_id, grant.clone()).await?;
         tx.commit().await?;
         Ok(upload_response(
@@ -836,10 +844,13 @@ fn require_writable_generation(current: &TransferData, attempted: &TransferData)
 
 fn require_durable_identity(identity: &ObjectIdentity, size: u64) -> Result<()> {
     if identity.size != size
+        || identity.version.as_deref().is_none_or(|value| {
+            value.is_empty() || value == "null" || value.len() > MAX_PROVIDER_REFERENCE_BYTES
+        })
         || identity
-            .version
-            .as_deref()
-            .is_none_or(|value| value.is_empty() || value == "null")
+            .etag
+            .as_ref()
+            .is_some_and(|value| value.len() > MAX_PROVIDER_REFERENCE_BYTES)
     {
         return Err(HostedError::Unavailable);
     }
@@ -1010,5 +1021,17 @@ mod tests {
         }))
         .unwrap();
         assert!(require_durable_identity(&identity, 0).is_ok());
+        for field in ["version", "etag"] {
+            let mut value = json!({"size":0,"version":"durable-reference","etag":null});
+            value[field] = json!("x".repeat(MAX_PROVIDER_REFERENCE_BYTES));
+            let identity: ObjectIdentity = serde_json::from_value(value.clone()).unwrap();
+            assert!(require_durable_identity(&identity, 0).is_ok());
+            value[field] = json!("x".repeat(MAX_PROVIDER_REFERENCE_BYTES + 1));
+            let identity: ObjectIdentity = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                require_durable_identity(&identity, 0),
+                Err(HostedError::Unavailable)
+            );
+        }
     }
 }

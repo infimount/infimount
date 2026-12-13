@@ -90,7 +90,12 @@ class Cluster(SQLITE.Cluster):
             }],
         }
         self.config["grants"] = self.config["grants"][:1] if broad_artifacts else []
-        self.config["limits"].update(max_grants=64, max_grants_per_principal=32)
+        # Let metadata admission reach the actual persisted-row constraints.
+        # The inherited 4 KiB transport fixture would reject even valid long
+        # names before the workspace handler could inspect them.
+        self.config["limits"].update(
+            max_grants=64, max_grants_per_principal=32, json_bytes=128 * 1024,
+        )
         # These short durations drive retention tests. They are fixture policy,
         # not a claimed production throughput or capacity limit.
         self.legacy_state["quotas"] = []
@@ -537,6 +542,48 @@ def restart_and_pending_upload(cluster, report):
     record(report, "process death preserves current heads, completed replay and fully staged pending workspace uploads")
 
 
+def user_library_metadata(cluster, report):
+    """Admission must fit persisted metadata before allocating an upload."""
+    owner = cluster.library_scope("library-metadata")
+    token = cluster.library_token
+    provider_before = {
+        (item["Key"], item["VersionId"])
+        for item in cluster.client.list_object_versions(
+            Bucket=cluster.bucket, Prefix=cluster.private_prefix
+        ).get("Versions", [])
+    }
+    for display_name in ("x" * 40_000, "原" * 12_000, '"' * 20_000):
+        file_id, upload_id = operation_id(), operation_id()
+        cluster.upload(owner, file_id, b"must not be allocated", op=upload_id,
+                       display_name=display_name, token=token,
+                       expected=413, error="limit_exceeded")
+        state = cluster.manifest()
+        assert upload_id not in state["grants"], "uncommittable metadata allocated a grant"
+        assert upload_id not in state["reservations"], "uncommittable metadata reserved quota"
+        assert upload_id not in state["receipts"], "uncommittable metadata created a receipt"
+        Cluster.validate_absent(cluster.stat(owner, file_id, token=token), file_id)
+    provider_after = {
+        (item["Key"], item["VersionId"])
+        for item in cluster.client.list_object_versions(
+            Bucket=cluster.bucket, Prefix=cluster.private_prefix
+        ).get("Versions", [])
+    }
+    assert not provider_after - provider_before, "rejected metadata wrote provider objects"
+
+    # The bound belongs to the SQL representation, not a conventional 255-byte
+    # filename rule. Long Unicode and quoted display metadata remains usable.
+    display_name = "report-" * 4_000 + '原始"file".txt'
+    file_id, content = operation_id(), b"long name remains readable"
+    grant, _ = cluster.upload(owner, file_id, content, display_name=display_name, token=token)
+    cluster.put_workspace(grant, content, token=token)
+    original = cluster.complete_workspace(owner, grant, token=token)
+    assert original["display_name"] == display_name
+    assert_stat_matches(cluster.stat(owner, file_id, token=token), original)
+    assert cluster.read_workspace(owner, file_id, original["revision"], token=token) == content
+    assert cluster.complete_workspace(owner, grant, token=token) == original
+    record(report, "metadata that cannot fit SQL rows is rejected before grants or provider writes, while long display names commit and replay")
+
+
 def user_library(cluster, report):
     """Exercise the production library API, storage and SQL through HTTPS."""
     owner = cluster.library_scope("library-user")
@@ -833,6 +880,7 @@ def run_backend(args, report, *, admin_url=None):
             operation_replay_and_tombstones(cluster, results)
             hierarchy_conflicts(cluster, results)
             restart_and_pending_upload(cluster, results)
+            user_library_metadata(cluster, results)
             user_library(cluster, results)
             adapter = adapter_integration(cluster, args, results)
             assert_redacted(cluster)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict, replace
+import importlib.util
 import json
 import pickle
 import unittest
@@ -206,6 +207,10 @@ class UserLibraryTests(unittest.TestCase):
         self.assertEqual(receipt, async_receipt)
 
 
+@unittest.skipUnless(
+    importlib.util.find_spec("deepagents") is not None,
+    "install the pinned deepagents extra for protocol qualification",
+)
 class SelectedInputsDeepAgentsTests(unittest.TestCase):
     """Exercise the actual pinned BackendProtocol and CompositeBackend."""
 
