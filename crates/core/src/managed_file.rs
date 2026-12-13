@@ -957,16 +957,25 @@ mod tests {
 
     #[tokio::test]
     async fn same_payload_race_returns_one_portable_reference() {
-        let temporary = private_root();
-        let first = ManagedFileRoot::open(temporary.path()).unwrap();
-        let second = ManagedFileRoot::open(&peer_path(&temporary)).unwrap();
-        let one = stage(b"same contents").await;
-        let two = stage(b"same contents").await;
-        let (one, two) = tokio::join!(
-            first.publish(&one, "revision"),
-            second.publish(&two, "revision")
-        );
-        assert_eq!(one.unwrap(), two.unwrap());
+        // Repeated fresh namespaces exercise independent-client publication,
+        // including creation of the shared staging directories and recovery
+        // while the other publisher is still completing its namespace work.
+        for attempt in 0..64 {
+            let temporary = private_root();
+            let first = ManagedFileRoot::open(temporary.path()).unwrap();
+            let second = ManagedFileRoot::open(&peer_path(&temporary)).unwrap();
+            let one = stage(b"same contents").await;
+            let two = stage(b"same contents").await;
+            let (one, two) = tokio::join!(
+                first.publish(&one, "revision"),
+                second.publish(&two, "revision")
+            );
+            assert!(
+                one.is_ok() && two.is_ok(),
+                "same-payload race {attempt}: first={one:?}, second={two:?}"
+            );
+            assert_eq!(one.unwrap(), two.unwrap());
+        }
     }
 
     #[tokio::test]

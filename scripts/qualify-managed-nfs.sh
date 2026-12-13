@@ -46,7 +46,7 @@ if [[ $(uname -s) != Linux ]]; then
   echo "Managed NFS qualification requires a Linux VM." >&2
   exit 1
 fi
-for command in exportfs mount mount.nfs umount mountpoint findmnt systemctl cargo "$NFS_TEST_PYTHON"; do
+for command in exportfs mount mount.nfs umount mountpoint findmnt systemctl cargo strace "$NFS_TEST_PYTHON"; do
   if ! command -v "$command" >/dev/null 2>&1; then
     echo "Missing qualification dependency: $command" >&2
     exit 1
@@ -133,6 +133,12 @@ PY
 cd -- "$NFS_REPO_ROOT"
 export INFIMOUNT_TEST_MANAGED_FILE_ROOT="$NFS_TEST_PRIMARY"
 export INFIMOUNT_TEST_MANAGED_FILE_PEER="$NFS_TEST_PEER"
+if ! strace -f -qq -o "$NFS_TEST_FIXTURE/namespace.trace" \
+  -e trace=openat,statx,linkat,unlinkat,renameat,fsync,close,mkdirat \
+  cargo test -p infimount_core managed_file::tests::same_payload_race_returns_one_portable_reference --locked; then
+  tail -n 350 "$NFS_TEST_FIXTURE/namespace.trace" >&2
+  exit 1
+fi
 cargo test -p infimount_core managed_file::tests --locked
 "$NFS_TEST_PYTHON" scripts/qualify-hosted-replicated.py \
   --backend file --content-root "$NFS_TEST_PRIMARY" \

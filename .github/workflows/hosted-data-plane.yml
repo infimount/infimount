@@ -136,7 +136,7 @@ jobs:
         with:
           key: hosted-data-plane-msrv
       - name: Install build dependencies
-        run: bash scripts/ci-apt-install.sh pkg-config libssl-dev openjdk-21-jre-headless postgresql-client nfs-kernel-server nfs-common
+        run: bash scripts/ci-apt-install.sh pkg-config libssl-dev openjdk-21-jre-headless postgresql-client nfs-kernel-server nfs-common strace
       - name: Check formatting
         run: |
           cargo +1.94.0 fmt --all
