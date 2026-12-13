@@ -2039,9 +2039,8 @@ mod presign_tests {
                 ));
             }
             let last = (page + 1) * 256 - 1;
-            let next_marker = format!(
-                ".infimount-hosted-staging/00000000000000000000/operator-note-{last:05}"
-            );
+            let next_marker =
+                format!(".infimount-hosted-staging/00000000000000000000/operator-note-{last:05}");
             let page_listing = format!(
                 r#"<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
 <Name>staging-fixture</Name><IsTruncated>true</IsTruncated>
@@ -2065,12 +2064,11 @@ mod presign_tests {
                 match method {
                     Method::GET => {
                         observed_pages.fetch_add(1, Ordering::SeqCst);
-                        let marker = url::form_urlencoded::parse(
-                            uri.query().unwrap_or_default().as_bytes(),
-                        )
-                        .find(|(key, _)| key == "key-marker")
-                        .map(|(_, value)| value.into_owned())
-                        .unwrap_or_default();
+                        let marker =
+                            url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                                .find(|(key, _)| key == "key-marker")
+                                .map(|(_, value)| value.into_owned())
+                                .unwrap_or_default();
                         match listings.get(&marker) {
                             Some(listing) => (StatusCode::OK, listing.clone()),
                             None => (StatusCode::BAD_REQUEST, String::new()),
