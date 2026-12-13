@@ -1,6 +1,5 @@
 use rmcp::model::{
-    GetPromptRequestParams, GetPromptResult, Prompt, PromptArgument, PromptMessage,
-    PromptMessageRole,
+    GetPromptRequestParams, GetPromptResult, Prompt, PromptArgument, PromptMessage, Role,
 };
 
 pub const BROWSE_STORAGE_PROMPT: &str = "browse_storage";
@@ -49,7 +48,7 @@ pub fn get_prompt(request: GetPromptRequestParams) -> Result<GetPromptResult, St
             };
 
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(
-                PromptMessageRole::User,
+                Role::User,
                 format!("{first_step}\n{second_step}"),
             )])
             .with_description(
@@ -61,7 +60,7 @@ pub fn get_prompt(request: GetPromptRequestParams) -> Result<GetPromptResult, St
                 .ok_or_else(|| "prompt 'summarize_file' requires a 'path' argument".to_string())?;
 
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(
-                PromptMessageRole::User,
+                Role::User,
                 format!(
                     "Call read_file with {{\"path\":\"{path}\"}} and summarize the returned content. If the file is binary or truncated, say so explicitly."
                 ),
@@ -110,14 +109,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(prompt.messages.len(), 1);
-        let PromptMessage {
-            content: rmcp::model::PromptMessageContent::Text { text },
-            ..
-        } = &prompt.messages[0]
-        else {
+        let rmcp::model::ContentBlock::Text(content) = &prompt.messages[0].content else {
             panic!("expected text prompt");
         };
-        assert!(text.contains("\"path\":\"/\""));
-        assert!(text.contains("/Local"));
+        assert!(content.text.contains("\"path\":\"/\""));
+        assert!(content.text.contains("/Local"));
     }
 }

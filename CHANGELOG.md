@@ -23,15 +23,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added scoped mutable agent workspaces with revision preconditions and tombstones, plus immutable user-upload libraries whose selected originals can be reused explicitly by multiple agents (#277, #279).
 - Added an explicit PostgreSQL replication profile with shared versioned S3 or managed Linux file content. Acknowledged uploads survive loss of the receiving pod and its scratch disk, and any replica can complete them (#279).
 - Added Python workspace and library clients, a pinned DeepAgents file backend, read-only selected-input routing and explicit sandbox materialize/commit synchronization. Login, agent membership and graph checkpoints remain application responsibilities.
+- Added scoped LangGraph tools and an optional FastMCP workspace facade sharing five workspace operations and two optional selected-input operations, with explicit revision preconditions and paged reads.
 
 ### Changed
+
+- Upgrade rmcp to 3.13.0 for native MCP 2026-07-28 and legacy protocol support. Qualify current FastMCP 4.2.9 and maintained FastMCP 3.4.15 in separate environments. Remove the obsolete RUSTSEC-2026-0462 exception.
+- Focus the next application integration on LangGraph and iQ Studio, keeping login, agent permission, checkpoints and sandbox execution in the consuming application.
 
 - Removed arbitrary configuration-count, directory-scan and staging-sweep ceilings. Indexed publication history is uncapped unless the operator chooses capacity policy. Operational request, concurrency and storage budgets remain explicit (#278).
 - Keep standalone artifact/SQLite profiles single replica. Multiple workspace replicas require explicit replication configuration and a qualified shared content backend, rather than only changing the metadata database.
 
 ### Fixed
 
-- Preserve the legacy stdio handshake when current MCP clients first probe `server/discover`. Qualify actual MCP Python and OpenAI Agents SDK clients against the sidecar and hosted TLS service.
+- Replace the legacy discovery-fallback shim with native modern discovery and direct first requests. Preserve legacy wire shapes and validate modern HTTP routing headers before dispatch. Qualify actual MCP Python and OpenAI Agents SDK clients against the sidecar and hosted TLS service.
 - Repair Pi, Claude Desktop and OpenCode example launch arguments, and qualify the Pi starter against the packaged sidecar.
 - Make the canonical dependency audit a required release publication dependency, including automated tag entry points.
 - Diagnose the Linux NFS failed-mkdir negative-cache regression with repeated cross-mount races and syscall evidence. Qualify managed files on an unaffected client and document the required upstream fix for affected kernels.

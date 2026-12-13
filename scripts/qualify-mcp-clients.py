@@ -12,14 +12,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import hashlib
 from importlib.metadata import version
-import importlib.util
 import json
 from pathlib import Path
-import subprocess
 import tempfile
-from types import SimpleNamespace
 
 import httpx2
 from agents import Agent, RunContextWrapper
@@ -30,52 +26,14 @@ from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 from mcp.shared.exceptions import MCPError
 
+from mcp_client_fixtures import (
+    CONTENT, TOKEN, TOOLS, binary_evidence, fixture, hosted_fixture, http_sidecar, launch,
+)
+
 
 QUALIFIED = {"mcp": "2.3.0", "openai-agents": "0.27.0"}
-TOOLS = {"list_dir", "stat_path", "read_file"}
-CONTENT = "Infimount current-client qualification"
-TOKEN = "synthetic-local-mcp-qualification"
-
-
-def fixture(directory: Path) -> None:
-    config = directory / ".infimount"
-    config.mkdir()
-    (config / "mcp_settings.json").write_text(json.dumps({
-        "schemaVersion": 2,
-        "enabled": True,
-        "transport": "stdio",
-        "bindAddress": "127.0.0.1",
-        "port": 7331,
-        "enabledTools": sorted(TOOLS),
-        "securityBaselineVersion": 2,
-    }))
-    storage = directory / "storage"
-    (storage / "blocked").mkdir(parents=True)
-    (storage / "hello.txt").write_text(CONTENT)
-    (storage / "blocked/secret.txt").write_text("not agent-visible")
-    (config / "storages.json").write_text(json.dumps([{
-        "id": "11111111-1111-4111-8111-111111111111",
-        "name": "Qualification",
-        "backend": "local",
-        "config": {"root": str(storage)},
-        "enabled": True,
-        "mcp_exposed": True,
-        "read_only": True,
-        "mcp_policy": {
-            "version": 2, "default_access": "read_only", "denied_paths": ["blocked"],
-        },
-        "created_at": "2026-12-13T00:00:00Z",
-        "updated_at": "2026-12-13T00:00:00Z",
-    }]))
-
-
-def launch(binary: Path, *arguments: str) -> list[str]:
-    # Missing HOME makes the sidecar use the fixture's private working directory.
-    # Do not read or replace the invoking user's storage registry or token.
-    return [
-        "/usr/bin/env", "-u", "HOME", "-u", "INFIMOUNT_AUTH_TOKEN", "RUST_LOG=error",
-        str(binary), *arguments,
-    ]
+MODERN_PROTOCOL = "2026-07-28"
+LEGACY_PROTOCOL = "2025-11-25"
 
 
 async def exercise(client, *, agent_sdk: bool = False) -> list[str]:
@@ -115,36 +73,29 @@ async def qualify(binary: Path, results: list[dict]) -> None:
         fixture(directory)
         command, *arguments = launch(binary, "serve", "--transport", "stdio")
         params = {"command": command, "args": arguments, "cwd": str(directory)}
-        for mode in ("legacy", "auto"):
+        for mode in ("legacy", "auto", MODERN_PROTOCOL):
             async with Client(
                 StdioServerParameters(**params), mode=mode, read_timeout_seconds=10,
             ) as client:
                 checks = await exercise(client)
+                expected = LEGACY_PROTOCOL if mode == "legacy" else MODERN_PROTOCOL
+                assert client.protocol_version == expected, "unexpected negotiated MCP revision"
+                name = "modern_only" if mode == MODERN_PROTOCOL else mode
                 results.append({
-                    "name": "mcp_stdio_" + mode, "status": "passed",
+                    "name": "mcp_stdio_" + name, "status": "passed",
                     "protocol": client.protocol_version, "checks": checks,
                 })
         async with MCPServerStdio(
             params=params, client_session_timeout_seconds=10,
         ) as client:
             checks = await exercise(client, agent_sdk=True)
-            results.append({"name": "openai_agents_stdio", "status": "passed", "checks": checks})
+            assert client.session.protocol_version == MODERN_PROTOCOL
+            results.append({
+                "name": "openai_agents_stdio", "status": "passed",
+                "protocol": client.session.protocol_version, "checks": checks,
+            })
 
-        command = launch(binary, "serve", "--transport", "http", "--port", "0")
-        command.insert(command.index(str(binary)), "INFIMOUNT_AUTH_TOKEN=" + TOKEN)
-        process = await asyncio.create_subprocess_exec(
-            *command, cwd=directory,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            while True:
-                line = await asyncio.wait_for(process.stderr.readline(), timeout=10)
-                if not line:
-                    raise AssertionError("HTTP sidecar exited before listening")
-                if b"listening at " in line:
-                    endpoint = line.decode().split("listening at ", 1)[1].strip()
-                    break
-
+        async with http_sidecar(binary, directory) as endpoint:
             def http_client(**kwargs):
                 # The endpoint is an isolated loopback fixture. Inheriting a
                 # developer's proxy would change the tested network boundary.
@@ -158,19 +109,12 @@ async def qualify(binary: Path, results: list[dict]) -> None:
                 client_session_timeout_seconds=10,
             ) as client:
                 checks = await exercise(client, agent_sdk=True)
+                assert client.session.protocol_version == MODERN_PROTOCOL
                 results.append({
                     "name": "openai_agents_streamable_http", "status": "passed",
-                    "checks": checks,
+                    "protocol": client.session.protocol_version, "checks": checks,
                 })
             assert not (directory / "storage/new.txt").exists(), "denied write changed storage"
-        finally:
-            if process.returncode is None:
-                process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except TimeoutError:
-                    process.kill()
-                    await process.wait()
 
 
 async def exercise_hosted(fixture, alice: str, bob: str) -> dict:
@@ -209,6 +153,7 @@ async def exercise_hosted(fixture, alice: str, bob: str) -> dict:
         agent = Agent(name="Infimount hosted qualification", mcp_servers=[client])
         converted = await agent.get_all_tools(RunContextWrapper(context=None))
         assert {tool.name for tool in converted} == expected, "hosted SDK conversion failed"
+        assert client.session.protocol_version == MODERN_PROTOCOL
         server_info = client.session.server_info
         evidence = {
             "server_version": server_info.version,
@@ -222,67 +167,11 @@ async def exercise_hosted(fixture, alice: str, bob: str) -> dict:
 
 
 def qualify_hosted(binary: Path, results: list[dict]) -> None:
-    # Reuse the production HTTPS/OAuth fixture. Its Moto dependency is loaded
-    # only for this optional hosted branch, never for the ordinary sidecar gate.
-    root = Path(__file__).resolve().parent.parent
-    spec = importlib.util.spec_from_file_location(
-        "hosted_process_fixture", root / "scripts/qualify-hosted-process.py",
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    with tempfile.TemporaryDirectory(prefix="infimount-hosted-clients-") as temporary:
-        directory = Path(temporary)
-        data = directory / "data"
-        data.mkdir()
-        for prefix, name, content in (
-            (module.ALICE, "hello.txt", CONTENT),
-            (module.BOB, "secret.txt", "other-principal-secret"),
-        ):
-            target = data / prefix.removeprefix("/Artifacts/")
-            target.mkdir(parents=True)
-            (target / name).write_text(content)
-        fixture = module.Fixture(directory)
-        service = None
-        try:
-            config = json.loads((root / "deploy/hosted/example-local.json").read_text())
-            config.update(
-                public_url=fixture.origin, listen=f"127.0.0.1:{fixture.backend_port}",
-                allow_non_loopback=False,
-            )
-            config["auth"].update(
-                issuer=fixture.origin + "/identity", audience=fixture.origin + "/mcp",
-                jwks_url=fixture.origin + "/jwks",
-            )
-            for grant in config["grants"]:
-                grant["issuer"] = fixture.origin + "/identity"
-            config["storages"][0]["record"]["config"]["root"] = str(data)
-            service = module.Service(
-                SimpleNamespace(binary=binary, image=None), fixture, config, data,
-            )
-            service.start()
-            evidence = asyncio.run(exercise_hosted(fixture, module.ALICE, module.BOB))
-            assert not fixture.errors, "hosted fixture reported a contract violation"
-            created = data / module.ALICE.removeprefix("/Artifacts/") / "new.txt"
-            assert created.read_text() == "first", "rejected overwrite changed stored bytes"
-            results.append({
-                "name": "openai_agents_hosted_tls_oauth", "status": "passed",
-                **evidence,
-            })
-        finally:
-            if service is not None:
-                service.stop()
-            fixture.close()
-
-
-def binary_evidence(binary: Path, *, version_command: bool = True) -> dict[str, str]:
-    with binary.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    evidence = {"sha256": digest}
-    if version_command:
-        evidence["version"] = subprocess.check_output(
-            [str(binary), "--version"], text=True, timeout=5,
-        ).strip()
-    return evidence
+    with hosted_fixture(binary) as (fixture, alice, bob):
+        evidence = asyncio.run(exercise_hosted(fixture, alice, bob))
+        results.append({
+            "name": "openai_agents_hosted_tls_oauth", "status": "passed", **evidence,
+        })
 
 
 def main() -> None:

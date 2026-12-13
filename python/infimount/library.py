@@ -16,7 +16,8 @@ import uuid
 
 from .workspace import (
     UserLibraryScope, WorkspaceClient, WorkspaceError, WorkspaceFile,
-    WorkspaceMetadata, WorkspaceScope, _display_name, _revision, normalize_path,
+    WorkspaceListPage, WorkspaceMetadata, WorkspaceReadPage, WorkspaceScope,
+    _display_name, _revision, normalize_path,
 )
 
 
@@ -272,6 +273,40 @@ class SelectedInputClient:
             metadata = self.stat(alias)
             if metadata.exists or include_deleted:
                 yield metadata
+
+    def list_page(self, prefix: str = "", *, after: str | None = None) -> WorkspaceListPage:
+        """Page only the trusted selection, never enumerate the user's library."""
+        root = normalize_path(prefix, allow_root=True)
+        if after is not None:
+            after = normalize_path(after)
+        entries = []
+        for alias in self.paths:
+            if after is not None and alias <= after:
+                continue
+            if root != "/" and alias != root and not alias.startswith(root + "/"):
+                continue
+            metadata = self.stat(alias)
+            if metadata.exists:
+                if len(entries) == self._library._client.page_size:
+                    return WorkspaceListPage(tuple(entries), entries[-1].path)
+                entries.append(metadata)
+        return WorkspaceListPage(tuple(entries), None)
+
+    def read_page(
+        self, path: str, *, offset: int = 0, revision: str | None = None,
+    ) -> WorkspaceReadPage:
+        """Read a byte range from the selection's fixed original revision."""
+        alias = normalize_path(path)
+        selected = self._files.get(alias)
+        if selected is None:
+            raise WorkspaceError("not_found")
+        if revision is not None and revision != selected.revision:
+            raise WorkspaceError("conflict")
+        result = self._library._client.read_page(
+            selected.file_id, offset=offset, revision=selected.revision,
+        )
+        _user_file(result.metadata)
+        return replace(result, metadata=replace(result.metadata, path=alias))
 
     def read(self, path: str, *, revision: str | None = None) -> WorkspaceFile:
         alias = normalize_path(path)

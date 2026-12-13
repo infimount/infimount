@@ -6,11 +6,12 @@ local SQLite. The full suite also uses disposable real PostgreSQL, including
 offline replacement with live workspace heads, tombstones and pending writes.
 This is one service process with concurrent callers and restart. It does not
 claim multi-replica operation, deployed iQ Studio integration or a real sandbox
-runtime. --require-adapter also requires the pinned DeepAgents package.
+runtime. --require-adapter requires pinned DeepAgents and LangGraph packages.
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import copy
@@ -768,6 +769,122 @@ class FilesystemSandbox:
         ]
 
 
+def langgraph_integration(cluster, args, report):
+    """Actual ToolNode graph plus production HTTPS, no model or Studio claim."""
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        installed = version("langgraph")
+    except PackageNotFoundError:
+        assert not args.require_adapter, "langgraph==1.3.3 is required by --require-adapter"
+        return "explicitly omitted because the optional package is not installed"
+    assert installed == "1.3.3", f"unexpected LangGraph version {installed}"
+    from infimount.langgraph import create_workspace_tools
+    from infimount.library import UserLibraryClient
+    from infimount.workspace import UserLibraryScope, WorkspaceClient, WorkspaceScope
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    owner = WorkspaceScope(**cluster.scope("graph-adapter"))
+    allowed = True
+
+    def authorized_token(scopes):
+        # Synthetic application authorization. A deployed Studio supplies its
+        # actual login and current membership decision here.
+        if not allowed:
+            raise PermissionError("fixture membership revoked")
+        return cluster.token_for(scope=scopes)
+
+    def token_provider():
+        return authorized_token(WORKSPACE_SCOPES)
+
+    def workspace(scope=owner):
+        return WorkspaceClient(
+            cluster.fixture.origin, scope, token_provider=token_provider,
+            ssl_context=cluster.fixture.context, read_chunk_bytes=257, page_size=2,
+        )
+
+    library = UserLibraryClient(
+        cluster.fixture.origin,
+        UserLibraryScope(owner.user_issuer, owner.tenant, owner.user_subject),
+        token_provider=lambda: authorized_token(LIBRARY_SCOPES),
+        ssl_context=cluster.fixture.context, read_chunk_bytes=257, page_size=2,
+    )
+    original = library.upload("graph-source.txt", b"selected source for the real graph")
+    selection = library.select_inputs(owner, {"/source.txt": original.file_id})
+    selected = library.inputs(selection, agent_scope=owner)
+    checkpointer = InMemorySaver()
+
+    def graph_for(client, inputs=None):
+        tools = create_workspace_tools(client, inputs=inputs)
+        assert "input_write" not in {tool.name for tool in tools}
+        for tool in tools:
+            properties = tool.args_schema.model_json_schema()["properties"]
+            assert {"scope", "token", "tenant", "agent_id", "user_subject"}.isdisjoint(properties)
+        builder = StateGraph(MessagesState)
+        builder.add_node("files", ToolNode(tools))
+        builder.add_edge(START, "files")
+        builder.add_edge("files", END)
+        return builder.compile(checkpointer=checkpointer)
+
+    async def call(graph, thread, name, arguments):
+        result = await graph.ainvoke({"messages": [AIMessage(content="", tool_calls=[{
+            "name": name, "args": arguments, "id": operation_id(), "type": "tool_call",
+        }])]}, {"configurable": {"thread_id": thread}})
+        message = next(item for item in reversed(result["messages"]) if isinstance(item, ToolMessage))
+        return json.loads(message.content)
+
+    first_client = workspace()
+    first_graph = graph_for(first_client, selected)
+
+    async def initial():
+        read = await call(first_graph, "graph-session-one", "input_read", {"path": "/source.txt"})
+        assert read["ok"] and read["content"] == "selected source for the real graph"
+        output = await call(first_graph, "graph-session-one", "workspace_write", {
+            "path": "/result.txt", "content": "durable graph output", "expected_revision": None,
+        })
+        assert output["ok"]
+        return output["metadata"]["revision"]
+
+    observed = asyncio.run(initial())
+    cluster.stop(kill=True)
+    cluster.start()
+    fresh_client = workspace()
+    fresh_graph = graph_for(fresh_client)
+
+    async def resumed():
+        result = await call(fresh_graph, "graph-session-two", "workspace_read", {"path": "/result.txt"})
+        assert result["ok"] and result["content"] == "durable graph output"
+        assert result["metadata"]["revision"] == observed
+        changed = await call(fresh_graph, "graph-session-two", "workspace_write", {
+            "path": "/result.txt", "content": "newer accepted output", "expected_revision": observed,
+        })
+        assert changed["ok"]
+        stale = await call(first_graph, "graph-session-one", "workspace_write", {
+            "path": "/result.txt", "content": "stale graph output", "expected_revision": observed,
+        })
+        assert not stale["ok"] and stale["error"] == "conflict"
+        assert first_client.read("/result.txt").content == b"newer accepted output"
+        foreign = graph_for(workspace(WorkspaceScope(**cluster.scope("foreign-graph-user"))))
+        hidden = await call(foreign, "foreign-graph-thread", "workspace_stat", {"path": "/result.txt"})
+        assert hidden["ok"] and hidden["metadata"]["exists"] is False
+        assert library.read_file(original.file_id, revision=original.revision).content == b"selected source for the real graph"
+
+    asyncio.run(resumed())
+    allowed = False
+    denied = asyncio.run(call(first_graph, "graph-session-one", "workspace_read", {"path": "/result.txt"}))
+    assert not denied["ok"] and denied["error"] == "unauthorized"
+    denied_input = asyncio.run(call(first_graph, "graph-session-one", "input_read", {"path": "/source.txt"}))
+    assert not denied_input["ok"] and denied_input["error"] == "unauthorized"
+    assert len(checkpointer.storage) == 3
+    checkpoint_bytes = repr(checkpointer.storage).encode()
+    assert PROCESS.S3_SECRET.encode() not in checkpoint_bytes
+    assert all(token.encode() not in checkpoint_bytes for token in cluster.fixture.tokens)
+    record(report, "actual LangGraph ToolNode reads selected input, writes via HTTPS, survives process replacement in a new thread, rejects stale writes and foreign owners, and honors revoked gateway authorization")
+    return {"version": installed, "transport": "real HTTPS", "model": "none", "checkpointer": "InMemorySaver fixture"}
+
+
 def adapter_integration(cluster, args, report):
     sys.path.insert(0, str(ROOT / "python"))
     from infimount.workspace import WorkspaceClient, WorkspaceScope, WorkspaceError
@@ -818,6 +935,7 @@ def adapter_integration(cluster, args, report):
             assert all(token.encode() not in content for token in cluster.fixture.tokens)
             assert PROCESS.S3_SECRET.encode() not in content
     record(report, "real scoped Python clients resume sessions and commit sandbox outputs with stale-base conflicts and no credentials in files")
+    graph = langgraph_integration(cluster, args, report)
 
     from importlib.metadata import PackageNotFoundError, version
     try:
@@ -825,7 +943,8 @@ def adapter_integration(cluster, args, report):
     except PackageNotFoundError:
         assert not args.require_adapter, "deepagents==0.7.49 is required by --require-adapter"
         return {"workspace_client": "real HTTPS", "sandbox": "filesystem protocol fixture",
-                "deepagents": "explicitly omitted because the optional package is not installed"}
+                "deepagents": "explicitly omitted because the optional package is not installed",
+                "langgraph": graph}
     assert installed == "0.7.49", f"unexpected DeepAgents version {installed}"
     from infimount.deepagents import InfimountBackend
     from deepagents.middleware.filesystem import FilesystemMiddleware
@@ -844,7 +963,7 @@ def adapter_integration(cluster, args, report):
     assert tools["ls"].func(path="/", runtime=runtime).status == "success"
     record(report, "pinned DeepAgents filesystem middleware writes and edits through the real hosted workspace API")
     return {"workspace_client": "real HTTPS", "sandbox": "filesystem protocol fixture",
-            "deepagents": installed}
+            "deepagents": installed, "langgraph": graph}
 
 
 def safe_logs(cluster):
@@ -1023,7 +1142,7 @@ def main():
     parser.add_argument("--sqlite-only", action="store_true",
                         help="explicitly omit PostgreSQL backend and offline replacement qualification")
     parser.add_argument("--require-adapter", action="store_true",
-                        help="require pinned DeepAgents middleware in addition to the standard-library client")
+                        help="require pinned DeepAgents middleware and actual LangGraph ToolNode execution")
     parser.add_argument("--require-no-egress", action="store_true")
     args = parser.parse_args()
     args.image = None

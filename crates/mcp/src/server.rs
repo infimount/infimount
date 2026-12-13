@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rmcp::model::{
-    CallToolRequestMethod, CallToolRequestParams, CallToolResult, ErrorData,
-    GetPromptRequestParams, GetPromptResult, Implementation, JsonObject, ListPromptsResult,
-    ListResourcesRequestMethod, ListResourcesResult, ListToolsResult, PromptsCapability,
-    ReadResourceRequestMethod, ReadResourceRequestParams, ReadResourceResult, ResourcesCapability,
-    ServerCapabilities, ServerInfo, Tool, ToolAnnotations, ToolsCapability,
+    CacheScope, CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult,
+    ErrorData, GetPromptRequestParams, GetPromptResponse, Implementation, JsonObject,
+    ListPromptsResult, ListResourcesRequestMethod, ListResourcesResult, ListToolsResult,
+    ReadResourceRequestMethod, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities,
+    ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::ServerHandler;
 use serde::de::DeserializeOwned;
@@ -471,19 +471,12 @@ impl InfimountMcpServer {
 }
 
 impl ServerHandler for InfimountMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
-                .enable_tools_with(ToolsCapability {
-                    list_changed: Some(false),
-                })
-                .enable_resources_with(ResourcesCapability {
-                    subscribe: Some(false),
-                    list_changed: Some(false),
-                })
-                .enable_prompts_with(PromptsCapability {
-                    list_changed: Some(false),
-                })
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
                 .build(),
         )
         .with_server_info(
@@ -504,7 +497,9 @@ impl ServerHandler for InfimountMcpServer {
         Ok(ListToolsResult::with_all_items(rmcp_tools_for(
             &self.enabled_tools,
             self.ctx.byte_limits,
-        )))
+        ))
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -521,7 +516,7 @@ impl ServerHandler for InfimountMcpServer {
         &self,
         request: CallToolRequestParams,
         _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         let tool_name = request.name.to_string();
         if !self.is_tool_enabled(&tool_name) {
             return Err(ErrorData::method_not_found::<CallToolRequestMethod>());
@@ -585,7 +580,7 @@ impl ServerHandler for InfimountMcpServer {
                         "details": e.data.clone().unwrap_or(json!({}))
                     }
                 });
-                Ok(CallToolResult::structured_error(error_result))
+                Ok(CallToolResult::structured_error(error_result).into())
             }
             Ok(result) => {
                 let is_error = result
@@ -625,10 +620,10 @@ impl ServerHandler for InfimountMcpServer {
                         latency_ms,
                         "mcp tool failed"
                     );
-                    Ok(CallToolResult::structured_error(result))
+                    Ok(CallToolResult::structured_error(result).into())
                 } else {
                     if is_confirmation_required_response(&result) {
-                        return Ok(CallToolResult::structured(result));
+                        return Ok(CallToolResult::structured(result).into());
                     }
                     let decision = if confirmation_id.is_some() {
                         AuditDecision::Confirmed
@@ -653,7 +648,7 @@ impl ServerHandler for InfimountMcpServer {
                         latency_ms,
                         "mcp tool succeeded"
                     );
-                    Ok(CallToolResult::structured(result))
+                    Ok(CallToolResult::structured(result).into())
                 }
             }
         }
@@ -669,14 +664,16 @@ impl ServerHandler for InfimountMcpServer {
         }
 
         let resources = resources::list_resources(&self.ctx).map_err(mcp_to_rmcp_error)?;
-        Ok(ListResourcesResult::with_all_items(resources))
+        Ok(ListResourcesResult::with_all_items(resources)
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private))
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
         _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<ReadResourceResult, ErrorData> {
+    ) -> Result<ReadResourceResponse, ErrorData> {
         if !self.is_tool_enabled("stat_path") {
             return Err(ErrorData::method_not_found::<ReadResourceRequestMethod>());
         }
@@ -704,6 +701,7 @@ impl ServerHandler for InfimountMcpServer {
 
         resources::read_resource(&self.ctx, &request.uri)
             .await
+            .map(Into::into)
             .map_err(mcp_to_rmcp_error)
     }
 
@@ -712,15 +710,19 @@ impl ServerHandler for InfimountMcpServer {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        Ok(ListPromptsResult::with_all_items(prompts::list_prompts()))
+        Ok(ListPromptsResult::with_all_items(prompts::list_prompts())
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private))
     }
 
     async fn get_prompt(
         &self,
         request: GetPromptRequestParams,
         _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<GetPromptResult, ErrorData> {
-        prompts::get_prompt(request).map_err(|message| ErrorData::invalid_params(message, None))
+    ) -> Result<GetPromptResponse, ErrorData> {
+        prompts::get_prompt(request)
+            .map(Into::into)
+            .map_err(|message| ErrorData::invalid_params(message, None))
     }
 }
 

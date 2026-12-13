@@ -28,6 +28,24 @@ provides immutable user-owned originals and explicit, revision-pinned selections
 for an agent. Keep gateway credentials and saved selections in trusted
 application state. The application authenticates users and checks agent access.
 
+The optional `langgraph` extra pins LangGraph 1.3.3. Use
+`infimount.langgraph.create_workspace_tools(client, inputs=...)` to obtain
+synchronous and asynchronous tools for a `ToolNode`. The optional `mcp` extra
+pins FastMCP 4.2.9. Use
+`infimount.mcp.create_workspace_server(client, inputs=..., auth=...)` to create
+a scoped server object. FastMCP 3.4.15 is qualified separately in its own
+environment. Both factories share the same five workspace operations and
+optional two read-only input operations, with explicit revision preconditions.
+
+Neither factory accepts model-selected owner identities or starts a network
+listener. Authenticate and bind each invocation in trusted application code.
+Both the workspace and selected-input library credential suppliers must recheck
+current user-agent permission. The tool response's `ok` field distinguishes
+success from structured errors, including stale-revision conflicts. List and
+read operations return one configured-size page with explicit continuation.
+These optional integrations require Python 3.11+, while the base package keeps
+its CPython 3.10 contract without new mandatory dependencies.
+
 The optional `deepagents` extra pins the qualified DeepAgents version. Its
 backends expose file tools, including a read-only selected-input view. They do
 not provide shell execution or replace the LangGraph checkpointer. A composite
@@ -43,3 +61,4 @@ not a live mounted filesystem or a whole-workspace transaction.
 - [Hosted workspace configuration and Python usage](https://github.com/infimount/infimount/blob/main/docs/hosted-agent-workspaces.md)
 - [Harness compatibility and qualification scope](https://github.com/infimount/infimount/blob/main/docs/agent-harness-compatibility.md)
 - [Replicated deployment and shared content requirements](https://github.com/infimount/infimount/blob/main/docs/replicated-agent-workspaces.md)
+- [LangGraph and iQ Studio integration](https://github.com/infimount/infimount/blob/main/docs/studio-workspace-integration.md)

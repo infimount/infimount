@@ -261,7 +261,8 @@ fn build_router(
             move || Ok(server.clone()),
             Arc::new(NeverSessionManager::default()),
             StreamableHttpServerConfig::default()
-                .with_stateful_mode(false)
+                .with_max_request_body_bytes(state.config.limits.json_bytes)
+                .with_legacy_session_mode(false)
                 .with_json_response(true)
                 .with_sse_keep_alive(None)
                 .with_sse_retry(None)
@@ -1017,9 +1018,231 @@ mod tests {
         )
     }
 
+    fn modern_request(
+        subject: &str,
+        version: &str,
+        method: &str,
+        mut params: Value,
+    ) -> Request<Body> {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name":"studio-test","version":"1"}
+        });
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut request = request(
+            subject,
+            json!({
+                "jsonrpc":"2.0", "id":1, "method":method, "params":params
+            }),
+        );
+        request
+            .headers_mut()
+            .insert("mcp-protocol-version", version.parse().unwrap());
+        request
+            .headers_mut()
+            .insert("mcp-method", method.parse().unwrap());
+        if let Some(name) = name {
+            request
+                .headers_mut()
+                .insert("mcp-name", name.parse().unwrap());
+        }
+        request
+    }
+
     async fn json_response(response: Response) -> Value {
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn modern_mcp_is_stateless_and_reauthenticates_each_request() {
+        let fixture = fixture(16, 4);
+        let discover = fixture
+            .app
+            .clone()
+            .oneshot(modern_request(
+                "alice",
+                "2026-07-28",
+                "server/discover",
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(discover.status(), StatusCode::OK);
+        assert!(!discover.headers().contains_key("mcp-session-id"));
+        let discover = json_response(discover).await;
+        let versions = discover["result"]["supportedVersions"].as_array().unwrap();
+        assert!(versions.contains(&json!("2026-07-28")));
+        assert!(versions.contains(&json!("2025-11-25")));
+        assert_eq!(discover["result"]["ttlMs"], 0);
+        assert_eq!(discover["result"]["cacheScope"], "private");
+        assert_eq!(
+            discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "infimount-hosted"
+        );
+
+        let mut list = modern_request("alice", "2026-07-28", "tools/list", json!({}));
+        list.headers_mut().insert(
+            AUTHORIZATION,
+            format!(
+                "Bearer {}",
+                test_support::token("alice", "tenant-a", "agent", READ_SCOPE,)
+            )
+            .parse()
+            .unwrap(),
+        );
+        let list = json_response(fixture.app.clone().oneshot(list).await.unwrap()).await;
+        assert_eq!(list["result"]["resultType"], "complete");
+        assert_eq!(list["result"]["ttlMs"], 0);
+        assert_eq!(list["result"]["cacheScope"], "private");
+        let names: Vec<_> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["list_dir", "stat_path", "read_file"]);
+
+        for (subject, path, expected) in [
+            ("alice", "/files/alice/private.bin", Some("AP+AKg==")),
+            ("bob", "/files/alice/private.bin", None),
+            ("bob", "/files/bob/private.bin", Some("Ym9iLW9ubHk=")),
+        ] {
+            let read = fixture
+                .app
+                .clone()
+                .oneshot(modern_request(
+                    subject,
+                    "2026-07-28",
+                    "tools/call",
+                    json!({"name":"read_file", "arguments":{"path":path}}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(read.status(), StatusCode::OK);
+            assert!(!read.headers().contains_key("mcp-session-id"));
+            let read = json_response(read).await;
+            assert_eq!(read["result"]["resultType"], "complete");
+            if let Some(content) = expected {
+                assert_eq!(read["result"]["structuredContent"]["content"], content);
+            } else {
+                assert_eq!(read["result"]["isError"], true);
+                assert!(!read.to_string().contains("AP+AKg=="));
+            }
+        }
+
+        let mut unauthenticated =
+            modern_request("alice", "2026-07-28", "server/discover", json!({}));
+        unauthenticated.headers_mut().remove(AUTHORIZATION);
+        let denied = fixture.app.clone().oneshot(unauthenticated).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        // The same endpoint still negotiates an old client correctly. It must
+        // not return the SDK's newest version to an initialize-only client.
+        let initialized = json_response(
+            fixture
+                .app
+                .clone()
+                .oneshot(request(
+                    "alice",
+                    json!({"jsonrpc":"2.0", "id":2, "method":"initialize", "params":{
+                        "protocolVersion":"2025-06-18", "capabilities":{},
+                        "clientInfo":{"name":"legacy-client","version":"1"}
+                    }}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
+        assert!(initialized["result"].get("resultType").is_none());
+    }
+
+    #[tokio::test]
+    async fn modern_mcp_rejects_header_mismatches_and_unsupported_versions_before_dispatch() {
+        let fixture = fixture(16, 4);
+        for changed in [
+            "missing-method",
+            "wrong-method",
+            "wrong-name",
+            "wrong-version",
+        ] {
+            let mut request = modern_request(
+                "alice",
+                "2026-07-28",
+                "tools/call",
+                json!({
+                    "name":"write_file", "arguments":{"path":"/files/alice/must-not-exist", "content":"blocked"}
+                }),
+            );
+            match changed {
+                "missing-method" => {
+                    request.headers_mut().remove("mcp-method");
+                }
+                "wrong-method" => {
+                    request
+                        .headers_mut()
+                        .insert("mcp-method", HeaderValue::from_static("tools/list"));
+                }
+                "wrong-name" => {
+                    request
+                        .headers_mut()
+                        .insert("mcp-name", HeaderValue::from_static("read_file"));
+                }
+                "wrong-version" => {
+                    request.headers_mut().insert(
+                        "mcp-protocol-version",
+                        HeaderValue::from_static("2025-11-25"),
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let response = fixture.app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{changed}");
+            assert_eq!(
+                json_response(response).await["error"]["code"],
+                -32020,
+                "{changed}"
+            );
+        }
+        assert!(!fixture._temp.path().join("alice/must-not-exist").exists());
+
+        let unsupported = fixture
+            .app
+            .clone()
+            .oneshot(modern_request(
+                "alice",
+                "2099-01-01",
+                "tools/list",
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+        let unsupported = json_response(unsupported).await;
+        assert_eq!(unsupported["error"]["code"], -32022);
+        assert!(unsupported["error"]["data"]["supported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("2026-07-28")));
+
+        let unknown_method = fixture
+            .app
+            .clone()
+            .oneshot(modern_request(
+                "alice",
+                "2026-07-28",
+                "unimplemented/test",
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unknown_method.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_response(unknown_method).await["error"]["code"], -32601);
     }
 
     fn attribution_fixture() -> Fixture {
@@ -1471,21 +1694,24 @@ mod tests {
                 move || Ok(server.clone()),
                 Arc::new(NeverSessionManager::default()),
                 StreamableHttpServerConfig::default()
-                    .with_stateful_mode(false)
+                    .with_legacy_session_mode(false)
                     .with_json_response(true)
                     .with_allowed_hosts([HOSTNAME]),
             );
         let app = Router::new().route_service("/mcp", service);
-        let response = app
-            .oneshot(request(
+        for request in [
+            request(
                 "alice",
                 json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-            ))
-            .await
-            .unwrap();
-        let body = json_response(response).await;
-        assert_eq!(body["error"]["message"], "authentication required");
-        assert!(body.get("result").is_none());
+            ),
+            modern_request("alice", "2026-07-28", "tools/list", json!({})),
+            modern_request("alice", "2026-07-28", "server/discover", json!({})),
+        ] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            let body = json_response(response).await;
+            assert_eq!(body["error"]["message"], "authentication required");
+            assert!(body.get("result").is_none());
+        }
     }
 
     #[tokio::test]

@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use axum::http::request::Parts;
 use rmcp::model::{
-    CallToolRequestMethod, CallToolRequestParams, CallToolResult, Content, ErrorData,
-    Implementation, InitializeRequestParams, InitializeResult, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool, ToolAnnotations, ToolsCapability,
+    CacheScope, CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult,
+    ContentBlock, DiscoverResult, ErrorData, Implementation, InitializeRequestParams,
+    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ServerHandler;
@@ -199,14 +200,8 @@ impl HostedMcpServer {
 }
 
 impl ServerHandler for HostedMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
-            ServerCapabilities::builder()
-                .enable_tools_with(ToolsCapability {
-                    list_changed: Some(false),
-                })
-                .build(),
-        )
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(
             Implementation::new("infimount-hosted", env!("CARGO_PKG_VERSION"))
                 .with_title("Infimount hosted storage"),
@@ -222,8 +217,21 @@ impl ServerHandler for HostedMcpServer {
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<InitializeResult, ErrorData> {
         request_principal(&context)?;
-        context.peer.set_peer_info(request);
-        Ok(self.get_info())
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<DiscoverResult, ErrorData> {
+        request_principal(&context)?;
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        )
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private))
     }
 
     async fn ping(
@@ -248,7 +256,9 @@ impl ServerHandler for HostedMcpServer {
                 .into_iter()
                 .filter(|tool| allowed(&principal, &tool.name))
                 .collect(),
-        ))
+        )
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -259,7 +269,7 @@ impl ServerHandler for HostedMcpServer {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<CallToolResponse, ErrorData> {
         let principal = request_principal(&context).inspect_err(|_| {
             crate::audit::record(None, "mcp_request", Err(HostedError::Unauthorized), None, 0);
         })?;
@@ -338,14 +348,14 @@ impl ServerHandler for HostedMcpServer {
                     "data":"Base64 bytes are in structuredContent.content."
                 });
                 let mut response =
-                    CallToolResult::success(vec![Content::text(summary.to_string())]);
+                    CallToolResult::success(vec![ContentBlock::text(summary.to_string())]);
                 response.structured_content = Some(result);
-                Ok(response)
+                Ok(response.into())
             }
-            Ok(result) => Ok(CallToolResult::structured(result)),
-            Err(error) => Ok(CallToolResult::structured_error(
-                json!({"error":error.code()}),
-            )),
+            Ok(result) => Ok(CallToolResult::structured(result).into()),
+            Err(error) => {
+                Ok(CallToolResult::structured_error(json!({"error":error.code()})).into())
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-use rmcp::model::{AnnotateAble, RawResource, ReadResourceResult, Resource, ResourceContents};
+use rmcp::model::{CacheScope, ReadResourceResult, Resource, ResourceContents};
 
 use crate::errors::McpResult;
 use crate::path::parse_mcp_path;
@@ -63,20 +63,18 @@ pub fn resource_uri_to_mcp_path(uri: &str) -> Result<String, String> {
 pub fn list_resources(ctx: &FsToolsContext) -> McpResult<Vec<Resource>> {
     let mut resources = Vec::new();
     resources.push(
-        RawResource::new(root_resource_uri(), "/")
+        Resource::new(root_resource_uri(), "/")
             .with_title("Infimount Root")
             .with_description("Virtual root resource representing '/'.")
-            .with_mime_type("application/json")
-            .no_annotation(),
+            .with_mime_type("application/json"),
     );
 
     for storage in ctx.registry.list_exposed_enabled()? {
         resources.push(
-            RawResource::new(storage_root_uri(&storage.name), storage.name.clone())
+            Resource::new(storage_root_uri(&storage.name), storage.name.clone())
                 .with_title(storage.name.clone())
                 .with_description(format!("Mounted storage root for '{}'.", storage.name))
-                .with_mime_type("application/json")
-                .no_annotation(),
+                .with_mime_type("application/json"),
         );
     }
 
@@ -164,7 +162,9 @@ pub async fn read_resource(ctx: &FsToolsContext, uri: &str) -> McpResult<ReadRes
         }
     };
 
-    Ok(ReadResourceResult::new(contents))
+    Ok(ReadResourceResult::new(contents)
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private))
 }
 
 #[cfg(test)]

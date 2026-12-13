@@ -144,6 +144,12 @@ materialize and commit, keeping backend credentials outside the sandbox.
 
 ## DeepAgents integration
 
+For ordinary LangGraph graphs or a scoped MCP tool surface, use the optional
+factories described in [the Studio integration guide](studio-workspace-integration.md).
+Both call this same authenticated workspace API with fixed owner context and
+explicit revision preconditions. The existing hosted `/mcp` artifact catalog
+retains its separate immutable publication contract.
+
 Use a build containing this feature. Merging the source does not publish a
 package release. The optional Python extra pins the tested protocol:
 
