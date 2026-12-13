@@ -24,8 +24,10 @@ from deepagents.backends.utils import (
 )
 
 from .workspace import (
-    WorkspaceClient, WorkspaceError, WorkspaceFile, WorkspaceMetadata, normalize_path,
+    WorkspaceClient, WorkspaceError, WorkspaceFile, WorkspaceMetadata, WorkspaceScope,
+    normalize_path,
 )
+from .library import SelectedInputClient
 
 QUALIFIED_DEEPAGENTS_VERSION = "0.7.49"
 
@@ -84,7 +86,9 @@ class InfimountBackend(BackendProtocol):
     never retried as an unconditional overwrite.
     """
 
-    def __init__(self, client: WorkspaceClient) -> None:
+    def __init__(self, client: WorkspaceClient | SelectedInputClient) -> None:
+        if not isinstance(client.scope, WorkspaceScope):
+            raise TypeError("Agent tools require an agent workspace or an explicit input selection.")
         if version("deepagents") != QUALIFIED_DEEPAGENTS_VERSION:
             raise RuntimeError(
                 "This adapter is qualified with deepagents=="
@@ -296,3 +300,31 @@ class InfimountBackend(BackendProtocol):
                         pass
                 responses.append(FileDownloadResponse(path=file_path, error=code))
         return responses
+
+
+class InfimountInputsBackend(InfimountBackend):
+    """Read-only DeepAgents route for explicitly selected user uploads.
+
+    Mount beside the mutable agent backend with CompositeBackend, for example
+    at /inputs/. It has no library browse operation and never uploads or commits
+    a modification to a user's original file.
+    """
+
+    def __init__(self, client: SelectedInputClient) -> None:
+        if not isinstance(client, SelectedInputClient):
+            raise TypeError("An explicit SelectedInputClient is required.")
+        super().__init__(client)
+
+    def write(self, file_path: str, content: str) -> WriteResult:
+        return WriteResult(error=_error(WorkspaceError("forbidden")))
+
+    def edit(
+        self, file_path: str, old_string: str, new_string: str, replace_all: bool = False,
+    ) -> EditResult:
+        return EditResult(error=_error(WorkspaceError("forbidden")))
+
+    def delete(self, file_path: str) -> DeleteResult:
+        return DeleteResult(error=_error(WorkspaceError("forbidden")))
+
+    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        return [FileUploadResponse(path=path, error="permission_denied") for path, _ in files]

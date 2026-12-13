@@ -29,9 +29,16 @@ pub struct StoragePlane {
     shared: Option<crate::state::SharedState>,
     shared_healthy: AtomicBool,
     shared_cursor_key: OnceLock<[u8; 32]>,
+    file_workers: Arc<tokio::sync::Semaphore>,
 }
 
 struct ReadinessProbe(Arc<AtomicBool>);
+
+struct FileResources {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _request: Option<Arc<dyn Send + Sync>>,
+    _additional: Option<Arc<dyn Send + Sync>>,
+}
 
 impl Drop for ReadinessProbe {
     fn drop(&mut self) {
@@ -48,6 +55,7 @@ pub(crate) struct HostedStorage {
 
 enum Backend {
     Local(ConfinedRoot),
+    ManagedFile(infimount_core::managed_file::ManagedFileRoot),
     Remote(Operator),
 }
 
@@ -237,7 +245,31 @@ pub(crate) fn accepted_state_fingerprint(
     saved: &str,
 ) -> Result<bool> {
     let (current, legacy, with_capacities) = policy_fingerprints(config, include_backend)?;
-    Ok(saved == current || saved == legacy || saved == with_capacities)
+    if saved == current || saved == legacy || saved == with_capacities {
+        return Ok(true);
+    }
+    // Enabling the new, separately scoped user library must not orphan existing
+    // agent files. Accept only that additive permission change. Issuer, tenant,
+    // storage, agent permissions and every other durable policy stay identical.
+    let mut prior = config.clone();
+    if let Some(workspace) = prior.workspace.as_mut() {
+        let changed = workspace
+            .delegates
+            .iter()
+            .any(|delegate| delegate.library_read || delegate.library_write);
+        for delegate in &mut workspace.delegates {
+            delegate.library_read = false;
+            delegate.library_write = false;
+        }
+        workspace
+            .delegates
+            .retain(|delegate| delegate.read || delegate.write);
+        if changed && !workspace.delegates.is_empty() {
+            let (current, legacy, capacities) = policy_fingerprints(&prior, include_backend)?;
+            return Ok(saved == current || saved == legacy || saved == capacities);
+        }
+    }
+    Ok(false)
 }
 
 fn policy_fingerprints(
@@ -252,6 +284,10 @@ fn policy_fingerprints(
         "delivery":config.delivery,"events":config.events});
     if let Some(workspace) = &config.workspace {
         policy["workspace"] = serde_json::to_value(workspace).map_err(|_| HostedError::Internal)?;
+    }
+    if let Some(replication) = &config.replication {
+        policy["replication"] =
+            serde_json::to_value(replication).map_err(|_| HostedError::Internal)?;
     }
     if include_backend {
         if let Some(capacities) = config.state.capacities() {
@@ -291,8 +327,11 @@ fn policy_fingerprints(
 impl StoragePlane {
     pub fn new(config: Arc<HostedConfig>) -> Result<Self> {
         config.validate()?;
-        let shared =
-            crate::state::SharedState::open_with_events(&config.state, config.events.enabled())?;
+        let shared = crate::state::SharedState::open_with_replication(
+            &config.state,
+            config.events.enabled(),
+            config.replication.clone(),
+        )?;
         if !cfg!(target_os = "linux") {
             return Err(HostedError::Unsupported);
         }
@@ -311,17 +350,27 @@ impl StoragePlane {
                         .get("root")
                         .and_then(Value::as_str)
                         .ok_or(HostedError::Config("local root missing"))?;
-                    let root = ConfinedRoot::open(std::path::Path::new(path)).map_err(map_core)?;
-                    // These prefixes are operator-provisioned deployment config,
-                    // never values supplied by a token or request.
-                    for grant in config
-                        .grants
-                        .iter()
-                        .filter(|grant| grant.storage_id == resolved.id && grant.create)
-                    {
-                        root.ensure_directory(&grant.prefix).map_err(map_core)?;
+                    if config.state.enabled() && config.workspace.is_some() {
+                        Backend::ManagedFile(
+                            infimount_core::managed_file::ManagedFileRoot::open(
+                                std::path::Path::new(path),
+                            )
+                            .map_err(map_core)?,
+                        )
+                    } else {
+                        let root =
+                            ConfinedRoot::open(std::path::Path::new(path)).map_err(map_core)?;
+                        // These prefixes are operator-provisioned deployment config,
+                        // never values supplied by a token or request.
+                        for grant in config
+                            .grants
+                            .iter()
+                            .filter(|grant| grant.storage_id == resolved.id && grant.create)
+                        {
+                            root.ensure_directory(&grant.prefix).map_err(map_core)?;
+                        }
+                        Backend::Local(root)
                     }
-                    Backend::Local(root)
                 }
                 "s3" => {
                     let source = Source {
@@ -352,6 +401,9 @@ impl StoragePlane {
             );
         }
         Ok(Self {
+            file_workers: Arc::new(tokio::sync::Semaphore::new(
+                config.limits.global_concurrency,
+            )),
             config,
             storages,
             cursors: Mutex::new(HashMap::new()),
@@ -373,7 +425,57 @@ impl StoragePlane {
         self.shared_healthy.store(healthy, Ordering::Release);
     }
 
+    async fn file_task<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce() -> infimount_core::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let resources = self.file_resources(None).await?;
+        tokio::task::spawn_blocking(move || {
+            let _resources = resources;
+            operation()
+        })
+        .await
+        .map_err(|_| HostedError::Unavailable)?
+        .map_err(map_core)
+    }
+
+    async fn file_resources(
+        &self,
+        additional: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<Arc<dyn Send + Sync>> {
+        let permit = self
+            .file_workers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| HostedError::Unavailable)?;
+        Ok(Arc::new(FileResources {
+            _permit: permit,
+            _request: crate::transport::current_resource_lease(),
+            _additional: additional,
+        }))
+    }
+
     pub(crate) async fn initialize_shared(&self) -> Result<()> {
+        self.initialize_shared_mode(false).await
+    }
+
+    /// Explicit deployment bootstrap. Serving processes never create a missing
+    /// replicated ledger, including after all pods have lost their local disks.
+    pub async fn initialize_replicated_state(&self) -> Result<()> {
+        let shared = self.shared.as_ref().ok_or(HostedError::Unsupported)?;
+        if shared.replicated_binding().is_none() {
+            return Err(HostedError::Config(
+                "init-state requires replication configuration",
+            ));
+        }
+        self.qualify_create_backends().await?;
+        self.qualify_retention_backends().await?;
+        shared.bootstrap_replicated().await?;
+        self.initialize_shared_mode(true).await
+    }
+
+    async fn initialize_shared_mode(&self, bootstrap: bool) -> Result<()> {
         let Some(shared) = &self.shared else {
             return Ok(());
         };
@@ -399,6 +501,11 @@ impl StoragePlane {
                 tx.commit().await?;
             }
             return self.install_cursor_key(cursor_key);
+        }
+        if shared.replicated_binding().is_some() && !bootstrap {
+            return Err(HostedError::Config(
+                "run init-state explicitly before serving this deployment",
+            ));
         }
         // Indexed backends hold the local lifetime lock. Release their
         // metadata transaction before querying the object provider.
@@ -428,6 +535,18 @@ impl StoragePlane {
                 .values()
                 .find(|s| s.record.id == id)
                 .ok_or(HostedError::NotFound)?;
+            if let Backend::ManagedFile(root) = &storage.backend {
+                if root
+                    .has_entries_with_retention(&prefix, Some(self.file_resources(None).await?))
+                    .await
+                    .map_err(map_core)?
+                {
+                    return Err(HostedError::Config(
+                        "managed prefixes must be empty before initializing durable state",
+                    ));
+                }
+                continue;
+            }
             let Backend::Remote(op) = &storage.backend else {
                 return Err(HostedError::Unsupported);
             };
@@ -459,8 +578,16 @@ impl StoragePlane {
             None => shared.transaction().await?,
         };
         let current = tx.metadata().await?;
-        if current.initialized || current.cursor_key.as_bytes() != &cursor_key {
+        if current.cursor_key.as_bytes() != &cursor_key {
             return Err(HostedError::Unavailable);
+        }
+        if current.initialized {
+            if current.fingerprint != fingerprint {
+                return Err(HostedError::Config(
+                    "persisted state policy differs from configuration",
+                ));
+            }
+            return self.install_cursor_key(cursor_key);
         }
         tx.initialize(&fingerprint).await?;
         tx.commit().await?;
@@ -514,6 +641,10 @@ impl StoragePlane {
                 return Err(HostedError::Unavailable);
             }
             match &storage.backend {
+                Backend::ManagedFile(root) => root
+                    .check_with_retention(Some(self.file_resources(Some(probe.clone())).await?))
+                    .await
+                    .map_err(map_core)?,
                 Backend::Local(root) => {
                     root.stat_with_retention("", Some(probe.clone()))
                         .await
@@ -662,8 +793,16 @@ impl StoragePlane {
         if offset > object.size_bytes {
             return Err(HostedError::InvalidRequest);
         }
-        let Backend::Remote(operator) = &authorized.storage.backend else {
-            return Err(HostedError::Unsupported);
+        let (operator, key, pin) = match &authorized.storage.backend {
+            Backend::Remote(operator) => (operator.clone(), authorized.relative.clone(), None),
+            Backend::ManagedFile(root) => {
+                let root = root.clone();
+                let path = authorized.relative.clone();
+                let version = object.version.clone().ok_or(HostedError::Unavailable)?;
+                let pin = self.file_task(move || root.pin(&path, &version)).await?;
+                (pin.operator().clone(), pin.key().to_owned(), Some(pin))
+            }
+            Backend::Local(_) => return Err(HostedError::Unsupported),
         };
         let source = PreparedRead {
             object: authorized.clone(),
@@ -673,9 +812,9 @@ impl StoragePlane {
                 etag: object.etag.clone(),
                 local: None,
             },
-            operator: operator.clone(),
-            key: authorized.relative.clone(),
-            _pin: None,
+            operator,
+            key,
+            _pin: pin,
         };
         let end = object.size_bytes.min(offset.saturating_add(length));
         if end == offset {
@@ -783,6 +922,7 @@ impl StoragePlane {
             None
         };
         let (entries, next_backend, next_offset, truncated) = match &object.storage.backend {
+            Backend::ManagedFile(_) => return Err(HostedError::Unsupported),
             Backend::Local(root) => {
                 let (entries, next) = root
                     .list_page_with_filter_and_retention(
@@ -933,6 +1073,7 @@ impl StoragePlane {
         let object = self.authorize(principal, path, McpOperation::Metadata)?;
         self.ensure_live_object(&object).await?;
         let entry = match &object.storage.backend {
+            Backend::ManagedFile(_) => return Err(HostedError::Unsupported),
             Backend::Local(root) => root
                 .stat_with_retention(&object.relative, crate::transport::current_resource_lease())
                 .await
@@ -957,6 +1098,7 @@ impl StoragePlane {
             self.authorize(principal, path, McpOperation::PresignDownloadLink)?;
         }
         let (operator, key, pin, local) = match &object.storage.backend {
+            Backend::ManagedFile(_) => return Err(HostedError::Unsupported),
             Backend::Local(root) => {
                 let pin = root.pin_file(&object.relative).map_err(map_core)?;
                 let identity = pin.identity().map_err(|_| HostedError::NotFound)?;
@@ -1063,6 +1205,7 @@ impl StoragePlane {
         let object = self.authorize(principal, path, McpOperation::Write)?;
         Self::check_content_type(&object, content_type)?;
         let stage = match &object.storage.backend {
+            Backend::ManagedFile(_) => return Err(HostedError::Unsupported),
             Backend::Local(root) => root.new_stage(size).map_err(map_core)?,
             Backend::Remote(_) => StagedFile::temporary(size).map_err(map_core)?,
         };
@@ -1087,6 +1230,7 @@ impl StoragePlane {
             return Err(HostedError::Conflict);
         }
         match &object.storage.backend {
+            Backend::ManagedFile(_) => return Err(HostedError::Unsupported),
             Backend::Local(root) => {
                 if let Some((parent, _)) = object.relative.rsplit_once('/') {
                     // Parent creation is independently authorized at every
@@ -1216,6 +1360,7 @@ impl StoragePlane {
             return Ok(());
         }
         match &object.storage.backend {
+            Backend::ManagedFile(_) => Ok(()),
             Backend::Remote(operator) if operator.info().capability().write_with_content_type => {
                 Ok(())
             }
@@ -1369,6 +1514,21 @@ impl StoragePlane {
         let mut deleted = 0;
         let mut first_error = None;
         for storage in self.storages.values() {
+            if let Backend::ManagedFile(root) = &storage.backend {
+                let deadline = Instant::now()
+                    + Duration::from_secs(self.config.limits.request_timeout_seconds) / 4;
+                match root
+                    .sweep_terminal_stages(deadline, Some(self.file_resources(None).await?))
+                    .await
+                    .map_err(map_core)
+                {
+                    Ok(count) => deleted += count,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                continue;
+            }
             let Backend::Remote(operator) = &storage.backend else {
                 continue;
             };
@@ -1441,6 +1601,20 @@ impl StoragePlane {
             .values()
             .find(|storage| storage.record.id == storage_id)
             .ok_or(HostedError::NotFound)?;
+        if let Backend::ManagedFile(root) = &storage.backend {
+            return root
+                .inspect_with_retention(path, Some(self.file_resources(None).await?))
+                .await
+                .map_err(map_core)
+                .map(|revision| {
+                    revision.map(|value| ObjectIdentity {
+                        size: value.size,
+                        version: Some(value.provider_ref),
+                        etag: None,
+                        local: None,
+                    })
+                });
+        }
         let Backend::Remote(operator) = &storage.backend else {
             return Err(HostedError::Unsupported);
         };
@@ -1476,6 +1650,11 @@ impl StoragePlane {
             .values()
             .find(|storage| storage.record.id == storage_id)
             .ok_or(HostedError::NotFound)?;
+        if let Backend::ManagedFile(root) = &storage.backend {
+            let root = root.clone();
+            let path = path.to_owned();
+            return self.file_task(move || root.retire(&path)).await;
+        }
         let Backend::Remote(operator) = &storage.backend else {
             return Err(HostedError::Unsupported);
         };
@@ -1501,6 +1680,28 @@ impl StoragePlane {
         }
     }
 
+    /// The SQL generation must already be terminal before calling this method.
+    /// A permanent live empty object prevents a delayed conditional writer from
+    /// recreating bytes after accounting has been released. A delete marker
+    /// alone does not provide that guarantee. Never lifecycle-delete these keys.
+    pub(crate) async fn fence_managed_revision(&self, storage_id: &str, path: &str) -> Result<()> {
+        validate_relative_path(path, false).map_err(|_| HostedError::InvalidRequest)?;
+        let storage = self
+            .storages
+            .values()
+            .find(|storage| storage.record.id == storage_id)
+            .ok_or(HostedError::NotFound)?;
+        if let Backend::ManagedFile(root) = &storage.backend {
+            let root = root.clone();
+            let path = path.to_owned();
+            return self.file_task(move || root.retire(&path)).await;
+        }
+        let Backend::Remote(operator) = &storage.backend else {
+            return Err(HostedError::Unsupported);
+        };
+        fence_s3_revision(operator, path).await
+    }
+
     /// Probe each writable S3 storage once during startup, including when the
     /// durable ledger is enabled. Read-only grants need no probe write access.
     pub(crate) async fn qualify_create_backends(&self) -> Result<()> {
@@ -1522,6 +1723,11 @@ impl StoragePlane {
                 .ok_or(HostedError::NotFound)?;
             if storage.record.read_only || !storage.record.enabled || !storage.record.mcp_exposed {
                 continue;
+            }
+            if let Backend::ManagedFile(root) = &storage.backend {
+                root.qualify_with_retention(Some(self.file_resources(None).await?))
+                    .await
+                    .map_err(map_core)?;
             }
             if let Backend::Remote(operator) = &storage.backend {
                 crate::provider_probe::qualify_create(operator).await?;
@@ -1550,6 +1756,9 @@ impl StoragePlane {
                 .values()
                 .find(|storage| storage.record.id == id)
                 .ok_or(HostedError::NotFound)?;
+            if matches!(&storage.backend, Backend::ManagedFile(_)) {
+                continue;
+            }
             let Backend::Remote(operator) = &storage.backend else {
                 return Err(HostedError::Unsupported);
             };
@@ -1573,6 +1782,29 @@ impl StoragePlane {
                     .ok_or(HostedError::Config(
                         "managed retention requires enabled S3 bucket versioning",
                     ))?;
+                if self.config.replication.is_some() {
+                    operator
+                        .write(&key, b"retired revision".as_slice())
+                        .await
+                        .map_err(map_storage)?;
+                    fence_s3_revision(operator, &key).await?;
+                    match operator.write_with(&key, b"delayed writer".as_slice()).if_not_exists(true).await {
+                        Err(error) if matches!(error.kind(), opendal::ErrorKind::AlreadyExists | opendal::ErrorKind::ConditionNotMatch) => {}
+                        Err(error) => return Err(map_storage(error)),
+                        Ok(_) => return Err(HostedError::Config("replicated content requires conditional writes to reject an empty live fence")),
+                    }
+                    if operator
+                        .stat(&key)
+                        .await
+                        .map_err(map_storage)?
+                        .content_length()
+                        != 0
+                    {
+                        return Err(HostedError::Config(
+                            "provider changed a permanent empty fence",
+                        ));
+                    }
+                }
                 operator
                     .delete_with(&key)
                     .version(version)
@@ -1609,6 +1841,26 @@ impl StoragePlane {
         use sha2::{Digest, Sha256};
         if size > self.config.limits.transfer_bytes as u64 {
             return Err(HostedError::Limit);
+        }
+        validate_relative_path(path, false).map_err(|_| HostedError::InvalidRequest)?;
+        let storage = self
+            .storages
+            .values()
+            .find(|storage| storage.record.id == storage_id)
+            .ok_or(HostedError::NotFound)?;
+        if let Backend::ManagedFile(root) = &storage.backend {
+            return root
+                .verify_with_retention(path, size, sha256, Some(self.file_resources(None).await?))
+                .await
+                .map_err(map_core)
+                .map(|revision| {
+                    revision.map(|value| ObjectIdentity {
+                        size: value.size,
+                        version: Some(value.provider_ref),
+                        etag: None,
+                        local: None,
+                    })
+                });
         }
         let Some(identity) = self.managed_identity(storage_id, path).await? else {
             return Ok(None);
@@ -1682,9 +1934,6 @@ impl StoragePlane {
             .values()
             .find(|storage| storage.record.id == storage_id)
             .ok_or(HostedError::NotFound)?;
-        let Backend::Remote(operator) = &storage.backend else {
-            return Err(HostedError::Unsupported);
-        };
         if !storage.record.enabled
             || !storage.record.mcp_exposed
             || storage.record.read_only
@@ -1698,6 +1947,15 @@ impl StoragePlane {
         {
             return Err(HostedError::Forbidden);
         }
+        if let Backend::ManagedFile(root) = &storage.backend {
+            root.publish_with_retention(stage, path, Some(self.file_resources(None).await?))
+                .await
+                .map_err(map_core)?;
+            return Ok(());
+        }
+        let Backend::Remote(operator) = &storage.backend else {
+            return Err(HostedError::Unsupported);
+        };
         infimount_core::hosted_io::publish_stage_checked(
             stage,
             operator,
@@ -1712,6 +1970,73 @@ impl StoragePlane {
         .await
         .map_err(map_core)
     }
+}
+
+async fn fence_s3_revision(operator: &Operator, path: &str) -> Result<()> {
+    let empty = match operator.stat(path).await {
+        Ok(metadata) => {
+            metadata.is_file()
+                && metadata.content_length() == 0
+                && metadata
+                    .version()
+                    .is_some_and(|version| !version.is_empty() && version != "null")
+        }
+        Err(error) if error.kind() == opendal::ErrorKind::NotFound => false,
+        Err(error) => return Err(map_storage(error)),
+    };
+    if !empty {
+        operator
+            .write(path, Vec::<u8>::new())
+            .await
+            .map_err(map_storage)?;
+    }
+    let fence = operator.stat(path).await.map_err(map_storage)?;
+    if !fence.is_file()
+        || fence.content_length() != 0
+        || fence
+            .version()
+            .is_none_or(|version| version.is_empty() || version == "null")
+    {
+        return Err(HostedError::Unavailable);
+    }
+    let mut versions = operator
+        .lister_with(path)
+        .recursive(true)
+        .versions(true)
+        .deleted(true)
+        .await
+        .map_err(map_storage)?;
+    while let Some(entry) = versions.try_next().await.map_err(map_storage)? {
+        if entry.path() != path || entry.metadata().is_dir() {
+            continue;
+        }
+        let version = entry.metadata().version().ok_or(HostedError::Unsupported)?;
+        if version.is_empty() || version == "null" {
+            return Err(HostedError::Unsupported);
+        }
+        let metadata = match operator.stat_with(path).version(version).await {
+            Ok(metadata) => metadata,
+            // A deleted version/marker or another cleanup worker's deletion.
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => continue,
+            Err(error) => return Err(map_storage(error)),
+        };
+        // Keep empty versions, including concurrent maintenance fences and
+        // retired empty files. Deleting them could expose an absent name.
+        if metadata.content_length() == 0 {
+            continue;
+        }
+        operator
+            .delete_with(path)
+            .version(version)
+            .await
+            .map_err(map_storage)?;
+        match operator.stat_with(path).version(version).await {
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => {}
+            Err(error) => return Err(map_storage(error)),
+            Ok(_) => return Err(HostedError::Unavailable),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_content_type(value: Option<&str>) -> Result<()> {
@@ -1832,6 +2157,36 @@ mod presign_tests {
         }
     }
 
+    #[test]
+    fn library_activation_preserves_only_unchanged_agent_authority() {
+        let original: HostedConfig = serde_json::from_str(include_str!(
+            "../../../deploy/hosted/example-workspace-sqlite-s3.json"
+        ))
+        .unwrap();
+        let saved = state_fingerprints(&original, true).unwrap().0;
+        let mut enabled = original.clone();
+        let delegate = &mut enabled.workspace.as_mut().unwrap().delegates[0];
+        delegate.library_read = true;
+        delegate.library_write = true;
+        assert!(accepted_state_fingerprint(&enabled, true, &saved).unwrap());
+        let mut changed = enabled.clone();
+        changed.workspace.as_mut().unwrap().delegates[0]
+            .workspace_tenant
+            .push_str("-other");
+        assert!(!accepted_state_fingerprint(&changed, true, &saved).unwrap());
+        let mut changed = enabled.clone();
+        changed.workspace.as_mut().unwrap().delegates[0].write = false;
+        assert!(!accepted_state_fingerprint(&changed, true, &saved).unwrap());
+        let mut changed = enabled;
+        changed
+            .workspace
+            .as_mut()
+            .unwrap()
+            .prefix
+            .push_str("/other");
+        assert!(!accepted_state_fingerprint(&changed, true, &saved).unwrap());
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn sqlite_default_capacity_upgrade_keeps_cursor_authority_and_records() {
@@ -1887,6 +2242,7 @@ mod presign_tests {
             shared: Some(shared.clone()),
             shared_healthy: AtomicBool::new(true),
             shared_cursor_key: OnceLock::new(),
+            file_workers: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         plane.initialize_shared().await.unwrap();
         plane.initialize_shared().await.unwrap();
@@ -1950,6 +2306,7 @@ mod presign_tests {
             shared: Some(shared.clone()),
             shared_healthy: AtomicBool::new(true),
             shared_cursor_key: OnceLock::new(),
+            file_workers: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let mut audit_changed = config.clone();
         audit_changed.audit.acting_for_clients.clear();
@@ -2123,6 +2480,7 @@ mod presign_tests {
             shared: None,
             shared_healthy: AtomicBool::new(true),
             shared_cursor_key: OnceLock::new(),
+            file_workers: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let result =
             tokio::time::timeout(Duration::from_secs(5), plane.sweep_presigned_staging(100)).await;

@@ -1,4 +1,4 @@
-//! One-process ownership of local stage files and offline JSON migration.
+//! PostgreSQL bindings for standalone stages and portable workspace replicas.
 //!
 //! Retiring state.json before the database import is committed prevents older
 //! filesystem-backed binaries from restarting against stale quota accounting.
@@ -12,8 +12,9 @@ const MAX_MARKER_BYTES: usize = 4096;
 
 pub(super) struct LocalPostgres {
     store: postgres::PgStore,
-    // Kept until the last SharedState clone goes away, including workers.
-    _lock: File,
+    // Standalone transfers retain their local inode ownership until the last
+    // worker goes away. Portable transfers never acknowledge local stage data.
+    _lock: Option<File>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,6 +76,20 @@ impl SharedState {
             .inner
             .postgres
             .get_or_try_init(|| async {
+                if let Some(replication) = &self.inner.replication {
+                    require_disposable_root(self)?;
+                    // A serving replica may only open an explicitly initialized
+                    // deployment. An empty/replaced database must not silently
+                    // discard the ledger for existing provider objects.
+                    let store = postgres::PgStore::open_replicated(
+                        self.config(),
+                        &replication.deployment_id,
+                        self.inner.emit_events,
+                        false,
+                    )
+                    .await?;
+                    return Ok::<_, HostedError>(LocalPostgres { store, _lock: None });
+                }
                 let mut lock = lifetime_lock(self).await?;
                 if exists(&self.root().join("state.json"))? {
                     return Err(HostedError::Config(
@@ -152,17 +167,57 @@ impl SharedState {
                     marker.phase = Phase::Active;
                     write_marker(self, &marker)?;
                 }
-                Ok::<_, HostedError>(LocalPostgres { store, _lock: lock })
+                Ok::<_, HostedError>(LocalPostgres {
+                    store,
+                    _lock: Some(lock),
+                })
             })
             .await?;
         Ok(&local.store)
     }
 }
 
+fn require_disposable_root(state: &SharedState) -> Result<()> {
+    for name in [
+        MARKER,
+        ARCHIVE,
+        "state.json",
+        super::sqlite_local::MARKER,
+        "state.sqlite3",
+        "state.sqlite3-wal",
+        "state.sqlite3-shm",
+    ] {
+        if exists(&state.root().join(name))? {
+            return Err(HostedError::Config(
+                "replicated workspaces require a disposable runtime root, not existing local state",
+            ));
+        }
+    }
+    let lock = open_regular(&state.root().join("state.lock"), false, false)?;
+    if lock.metadata().map_err(|_| HostedError::Unavailable)?.len() != 0
+        || std::fs::read_dir(state.root().join("staging"))
+            .map_err(|_| HostedError::Unavailable)?
+            .next()
+            .transpose()
+            .map_err(|_| HostedError::Unavailable)?
+            .is_some()
+    {
+        return Err(HostedError::Config(
+            "replicated workspaces cannot adopt local transfer stages",
+        ));
+    }
+    Ok(())
+}
+
 /// Import one stopped filesystem deployment into an empty PostgreSQL database.
 /// This never starts providers, an HTTP listener, or authentication discovery.
 pub async fn migrate_to_postgres(config: &HostedConfig) -> Result<()> {
     config.validate()?;
+    if config.replication.is_some() {
+        return Err(HostedError::Config(
+            "migrate-state cannot convert local transfers into replicated workspaces",
+        ));
+    }
     if !config.state.is_postgres() {
         return Err(HostedError::Config(
             "migrate-state requires state.mode postgres",

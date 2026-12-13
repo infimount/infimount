@@ -16,8 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 if version("deepagents") != "0.7.49":
     raise SystemExit("Install deepagents==0.7.49 before running this qualification.")
-suite = unittest.defaultTestLoader.discover(
-    str(ROOT / "python/tests"), pattern="test_workspace.py",
+suite = unittest.TestSuite(
+    unittest.defaultTestLoader.discover(str(ROOT / "python/tests"), pattern=pattern)
+    for pattern in ("test_workspace.py", "test_user_library.py")
 )
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 raise SystemExit(0 if result.wasSuccessful() and not result.skipped else 1)

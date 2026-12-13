@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
 from .workspace import WorkspaceClient, WorkspaceError, WorkspaceScope, normalize_path
+from .library import SelectedInputClient
 
 
 class SandboxFiles(Protocol):
@@ -47,6 +48,15 @@ class WorkspaceSnapshot:
     outcomes: tuple[SandboxOutcome, ...]
 
 
+@dataclass(frozen=True)
+class InputMaterialization:
+    """Receipt for copying inputs, deliberately without a commit manifest."""
+
+    scope: WorkspaceScope
+    sandbox_root: str
+    outcomes: tuple[SandboxOutcome, ...]
+
+
 def _selected(paths: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(normalize_path(path) for path in paths))
 
@@ -68,7 +78,7 @@ def _response(items: list[Any], expected_path: str) -> Any:
 
 
 def materialize(
-    client: WorkspaceClient, sandbox: SandboxFiles, paths: Iterable[str],
+    client: WorkspaceClient | SelectedInputClient, sandbox: SandboxFiles, paths: Iterable[str],
     *, sandbox_root: str = "/workspace",
 ) -> WorkspaceSnapshot:
     """Copy selected files and record their revisions outside the sandbox.
@@ -102,6 +112,21 @@ def materialize(
     return WorkspaceSnapshot(client.scope, root, tuple(entries), tuple(outcomes))
 
 
+def materialize_inputs(
+    client: SelectedInputClient, sandbox: SandboxFiles, *, sandbox_root: str = "/inputs",
+) -> InputMaterialization:
+    """Copy only the run's pinned inputs without granting a write-back route.
+
+    The sandbox may change its private copies. Originals remain immutable and
+    produced files must be committed separately to the agent workspace. The
+    platform must use a fresh or owner-isolated sandbox directory.
+    """
+    if not isinstance(client, SelectedInputClient):
+        raise TypeError("An explicit SelectedInputClient is required.")
+    snapshot = materialize(client, sandbox, client.paths, sandbox_root=sandbox_root)
+    return InputMaterialization(snapshot.scope, snapshot.sandbox_root, snapshot.outcomes)
+
+
 def _operation_id(
     scope: WorkspaceScope, path: str, revision: str | None, digest: str, action: str,
 ) -> str:
@@ -124,6 +149,8 @@ def commit(
     explicit and must have an existing file's trusted base revision.
     Successful files stay committed if another file conflicts.
     """
+    if not isinstance(snapshot, WorkspaceSnapshot):
+        raise WorkspaceError("invalid_request")
     if snapshot.scope != client.scope:
         raise WorkspaceError("forbidden")
     selected = _selected(paths)
@@ -210,3 +237,9 @@ async def acommit(
     return await asyncio.to_thread(
         commit, client, sandbox, snapshot, paths, deleted_paths=deleted_paths,
     )
+
+
+async def amaterialize_inputs(
+    client: SelectedInputClient, sandbox: SandboxFiles, *, sandbox_root: str = "/inputs",
+) -> InputMaterialization:
+    return await asyncio.to_thread(materialize_inputs, client, sandbox, sandbox_root=sandbox_root)

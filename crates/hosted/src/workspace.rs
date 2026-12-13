@@ -1,8 +1,9 @@
 //! Trusted gateway API for durable user and agent workspaces.
 //!
 //! Logical heads live in the indexed metadata store. File contents are immutable
-//! S3 revisions. Every mutation compares a server-issued revision, including
-//! deletion and recreation. The default artifact MCP surface stays unchanged.
+//! storage revisions. Agent mutations compare a server-issued revision. User
+//! library originals are create-only opaque IDs, with separate display names.
+//! The default artifact MCP surface stays unchanged.
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -17,7 +18,7 @@ use crate::state::{StateStore, WorkspaceHead, WorkspaceMutation};
 use crate::storage::StoragePlane;
 use crate::transfers::TransferManager;
 use crate::workspace_auth::{
-    self, normalize_path, validate_directory, validate_revision, WorkspaceOperation, WorkspaceScope,
+    self, validate_directory, validate_revision, WorkspaceOperation, WorkspaceScope,
 };
 
 #[derive(Deserialize)]
@@ -53,6 +54,7 @@ pub(crate) enum WorkspaceRequest {
         size_bytes: u64,
         sha256: String,
         content_type: Option<String>,
+        display_name: Option<String>,
     },
     CompleteUpload {
         scope: WorkspaceScope,
@@ -184,7 +186,7 @@ async fn execute(
     let shared = storage.shared().ok_or(HostedError::Unsupported)?;
     match request {
         WorkspaceRequest::Stat { scope, path } => {
-            let path = normalize_path(&path)?;
+            let path = scope.validate_file_path(&path)?;
             let mut tx = shared.read_transaction().await?;
             let head = tx.workspace_head(&scope.scope_key(), &path).await?;
             if let Some(head) = &head {
@@ -207,11 +209,14 @@ async fn execute(
             include_deleted,
         } => {
             let prefix = validate_directory(&prefix)?;
+            if scope.is_library() && !prefix.is_empty() {
+                return Err(HostedError::InvalidRequest);
+            }
             if limit == 0 || limit > 200 {
                 return Err(HostedError::InvalidRequest);
             }
             if let Some(after) = &after {
-                normalize_path(after)?;
+                scope.validate_file_path(after)?;
             }
             let mut tx = shared.read_transaction().await?;
             let heads = tx
@@ -250,7 +255,7 @@ async fn execute(
             length,
             revision,
         } => {
-            let path = normalize_path(&path)?;
+            let path = scope.validate_file_path(&path)?;
             if let Some(revision) = &revision {
                 validate_revision(revision)?;
             }
@@ -312,6 +317,7 @@ async fn execute(
             size_bytes,
             sha256,
             content_type,
+            display_name,
         } => {
             transfers
                 .create_workspace_upload(
@@ -323,6 +329,7 @@ async fn execute(
                     size_bytes,
                     &sha256,
                     content_type.as_deref(),
+                    display_name.as_deref(),
                 )
                 .await
         }
@@ -344,7 +351,7 @@ async fn execute(
             expected_revision,
             operation_id,
         } => {
-            let path = normalize_path(&path)?;
+            let path = scope.validate_file_path(&path)?;
             validate_revision(&expected_revision)?;
             validate_revision(&operation_id)?;
             let mutation = WorkspaceMutation {
@@ -353,6 +360,7 @@ async fn execute(
                 expected_revision: Some(expected_revision),
                 operation_id,
                 revision: Uuid::new_v4().to_string(),
+                display_name: None,
             };
             let mut tx = shared.transaction().await?;
             // Upload operation IDs already bind durable publication intent.
@@ -405,6 +413,9 @@ pub(crate) fn head_response(head: &WorkspaceHead) -> Value {
     let mut response = absent_response(&head.path);
     response["revision"] = json!(head.revision);
     response["updated_at_unix_seconds"] = json!(head.updated_at);
+    if let Some(display_name) = &head.display_name {
+        response["display_name"] = json!(display_name);
+    }
     if let Some(object) = &head.object {
         response["exists"] = json!(true);
         response["size_bytes"] = json!(object.size_bytes);

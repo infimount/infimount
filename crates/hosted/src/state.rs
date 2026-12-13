@@ -2,7 +2,8 @@
 //!
 //! Filesystem metadata uses bounded snapshots. SQLite and PostgreSQL use indexed
 //! records. All retain local stage inode locks through detached transfer I/O,
-//! and require atomic rename and durable fsync. One replica is supported.
+//! and require atomic rename and durable fsync. These standalone profiles support
+//! one replica. Explicit PostgreSQL replication uses portable workspace transfers.
 //! Advisory locking does not fence a writer after distributed lock loss.
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -44,6 +45,9 @@ const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_OBJECTS: usize = 32_768;
 const MAX_TRANSIENT: usize = 4096;
 const MAX_EVENT_BYTES: usize = 8192;
+// Match the existing complete grant row constraint in both SQL schemas.
+pub(crate) const MAX_GRANT_PAYLOAD_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_PROVIDER_REFERENCE_BYTES: usize = 2048;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIPT_SECONDS: u64 = 86_400;
 const TERMINAL_EVENT_SECONDS: u64 = 86_400;
@@ -432,6 +436,7 @@ pub struct SharedState {
 struct StateRoot {
     config: StateConfig,
     emit_events: bool,
+    replication: Option<crate::config::ReplicationConfig>,
     root: PathBuf,
     directory: File,
     postgres: tokio::sync::OnceCell<postgres_local::LocalPostgres>,
@@ -456,7 +461,18 @@ impl SharedState {
         config: &StateConfig,
         emit_events: bool,
     ) -> Result<Option<Self>> {
+        Self::open_with_replication(config, emit_events, None)
+    }
+
+    pub(crate) fn open_with_replication(
+        config: &StateConfig,
+        emit_events: bool,
+        replication: Option<crate::config::ReplicationConfig>,
+    ) -> Result<Option<Self>> {
         config.validate()?;
+        if replication.is_some() && !config.is_postgres() {
+            return Err(HostedError::Config("replicas require PostgreSQL metadata"));
+        }
         let Some(root) = config.root() else {
             return Ok(None);
         };
@@ -484,6 +500,7 @@ impl SharedState {
             inner: Arc::new(StateRoot {
                 config: config.clone(),
                 emit_events,
+                replication,
                 root: root.to_owned(),
                 directory,
                 postgres: tokio::sync::OnceCell::new(),
@@ -494,6 +511,24 @@ impl SharedState {
 
     pub fn config(&self) -> &StateConfig {
         &self.inner.config
+    }
+
+    pub(crate) fn replicated_binding(&self) -> Option<&str> {
+        self.inner
+            .replication
+            .as_ref()
+            .map(|value| value.deployment_id.as_str())
+    }
+
+    pub(crate) async fn bootstrap_replicated(&self) -> Result<()> {
+        let binding = self.replicated_binding().ok_or(HostedError::Config(
+            "init-state requires an explicit replicated workspace deployment",
+        ))?;
+        // Serving replicas never call this. Replacing a lost database must be
+        // an explicit operator action, followed by the empty-namespace check.
+        postgres::PgStore::open_replicated(self.config(), binding, self.inner.emit_events, true)
+            .await?;
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -1063,10 +1098,10 @@ impl StateDocument {
                             .bytes()
                             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
                 })
-                || serde_json::to_vec(&grant.data).map_or(true, |bytes| bytes.len() > 64 * 1024)
             {
                 return Err(HostedError::Unavailable);
             }
+            grant.validate_payload()?;
         }
         for (id, cursor) in &self.cursors {
             validate_id(id)?;
@@ -1094,8 +1129,11 @@ impl StateDocument {
                 || object
                     .version
                     .as_ref()
-                    .is_some_and(|value| value.len() > 2048)
-                || object.etag.as_ref().is_some_and(|value| value.len() > 2048)
+                    .is_some_and(|value| value.len() > MAX_PROVIDER_REFERENCE_BYTES)
+                || object
+                    .etag
+                    .as_ref()
+                    .is_some_and(|value| value.len() > MAX_PROVIDER_REFERENCE_BYTES)
             {
                 return Err(HostedError::Unavailable);
             }

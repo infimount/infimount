@@ -1,10 +1,10 @@
--- Version 2. Indexed embedded metadata. BEGIN IMMEDIATE serializes mutations,
+-- Version 3. Indexed embedded metadata. BEGIN IMMEDIATE serializes mutations,
 -- while WAL readers retain snapshots. The service lifetime lock owns local
 -- staging. Database, WAL and shared-memory sidecars stay on local Linux storage.
 
 CREATE TABLE IF NOT EXISTS infimount_metadata (
     singleton INTEGER PRIMARY KEY DEFAULT 1 CHECK (singleton = 1),
-    schema_version INTEGER NOT NULL CHECK (schema_version = 2),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 3),
     binding TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     initialized INTEGER NOT NULL,

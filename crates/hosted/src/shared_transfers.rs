@@ -355,6 +355,7 @@ impl SharedTransfers {
         size: u64,
         sha256: &str,
         content_type: Option<&str>,
+        display_name: Option<&str>,
         expires_at: u64,
     ) -> Result<Value> {
         use crate::workspace_auth::{normalize_path, validate_revision, WorkspaceOperation};
@@ -362,6 +363,7 @@ impl SharedTransfers {
         if let Some(expected) = expected_revision {
             validate_revision(expected)?;
         }
+        scope.validate_upload(path, expected_revision, display_name)?;
         let path = normalize_path(path)?;
         validate_content_type(content_type)?;
         if sha256.len() != 64
@@ -392,6 +394,7 @@ impl SharedTransfers {
                 || workspace.mutation.path != path
                 || workspace.mutation.expected_revision.as_deref() != expected_revision
                 || workspace.mutation.operation_id != operation_id
+                || workspace.mutation.display_name.as_deref() != display_name
                 || data.size != size
                 || data.sha256 != sha256
                 || data.content_type.as_deref() != content_type
@@ -433,6 +436,7 @@ impl SharedTransfers {
         let mutation = crate::state::WorkspaceMutation {
             scope_key,
             path,
+            display_name: display_name.map(str::to_owned),
             expected_revision: expected_revision.map(str::to_owned),
             operation_id: operation_id.to_owned(),
             revision: Uuid::new_v4().to_string(),
@@ -444,21 +448,13 @@ impl SharedTransfers {
             WorkspaceOperation::Write,
         )?;
         StoragePlane::check_content_type(&object, content_type)?;
-        tx.reserve(
-            operation_id,
-            ReservationRecord {
-                kind: ReservationKind::Upload,
-                owner: context.principal.owner_key(),
-                storage_id: object.storage.record.id.clone(),
-                path: object.relative.clone(),
-                size_bytes: size,
-                sha256: sha256.to_owned(),
-                expires_at,
-                phase: ReservationPhase::Reserved,
-            },
-            &self.storage.config().limits,
-        )
-        .await?;
+        let publication_head = mutation.validate_publication_metadata(
+            &object.storage.record.id,
+            &object.relative,
+            size,
+            sha256,
+            content_type,
+        )?;
         let data = TransferData {
             audit_identity: AuditIdentity::from_principal(context.principal),
             size,
@@ -481,6 +477,22 @@ impl SharedTransfers {
             kind: "upload".into(),
             data: encode(&data)?,
         };
+        publication_head.validate_completed_grant_metadata(&grant, false)?;
+        tx.reserve(
+            operation_id,
+            ReservationRecord {
+                kind: ReservationKind::Upload,
+                owner: context.principal.owner_key(),
+                storage_id: object.storage.record.id.clone(),
+                path: object.relative,
+                size_bytes: size,
+                sha256: sha256.to_owned(),
+                expires_at,
+                phase: ReservationPhase::Reserved,
+            },
+            &self.storage.config().limits,
+        )
+        .await?;
         tx.put_grant(operation_id, grant.clone()).await?;
         tx.commit().await?;
         Ok(workspace_upload_response(

@@ -1,5 +1,9 @@
 # PostgreSQL metadata with durable local staging
 
+This page describes the standalone state profile. For multiple service replicas,
+use the explicit [replicated workspace profile](replicated-agent-workspaces.md).
+Changing the metadata engine alone does not select that transfer protocol.
+
 Use `state.mode: "postgres"` to keep indexed metadata in an operated PostgreSQL
 service. New standalone installations can use [bundled SQLite](hosted-sqlite-state.md)
 without an external database. The [complete example](../deploy/hosted/example-postgres-s3.json)

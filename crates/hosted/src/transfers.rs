@@ -33,6 +33,7 @@ struct Inner {
     entries: Mutex<HashMap<String, Arc<GrantEntry>>>,
     budget: Arc<Mutex<Budget>>,
     shared: Option<crate::shared_transfers::SharedTransfers>,
+    portable: Option<crate::portable_transfers::PortableTransfers>,
 }
 
 #[derive(Default)]
@@ -179,9 +180,22 @@ impl TransferManager {
     }
 
     pub fn with_issuer(storage: Arc<StoragePlane>, issuer: Option<DelegatedIssuer>) -> Self {
-        let shared = storage.shared().cloned().map(|state| {
-            crate::shared_transfers::SharedTransfers::new(storage.clone(), state, issuer.clone())
-        });
+        let portable = storage
+            .shared()
+            .filter(|state| state.replicated_binding().is_some())
+            .cloned()
+            .map(|state| crate::portable_transfers::PortableTransfers::new(storage.clone(), state));
+        let shared = storage
+            .shared()
+            .filter(|state| state.replicated_binding().is_none())
+            .cloned()
+            .map(|state| {
+                crate::shared_transfers::SharedTransfers::new(
+                    storage.clone(),
+                    state,
+                    issuer.clone(),
+                )
+            });
         let manager = Self {
             inner: Arc::new(Inner {
                 storage,
@@ -189,6 +203,7 @@ impl TransferManager {
                 entries: Mutex::new(HashMap::new()),
                 budget: Arc::new(Mutex::new(Budget::default())),
                 shared,
+                portable,
             }),
         };
         let weak = Arc::downgrade(&manager.inner);
@@ -203,6 +218,15 @@ impl TransferManager {
                     if let Ok(mut entries) = inner.entries.lock() {
                         entries.retain(|_, entry| entry.active());
                     };
+                    if let Some(portable) = &inner.portable {
+                        let timeout = Duration::from_secs(
+                            inner.storage.config().limits.request_timeout_seconds,
+                        );
+                        let result = tokio::time::timeout(timeout, portable.maintenance()).await;
+                        inner
+                            .storage
+                            .set_shared_health(matches!(result, Ok(Ok(()))));
+                    }
                     if let Some(shared) = &inner.shared {
                         let timeout = Duration::from_secs(
                             inner.storage.config().limits.request_timeout_seconds,
@@ -413,8 +437,25 @@ impl TransferManager {
         size: u64,
         sha256: &str,
         content_type: Option<&str>,
+        display_name: Option<&str>,
     ) -> Result<Value> {
         let (_, expires_at) = self.expiry(principal, None)?;
+        if let Some(portable) = &self.inner.portable {
+            return portable
+                .create_workspace_upload(
+                    AuditContext::new(principal, None),
+                    scope,
+                    path,
+                    expected_revision,
+                    operation_id,
+                    size,
+                    sha256,
+                    content_type,
+                    display_name,
+                    expires_at,
+                )
+                .await;
+        }
         self.inner
             .shared
             .as_ref()
@@ -428,6 +469,7 @@ impl TransferManager {
                 size,
                 sha256,
                 content_type,
+                display_name,
                 expires_at,
             )
             .await
@@ -439,6 +481,9 @@ impl TransferManager {
         scope: &crate::workspace_auth::WorkspaceScope,
         id: &str,
     ) -> Result<()> {
+        if let Some(portable) = &self.inner.portable {
+            return portable.ensure_workspace_scope(principal, scope, id).await;
+        }
         self.inner
             .shared
             .as_ref()
@@ -584,6 +629,9 @@ impl TransferManager {
     }
 
     pub async fn upload(&self, principal: &Principal, id: &str, body: Body) -> Result<Value> {
+        if let Some(portable) = &self.inner.portable {
+            return portable.upload(principal, id, body).await;
+        }
         if let Some(shared) = &self.inner.shared {
             return shared.upload(principal, id, body).await;
         }
@@ -750,6 +798,11 @@ impl TransferManager {
         requested: Option<&ActingFor>,
         acting_for: &mut Option<ActingFor>,
     ) -> Result<()> {
+        if let Some(portable) = &self.inner.portable {
+            return portable
+                .resolve_attribution(principal, id, requested, acting_for)
+                .await;
+        }
         if let Some(shared) = &self.inner.shared {
             return shared
                 .resolve_attribution(principal, id, requested, acting_for)
@@ -759,6 +812,9 @@ impl TransferManager {
     }
 
     pub async fn complete_upload(&self, principal: &Principal, id: &str) -> Result<Value> {
+        if let Some(portable) = &self.inner.portable {
+            return portable.complete(principal, id).await;
+        }
         if let Some(shared) = &self.inner.shared {
             return shared.complete(principal, id).await;
         }
@@ -846,6 +902,9 @@ impl TransferManager {
     }
 
     pub async fn abort_upload(&self, principal: &Principal, id: &str) -> Result<Value> {
+        if let Some(portable) = &self.inner.portable {
+            return portable.abort(principal, id).await;
+        }
         if let Some(shared) = &self.inner.shared {
             return shared.abort(principal, id).await;
         }
@@ -1452,6 +1511,7 @@ mod tests {
             state: Default::default(),
             events: Default::default(),
             workspace: None,
+            replication: None,
         });
         let storage = Arc::new(StoragePlane::new(config).unwrap());
         let manager = TransferManager::new(storage.clone());
@@ -2629,23 +2689,36 @@ mod tests {
         let (root, manager, alice, _, _issuer) =
             delegated_fixture(Mode::Valid, Duration::from_secs(1)).await;
         std::fs::write(root.path().join("users/alice/expiry.bin"), b"expired").unwrap();
-        let link = manager
-            .create_download(&alice, "/artifacts/users/alice/expiry.bin", Some(1))
-            .await
-            .unwrap();
-        let epoch = link["expires_at_unix_seconds"].as_u64().unwrap();
-        let remaining = (std::time::UNIX_EPOCH + Duration::from_secs(epoch))
-            .duration_since(std::time::SystemTime::now())
-            .unwrap_or_default();
-        tokio::time::sleep(remaining + Duration::from_millis(25)).await;
-        assert_eq!(
-            manager
-                .download(&alice, &id(&link, "download_id"), None)
+        for expire_epoch in [false, true] {
+            let link = manager
+                .create_download(&alice, "/artifacts/users/alice/expiry.bin", Some(30))
                 .await
-                .unwrap_err(),
-            HostedError::NotFound
-        );
-        assert_eq!(manager.inner.budget.lock().unwrap().bytes, 0);
+                .unwrap();
+            let download_id = id(&link, "download_id");
+            // Issue a live grant, then expire each clock independently. A
+            // one-second TTL can expire during issuance at an epoch boundary.
+            {
+                let mut entries = manager.inner.entries.lock().unwrap();
+                let entry = Arc::get_mut(entries.get_mut(&download_id).unwrap()).unwrap();
+                assert!(entry.active());
+                if expire_epoch {
+                    entry.expires_epoch = 0;
+                } else {
+                    entry.expires = Instant::now();
+                }
+            }
+            assert_eq!(
+                manager
+                    .download(&alice, &download_id, None)
+                    .await
+                    .unwrap_err(),
+                HostedError::NotFound
+            );
+            let budget = manager.inner.budget.lock().unwrap();
+            assert_eq!(budget.bytes, 0);
+            assert_eq!(budget.count, 0);
+            assert!(budget.owners.is_empty());
+        }
     }
 
     #[tokio::test]

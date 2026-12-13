@@ -25,9 +25,12 @@ on:
       - "scripts/qualify-hosted-postgres.py"
       - "scripts/qualify-hosted-sqlite.py"
       - "scripts/qualify-hosted-workspace.py"
+      - "scripts/qualify-hosted-replicated.py"
+      - "scripts/qualify-managed-nfs.sh"
       - "scripts/test-deepagents-workspace.py"
       - "python/infimount/**"
       - "python/tests/test_workspace.py"
+      - "python/tests/test_user_library.py"
       - "python/pyproject.toml"
       - "scripts/render-hosted-private-deployment.py"
       - "scripts/test-render-hosted-private-deployment.py"
@@ -57,9 +60,12 @@ on:
       - "scripts/qualify-hosted-postgres.py"
       - "scripts/qualify-hosted-sqlite.py"
       - "scripts/qualify-hosted-workspace.py"
+      - "scripts/qualify-hosted-replicated.py"
+      - "scripts/qualify-managed-nfs.sh"
       - "scripts/test-deepagents-workspace.py"
       - "python/infimount/**"
       - "python/tests/test_workspace.py"
+      - "python/tests/test_user_library.py"
       - "python/pyproject.toml"
       - "scripts/render-hosted-private-deployment.py"
       - "scripts/test-render-hosted-private-deployment.py"
@@ -130,7 +136,7 @@ jobs:
         with:
           key: hosted-data-plane-msrv
       - name: Install build dependencies
-        run: bash scripts/ci-apt-install.sh pkg-config libssl-dev openjdk-21-jre-headless postgresql-client
+        run: bash scripts/ci-apt-install.sh pkg-config libssl-dev openjdk-21-jre-headless postgresql-client nfs-kernel-server nfs-common
       - name: Check formatting
         run: |
           cargo +1.94.0 fmt --all
@@ -143,6 +149,7 @@ jobs:
         run: |
           test -n "$INFIMOUNT_TEST_POSTGRES_URL"
           cargo +1.94.0 test -p infimount_core --locked hosted_io::tests
+          cargo +1.94.0 test -p infimount_core --locked managed_file::tests
           cargo +1.94.0 test -p infimount_hosted --locked
       - uses: actions/setup-python@v6
         with:
@@ -160,6 +167,12 @@ jobs:
           pip install 'deepagents==0.7.49'
           python scripts/test-deepagents-workspace.py
           python scripts/qualify-hosted-workspace.py --binary target/debug/infimount-hosted --require-adapter --report hosted-workspace-acceptance.json
+      - name: Qualify PostgreSQL replicas with separate pod scratch
+        run: >-
+          python scripts/qualify-hosted-replicated.py --binary target/debug/infimount-hosted
+          --report hosted-replicated-acceptance.json
+      - name: Qualify managed content through independent NFS client mounts
+        run: bash scripts/qualify-managed-nfs.sh --report hosted-managed-nfs-acceptance.json
       - name: Qualify durable two-replica transfers, retention, quotas and events
         run: |
           python scripts/qualify-hosted-shared.py --binary target/debug/infimount-hosted --report hosted-shared-acceptance.json
@@ -207,6 +220,9 @@ jobs:
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-shared-s3.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-sqlite-s3.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-postgres-s3.json
+          cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-workspace-sqlite-file.json
+          cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-workspace-replicated-s3.json
+          cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-workspace-replicated-file.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-workspace-sqlite-s3.json
 
   container:

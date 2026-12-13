@@ -5,6 +5,7 @@ pub mod atomic_file;
 pub mod backup;
 pub mod config;
 pub mod hosted_io;
+pub mod managed_file;
 pub mod models;
 pub mod operations;
 pub mod registry;

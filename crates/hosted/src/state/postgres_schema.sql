@@ -1,11 +1,12 @@
--- Version 2. Tables are always qualified. The local staging binding and the
--- singleton metadata row are the coordination boundary for this single-node
--- backend. PostgreSQL does not fence local stage I/O or enable replicas.
+-- Version 3. Qualified tables hold immutable publication generations, workspace
+-- heads, library metadata and accounting. Standalone stages retain a local
+-- binding. Portable workspace replicas use one stable deployment binding and
+-- the shared content retirement-fence protocol.
 CREATE SCHEMA IF NOT EXISTS infimount_state;
 
 CREATE TABLE IF NOT EXISTS infimount_state.metadata (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    schema_version integer NOT NULL CHECK (schema_version = 2),
+    schema_version integer NOT NULL CHECK (schema_version = 3),
     binding text NOT NULL,
     fingerprint text NOT NULL,
     initialized boolean NOT NULL,

@@ -14,7 +14,7 @@ import math
 import ssl
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -36,9 +36,12 @@ _ERROR_MESSAGES = {
 class WorkspaceError(Exception):
     """Stable error code without tokens, server responses, or credential URLs."""
 
-    def __init__(self, code: str, *, operation_id: str | None = None) -> None:
+    def __init__(
+        self, code: str, *, operation_id: str | None = None, file_id: str | None = None,
+    ) -> None:
         self.code = code if code in _ERROR_MESSAGES else "internal_error"
         self.operation_id = operation_id
+        self.file_id = file_id
         super().__init__(_ERROR_MESSAGES[self.code])
 
 
@@ -58,6 +61,25 @@ class WorkspaceScope:
 
 
 @dataclass(frozen=True)
+class UserLibraryScope:
+    """User-owned originals, independent of any agent or conversation.
+
+    The gateway derives this identity from its authenticated user session. The
+    explicit kind cannot be confused with a missing or specially named agent.
+    """
+
+    user_issuer: str
+    tenant: str
+    user_subject: str
+    kind: str = field(default="user_library", init=False)
+
+    def __post_init__(self) -> None:
+        for value in (self.user_issuer, self.tenant, self.user_subject):
+            if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
+                raise ValueError("Library identity components must be nonempty strings.")
+
+
+@dataclass(frozen=True)
 class WorkspaceMetadata:
     path: str
     revision: str | None
@@ -66,6 +88,7 @@ class WorkspaceMetadata:
     sha256: str | None = None
     content_type: str | None = None
     updated_at_unix_seconds: int | None = None
+    display_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +125,16 @@ def _revision(value: Any, *, optional: bool = True) -> str | None:
     return value
 
 
+def _display_name(value: Any) -> str:
+    if (
+        not isinstance(value, str) or not value or value.strip() != value
+        or value in (".", "..") or "/" in value or "\\" in value
+        or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in value)
+    ):
+        raise WorkspaceError("invalid_request")
+    return value
+
+
 def _metadata(data: Mapping[str, Any]) -> WorkspaceMetadata:
     try:
         path = normalize_path(data["path"])
@@ -127,7 +160,12 @@ def _metadata(data: Mapping[str, Any]) -> WorkspaceMetadata:
         content_type = data.get("content_type")
         if content_type is not None and not isinstance(content_type, str):
             raise ValueError
-        return WorkspaceMetadata(path, revision, exists, size, digest, content_type, updated)
+        display_name = data.get("display_name")
+        if display_name is not None:
+            _display_name(display_name)
+        return WorkspaceMetadata(
+            path, revision, exists, size, digest, content_type, updated, display_name,
+        )
     except (KeyError, TypeError, ValueError, WorkspaceError):
         raise WorkspaceError("invalid_response") from None
 
@@ -143,7 +181,7 @@ class WorkspaceClient:
     def __init__(
         self,
         base_url: str,
-        scope: WorkspaceScope,
+        scope: WorkspaceScope | UserLibraryScope,
         token_provider: Callable[[], str],
         *,
         ssl_context: ssl.SSLContext | None = None,
@@ -162,8 +200,8 @@ class WorkspaceClient:
             port = parsed.port
         except ValueError:
             raise ValueError("Workspace base_url has an invalid port.") from None
-        if not isinstance(scope, WorkspaceScope) or not callable(token_provider):
-            raise TypeError("A WorkspaceScope and token provider are required.")
+        if not isinstance(scope, (WorkspaceScope, UserLibraryScope)) or not callable(token_provider):
+            raise TypeError("An explicit workspace or library scope and token provider are required.")
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive.")
         if type(page_size) is not int or page_size <= 0:
@@ -180,7 +218,7 @@ class WorkspaceClient:
         self._read_chunk_bytes = read_chunk_bytes
 
     @property
-    def scope(self) -> WorkspaceScope:
+    def scope(self) -> WorkspaceScope | UserLibraryScope:
         return self._scope
 
     def __repr__(self) -> str:
@@ -350,6 +388,7 @@ class WorkspaceClient:
     def write(
         self, path: str, content: bytes, *, expected_revision: str | None,
         operation_id: str | None = None, content_type: str | None = None,
+        display_name: str | None = None,
     ) -> WorkspaceMetadata:
         """Compare-and-swap a complete file through the authenticated upload flow."""
         canonical = normalize_path(path)
@@ -368,6 +407,12 @@ class WorkspaceClient:
         }
         if content_type is not None:
             arguments["content_type"] = content_type
+        if isinstance(self.scope, UserLibraryScope):
+            if expected_revision is not None:
+                raise WorkspaceError("invalid_request")
+            arguments["display_name"] = _display_name(display_name)
+        elif display_name is not None:
+            raise WorkspaceError("invalid_request")
         try:
             grant = self._call("create_upload", **arguments)
             if grant.get("state") == "committed":
@@ -392,6 +437,7 @@ class WorkspaceClient:
                 result.path != canonical or not result.exists
                 or result.size_bytes != len(content)
                 or result.sha256 != arguments["sha256"]
+                or result.display_name != display_name
             ):
                 raise WorkspaceError("invalid_response")
             return result
