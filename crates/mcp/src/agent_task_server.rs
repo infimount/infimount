@@ -646,9 +646,11 @@ pub async fn serve_agent_task_stdio_with_limits(
         .map_err(|error| std::io::Error::other(error.message))?;
     let (stdin, stdout) = rmcp::transport::stdio();
     let running = service
-        .serve((
-            crate::runtime::BoundedStdioInput::new(stdin, byte_limits.max_request_bytes()),
-            stdout,
+        .serve(crate::legacy_handshake::LegacyHandshakeTransport::new(
+            rmcp::transport::async_rw::AsyncRwTransport::new_server(
+                crate::runtime::BoundedStdioInput::new(stdin, byte_limits.max_request_bytes()),
+                stdout,
+            ),
         ))
         .await
         .map_err(rmcp::RmcpError::from)?;

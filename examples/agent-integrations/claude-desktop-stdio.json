@@ -2,7 +2,7 @@
   "mcpServers": {
     "infimount": {
       "command": "infimount_mcp",
-      "args": ["--transport", "stdio"]
+      "args": ["serve", "--transport", "stdio"]
     }
   }
 }

@@ -13,8 +13,9 @@ the actual storage deployment before making the corresponding claim.
 
 ## Run the gate
 
-The VM must already have `nfs-kernel-server`, `nfs-common`, Rust, the hosted Python
-fixture dependencies, and the built `target/debug/infimount-hosted` executable.
+The VM must already have `nfs-kernel-server`, `nfs-common`, `strace`, Rust 1.94.0,
+the hosted Python fixture dependencies, and the built
+`target/debug/infimount-hosted` executable.
 Provide the PostgreSQL qualification URL in `INFIMOUNT_TEST_POSTGRES_URL`, or one
 of the admin URL/DSN aliases accepted by the replicated harness. The database
 identity must be allowed to create and remove isolated test databases. The
@@ -52,13 +53,52 @@ recommendation. The Linux NFS manual describes consistency risks when multiple
 independent caches operate on mutable files. Infimount's managed content uses
 immutable revisions and its own publication and retirement protocol.
 
+## Required NFS client behavior
+
+The 2026-12-13 audit reproduced a Linux client defect during concurrent directory
+creation. One mount cached a missing directory, another created it, and the
+first received `EEXIST` from `mkdirat` followed by `ENOENT` from `openat` for that
+same directory. Refreshing the pinned parent with `statx` did not invalidate the
+incorrect negative entry. The upstream fix is
+[NFS: Fix stale negative cache on failed nfs_mkdir](https://github.com/torvalds/linux/commit/211cda4fdf33011cee39f8970c4625b207142d6b).
+It repairs the error path introduced in Linux 6.15 by dropping the stale dentry.
+
+The failure was reproduced on the Ubuntu 24.04 Actions image
+`20261129.29`. Its published Azure kernel is `7.0.0-1020-azure`. NFS qualification
+therefore has a separate Ubuntu 22.04 job, whose maintained image uses the
+pre-regression Linux 6.8 client. Other hosted and container gates remain on
+Ubuntu 24.04. The NFS job keeps the same independent caches, mount options and
+race assertions. It records the actual running kernel rather than treating the
+runner label as proof.
+
+This runner choice is a qualification profile, not a requirement to deploy
+Ubuntu 22.04. Move the job to a newer runner after its client carries the fix
+and the identical cached-mount gate passes.
+
+Use an unaffected client kernel or a kernel carrying that fix, and qualify the
+actual deployment's mounts. The fix is present in upstream stable Linux
+`v6.18.61`. A numerically newer kernel is not sufficient evidence because other
+stable branches and vendor backports differ. Infimount does not work around a
+broken namespace by weakening descriptor confinement, disabling lookup caches,
+sleeping or hiding a failed race behind a test retry.
+
+For an existing deployment, reserve a disposable service-owned test directory
+visible through two independent mounts of the same export, and run the core
+gate with `INFIMOUNT_TEST_MANAGED_FILE_ROOT` and
+`INFIMOUNT_TEST_MANAGED_FILE_PEER` pointing to those mounts. These variables
+must never point to content that another system may concurrently mutate. The
+tests create and remove their own unique child directories. Follow with the
+replicated process harness against the chosen test content root and disposable
+PostgreSQL database. The loopback fixture alone does not replace that test.
+
 ## Cache and open-file semantics
 
 The gate keeps ordinary NFS attribute and lookup caching enabled. The managed
 namespace refreshes pinned directory and inode metadata with Linux
 `statx(AT_EMPTY_PATH | AT_STATX_FORCE_SYNC)` before inspecting namespace entries
-or link counts. A directory refresh makes a peer's changes visible before a
-cached lookup is used. A regular-file refresh prevents an old link count from
+or link counts. On qualified clients, a directory refresh makes a peer's changes
+visible before a cached lookup is used. It cannot repair the failed-mkdir kernel
+defect described above. A regular-file refresh prevents an old link count from
 being mistaken for an unauthorized hard link. Linux and the mounted filesystem
 must implement this synchronized metadata operation. Failure is returned to the
 caller, without substituting stale cached metadata.
@@ -88,6 +128,10 @@ under its own authenticated export and network policy.
 
 The core tests cover confined paths, independent provider instances, immutable
 publication, pinned reads, interrupted hard-link installation, and retirement.
+The identical-payload publication race repeats across 64 fresh namespaces. The
+NFS fixture also captures namespace syscalls for that test and prints their tail
+on failure, so a transient error can be traced without accepting a successful
+retry as a fix. Kernel and mount details are printed before the tests.
 The replicated harness covers cross-process completion, head comparisons,
 process loss, delayed writes, cancellation, expiry, original user uploads, and
 database binding. Test cases create and remove only their own subdirectories.
@@ -107,5 +151,8 @@ Primary references:
 - [Linux NFS mount and cache behavior](https://man7.org/linux/man-pages/man5/nfs.5.html)
 - [Synchronized descriptor metadata with statx](https://man7.org/linux/man-pages/man2/statx.2.html)
 - [Linux NFS unlink and deferred sillyrename behavior](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/nfs/dir.c)
+- [Failed-mkdir negative-cache fix in Linux 6.18.61](https://github.com/gregkh/linux/blob/v6.18.61/fs/nfs/dir.c)
+- [Ubuntu 24.04 runner image used by the failing diagnostic](https://github.com/actions/runner-images/blob/ubuntu24/20261129.29/images/ubuntu/Ubuntu2404-Readme.md)
+- [Ubuntu 22.04 runner image and maintained kernel profile](https://github.com/actions/runner-images/blob/ubuntu22/20261207.385/images/ubuntu/Ubuntu2204-Readme.md)
 - [Linux export options](https://man7.org/linux/man-pages/man5/exports.5.html)
 - [Adding and removing an explicit runtime export](https://man7.org/linux/man-pages/man8/exportfs.8.html)

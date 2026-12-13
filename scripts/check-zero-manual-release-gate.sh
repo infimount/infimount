@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RELEASE_WORKFLOW="$ROOT_DIR/.github/workflows/release.yml"
+DEPENDENCY_WORKFLOW="$ROOT_DIR/.github/workflows/deps-audit.yml"
 POST_RELEASE_WORKFLOW="$ROOT_DIR/.github/workflows/post-release.yml"
 SYNC_VERSION_WORKFLOW="$ROOT_DIR/.github/workflows/sync-version-after-release.yml"
 CANDIDATE_WORKFLOW="$ROOT_DIR/.github/workflows/prepare-release-candidate.yml"
@@ -50,11 +51,15 @@ extract_job_block() {
 require_job_needs() {
   local job=$1
   local dependency=$2
-  # The workflow itself carries the authoritative needs graph. Keep this
-  # portable smoke check focused on both declarations being present; actionlint
-  # and GitHub's workflow parser validate the graph syntax separately.
   require_file_contains "$RELEASE_WORKFLOW" "  ${job}:"
-  require_file_contains "$RELEASE_WORKFLOW" "      - ${dependency}"
+  # Inspect this job's own needs, including inline lists. Finding the dependency
+  # elsewhere in the workflow does not make a failing gate block publication.
+  node - "$dependency" "$(extract_job_block "$job")" <<'NODE' || fail "$job must depend on $dependency"
+const [dependency, block] = process.argv.slice(2);
+const needs = block.match(/^    needs:[ \t]*([^\n]*(?:\n      - [^\n]*)*)/m);
+const values = needs?.[1].replace(/[\[\],]/g, " ").replace(/^      - /gm, " ").trim().split(/\s+/) ?? [];
+if (!values.includes(dependency)) process.exit(1);
+NODE
 }
 
 required_gates=(
@@ -76,6 +81,19 @@ for build_job in build-linux build-macos build-windows; do
   for gate in "${required_gates[@]}"; do
     require_job_needs "$build_job" "$gate"
   done
+done
+
+# GITHUB_TOKEN-created tags do not trigger an independent tag-push workflow.
+# Keep fresh audits inside the release dependency graph for every entry point.
+require_file_contains "$DEPENDENCY_WORKFLOW" "  workflow_call:"
+audit_job="$(extract_job_block release-dependency-gate)"
+grep -Fxq '    uses: ./.github/workflows/deps-audit.yml' <<<"$audit_job" ||
+  fail "release-dependency-gate must invoke the canonical dependency audit"
+require_job_needs create-release release-dependency-gate
+for gated_job in release-dependency-gate create-release; do
+  if grep -Eq '^    (if|continue-on-error):' <<<"$(extract_job_block "$gated_job")"; then
+    fail "$gated_job must retain default successful-dependency gating"
+  fi
 done
 
 required_release_commands=(

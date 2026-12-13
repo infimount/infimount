@@ -19,6 +19,7 @@ on:
       - "deploy/hosted/**"
       - "scripts/qualify-hosted-data-plane.py"
       - "scripts/qualify-hosted-process.py"
+      - "scripts/qualify-mcp-clients.py"
       - "scripts/qualify-hosted-keycloak.py"
       - "scripts/qualify-hosted-presign.py"
       - "scripts/qualify-hosted-shared.py"
@@ -54,6 +55,7 @@ on:
       - "deploy/hosted/**"
       - "scripts/qualify-hosted-data-plane.py"
       - "scripts/qualify-hosted-process.py"
+      - "scripts/qualify-mcp-clients.py"
       - "scripts/qualify-hosted-keycloak.py"
       - "scripts/qualify-hosted-presign.py"
       - "scripts/qualify-hosted-shared.py"
@@ -136,7 +138,7 @@ jobs:
         with:
           key: hosted-data-plane-msrv
       - name: Install build dependencies
-        run: bash scripts/ci-apt-install.sh pkg-config libssl-dev openjdk-21-jre-headless postgresql-client nfs-kernel-server nfs-common strace
+        run: bash scripts/ci-apt-install.sh pkg-config libssl-dev openjdk-21-jre-headless postgresql-client
       - name: Check formatting
         run: |
           cargo +1.94.0 fmt --all
@@ -154,14 +156,18 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install pinned disposable S3 emulator
-        run: pip install 'moto[server,s3]==5.2.6'
+      - name: Install pinned S3 emulator and MCP clients
+        run: pip install 'moto[server,s3]==5.2.6' 'mcp==2.3.0' 'openai-agents==0.27.0'
       - name: Qualify S3 without cloud credentials
         run: python scripts/qualify-hosted-data-plane.py
       - name: Exercise the production process through TLS and OAuth
         run: |
           cargo +1.94.0 build -p infimount_hosted --locked
           python scripts/qualify-hosted-process.py --binary target/debug/infimount-hosted --report hosted-process-acceptance.json
+      - name: Qualify current MCP clients through hosted TLS and OAuth
+        run: >-
+          python scripts/qualify-mcp-clients.py --hosted-binary target/debug/infimount-hosted
+          --report hosted-mcp-clients-acceptance.json
       - name: Qualify scoped workspace backend and trusted sandbox handoff
         run: |
           pip install 'deepagents==0.7.49'
@@ -171,8 +177,6 @@ jobs:
         run: >-
           python scripts/qualify-hosted-replicated.py --binary target/debug/infimount-hosted
           --report hosted-replicated-acceptance.json
-      - name: Qualify managed content through independent NFS client mounts
-        run: bash scripts/qualify-managed-nfs.sh --report hosted-managed-nfs-acceptance.json
       - name: Qualify durable two-replica transfers, retention, quotas and events
         run: |
           python scripts/qualify-hosted-shared.py --binary target/debug/infimount-hosted --report hosted-shared-acceptance.json
@@ -224,6 +228,52 @@ jobs:
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-workspace-replicated-s3.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-workspace-replicated-file.json
           cargo +1.94.0 run -p infimount_hosted --locked -- check --config deploy/hosted/example-workspace-sqlite-s3.json
+
+  managed-nfs:
+    name: Managed files on cached Linux NFS
+    # This maintained image uses the pre-regression Linux 6.8 client. The
+    # current Ubuntu 24/26 Azure kernel has the failed-mkdir negative-dentry
+    # defect documented in docs/managed-nfs-qualification.md. Keep ordinary
+    # lookup/attribute caching and require the same cross-mount race tests.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17.12
+        env:
+          POSTGRES_DB: infimount_test
+          POSTGRES_USER: infimount_test
+          POSTGRES_PASSWORD: synthetic-postgres-qualification
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U infimount_test -d infimount_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      INFIMOUNT_TEST_POSTGRES_URL: postgresql://infimount_test:synthetic-postgres-qualification@127.0.0.1:5432/infimount_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned Rust
+        uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: hosted-managed-nfs-msrv
+      - name: Install build and NFS fixture dependencies
+        run: bash scripts/ci-apt-install.sh pkg-config libssl-dev postgresql-client nfs-kernel-server nfs-common strace
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install pinned process fixture dependencies
+        run: pip install 'moto[server,s3]==5.2.6'
+      - name: Build the hosted executable
+        run: cargo +1.94.0 build -p infimount_hosted --locked
+      - name: Qualify managed content through independent NFS client mounts
+        run: bash scripts/qualify-managed-nfs.sh --report hosted-managed-nfs-acceptance.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hosted-managed-nfs-acceptance
+          path: hosted-managed-nfs-acceptance.json
+          if-no-files-found: error
 
   container:
     name: Native container (${{ matrix.arch }})

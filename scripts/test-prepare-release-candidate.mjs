@@ -509,6 +509,7 @@ test("workflow permissions, ordering and canonical release gates retain the inte
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const prepare = fs.readFileSync(path.join(root, ".github/workflows/prepare-release-candidate.yml"), "utf8");
   const release = fs.readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8");
+  const audit = fs.readFileSync(path.join(root, ".github/workflows/deps-audit.yml"), "utf8");
   assert.match(prepare, /permissions:\n  contents: read/);
   const publishInput = prepare.slice(prepare.indexOf("      publish:"), prepare.indexOf("\npermissions:"));
   assert.match(publishInput, /^      publish:/);
@@ -526,7 +527,15 @@ test("workflow permissions, ordering and canonical release gates retain the inte
   assert(signing.indexOf("check-release-ref") < signing.indexOf("Require updater signing and report platform signing status"));
   assert.match(signing, /EXPECTED_SHA: \$\{\{ inputs\.expected_sha \}\}/);
   const publication = release.slice(release.indexOf("  create-release:"));
-  assert.match(publication, /needs: \[build-linux, build-macos, build-windows, release-signing-preflight, release-hosted-gate, release-python-gate\]/);
+  assert.match(publication, /needs: \[build-linux, build-macos, build-windows, release-signing-preflight, release-dependency-gate, release-hosted-gate, release-python-gate\]/);
+  const dependencyGate = release.slice(release.indexOf("  release-dependency-gate:"), release.indexOf("  release-hosted-gate:"));
+  assert.match(dependencyGate, /^    uses: \.\/\.github\/workflows\/deps-audit\.yml$/m);
+  assert.doesNotMatch(dependencyGate, /^    (?:if|continue-on-error):/m);
+  assert.doesNotMatch(publication, /^    (?:if|continue-on-error):/m);
+  assert.match(audit, /^  workflow_call:$/m);
+  assert.match(audit, /run: cargo audit /);
+  assert.match(audit, /run: pnpm audit --prod --audit-level=high/);
+  assert.doesNotMatch(audit, /^\s+continue-on-error: true$/m);
   for (const [guard, mutation] of [
     ["Require unpublished release before registry writes", "Stage the exact qualified native images and combined digest"],
     ["Require unpublished release before draft writes", "Create validated draft release"],

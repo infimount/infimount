@@ -2,6 +2,10 @@
 
 Infimount is best used by coding agents through its MCP server. Keep Infimount as the storage boundary: configure storages in the desktop app, expose only the storages agents need, keep read-only mode on when possible, and let Infimount enforce path policies, confirmations, sessions, and audit logs.
 
+See the [harness compatibility matrix](agent-harness-compatibility.md) for the
+separate guarantees of MCP connections, hosted file backends and first-class
+Agent Task execution, including the versions actually qualified.
+
 ## Recommended setup
 
 1. Add and validate storage in Infimount.

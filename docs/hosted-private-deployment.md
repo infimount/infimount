@@ -1,7 +1,7 @@
 # Hosted service in a private or disconnected environment
 
-This guide deploys the optional hosted service using an operator-owned S3
-endpoint, private OAuth issuer/JWKS and private certificate authorities. It
+This guide deploys the optional hosted service using operator-owned storage,
+a private OAuth issuer/JWKS and private certificate authorities. It
 does not change the desktop browser. The deployment renderer produces complete
 Kubernetes resources from actual deployment values and validates the exact
 configuration with the production executable before writing them.
@@ -11,13 +11,15 @@ configuration with the production executable before writing them.
 | Input | Required value |
 | --- | --- |
 | Image | A qualified image mirrored into the private registry, referenced by its actual `@sha256:` digest |
-| Configuration | Valid hosted JSON with `listen: "0.0.0.0:8080"`, explicit non-loopback opt-in, private issuer/JWKS and S3 HTTPS endpoints |
+| Configuration | Valid hosted JSON with `listen: "0.0.0.0:8080"`, explicit non-loopback opt-in, private issuer/JWKS and HTTPS for configured S3 endpoints |
 | Trust | A PEM bundle containing the CA certificates for every configured private TLS dependency |
 | Credentials | An existing namespace Secret holding only the file or environment keys explicitly referenced by the configuration |
 | Registry access | An existing namespace image-pull Secret, and registry CA trust configured on cluster nodes |
 | Ingress | Namespace and pod labels for the gateway or TLS ingress that may reach port 8080 |
 | Egress | Exact dependency hostnames mapped to operator-verified RFC1918 or IPv6 ULA CIDRs |
-| Durable state | For `sqlite`, `shared_filesystem` or `postgres` mode, a persistent PVC with a local Linux filesystem and `state.root: "/data/state"`, used by one replica |
+| Standalone durable state | For `sqlite`, `shared_filesystem` or standalone `postgres` mode, a persistent PVC with a local Linux filesystem and `state.root: "/data/state"`, used by one replica |
+| Replicated state | Explicit workspace `replication` configuration, PostgreSQL, stable deployment ID and shared content, with disposable per-pod `emptyDir` scratch |
+| Managed file content | A separate `--content-pvc` mounted at `/data/content`, shared between nodes when replicas run on different nodes |
 
 Use the digest from the qualified mirrored artifact. Do not substitute a tag or
 invent a digest. Kubernetes image digests identify fixed image content, while
@@ -73,9 +75,9 @@ kubectl -n "${HOSTED_NAMESPACE:?target namespace required}" \
   rollout status deployment/infimount-hosted --timeout=180s
 ```
 
-This renderer supports S3 storage and **one replica**. For durable state, add
+For a standalone profile, the renderer supports **one replica**. For durable state, add
 `--state-pvc "$HOSTED_STATE_PVC"` using an actual provisioned PVC. The renderer
-rejects any other replica count and uses `Recreate`, including in shared-state
+rejects any other replica count in a standalone profile and uses `Recreate`, including in shared-state
 mode, so a normal rollout stops the old pod before starting its replacement.
 Updates therefore have a service interruption. Config and CA content hashes
 trigger a rollout when either input changes. State policy changes still require
@@ -94,9 +96,33 @@ the same durable local PVC but no database server, connection secret or database
 egress. The [SQLite guide](hosted-sqlite-state.md) includes offline upgrade to
 PostgreSQL. Existing configuration is not automatically converted.
 
-## Shared volume and replica behavior
+## Explicit replicated workspace deployment
 
-Use a PVC backed by a local Linux filesystem on node-local storage or a block
+The renderer also supports the [replicated workspace profile](replicated-agent-workspaces.md).
+Start with its S3 or managed-file example and configure the stable deployment ID
+and PostgreSQL connection. Add `--replicas` with the desired count. The renderer
+uses `RollingUpdate`, ordinary Service routing and per-pod disposable `emptyDir`
+runtime state. It rejects `--state-pvc` in this profile because scratch is not
+authoritative storage. Do not share scratch between replicas.
+
+For managed-file content, set the content root to `/data/content` and supply
+`--content-pvc` with the actual provisioned volume. Replicas scheduled on separate
+nodes need a shared filesystem that satisfies the managed-file publication,
+synchronization and retirement contract. Qualify the actual appliance and mount
+options. The [NFS fixture](managed-nfs-qualification.md) tests independent caches
+on one Linux host and does not certify multi-node or appliance failover.
+
+Initialize the replicated ledger once with `infimount-hosted init-state` using
+the same configuration, storage namespace and credentials before serving. The
+renderer does not run initialization in every pod. Existing standalone data is
+not converted by changing the replica count or adding `replication`. Preserve it
+until a deliberate migration has been validated. The replicated profile supports
+workspaces and user libraries with proxy delivery, not generic artifact grants,
+artifact webhooks or presigned workspace delivery.
+
+## Standalone state volume and replica behavior
+
+For standalone state and transfer stages, use a PVC backed by a local Linux filesystem on node-local storage or a block
 volume attached to one node. A CSI-provisioned block volume can satisfy this
 requirement. NFS, SMB/CIFS and object-store FUSE mounts are not qualified for
 state and staging, including with one replica. A `ReadWriteOnce` access mode
@@ -114,7 +140,7 @@ implementation has no fencing against a writer that loses a network filesystem
 lock, and its two-process tests use a local directory on one host. Cross-node
 locking, lock-loss recovery and fencing remain unqualified.
 
-Do not scale this deployment, enable an HPA or force a replacement while the old
+Do not scale a standalone deployment, enable an HPA or force a replacement while the old
 process might still be writing. Confirm that the old process has stopped, or
 fence its node and storage access, before recovering from an uncertain node
 failure. `Recreate` prevents ordinary rollout overlap but is not a fencing

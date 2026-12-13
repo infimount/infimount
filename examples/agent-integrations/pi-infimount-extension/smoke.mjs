@@ -9,17 +9,32 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const repoRoot = path.resolve(import.meta.dirname, "../../..");
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "infimount-pi-ext-"));
 const home = path.join(tempRoot, "home");
+const configRoot = path.join(home, process.platform === "win32" ? "infimount" : ".infimount");
 const storageRoot = path.join(tempRoot, "storage");
-fs.mkdirSync(path.join(home, ".infimount"), { recursive: true });
+fs.mkdirSync(configRoot, { recursive: true });
 fs.mkdirSync(path.join(storageRoot, "docs"), { recursive: true });
 fs.writeFileSync(path.join(storageRoot, "docs", "hello.txt"), "hello from Infimount MCP\n");
 
 const now = new Date().toISOString();
+const readTools = ["list_dir", "read_file", "search_paths", "generate_download_link"];
 fs.writeFileSync(
-  path.join(home, ".infimount", "storages.json"),
+  path.join(configRoot, "mcp_settings.json"),
+  JSON.stringify({
+    schemaVersion: 2,
+    enabled: true,
+    transport: "stdio",
+    bindAddress: "127.0.0.1",
+    port: 7331,
+    enabledTools: readTools,
+    securityBaselineVersion: 2,
+  }),
+);
+fs.writeFileSync(
+  path.join(configRoot, "storages.json"),
   JSON.stringify(
     [
       {
+        schema_version: 2,
         id: "11111111-1111-4111-8111-111111111111",
         name: "SmokeLocal",
         backend: "local",
@@ -27,6 +42,8 @@ fs.writeFileSync(
         enabled: true,
         mcp_exposed: true,
         read_only: true,
+        mcp_policy: { version: 2, default_access: "read_only" },
+        revision: 1,
         created_at: now,
         updated_at: now,
       },
@@ -37,7 +54,7 @@ fs.writeFileSync(
 );
 
 let command = process.env.INFIMOUNT_MCP_COMMAND;
-let args = ["--transport", "stdio"];
+const args = ["serve", "--transport", "stdio"];
 
 if (!command) {
   const build = spawnSync("cargo", ["build", "-q", "-p", "infimount_mcp"], {
@@ -57,7 +74,7 @@ const transport = new StdioClientTransport({
   cwd: repoRoot,
   env: {
     ...process.env,
-    HOME: home,
+    [process.platform === "win32" ? "APPDATA" : "HOME"]: home,
     RUST_LOG: "error",
   },
   stderr: "pipe",
@@ -80,9 +97,14 @@ try {
   await client.connect(transport);
 
   const tools = await client.listTools();
-  for (const name of ["list_dir", "read_file", "search_paths"]) {
+  for (const name of readTools) {
     if (!tools.tools.some((tool) => tool.name === name)) {
       throw new Error(`missing Infimount MCP tool: ${name}`);
+    }
+  }
+  for (const name of ["write_file", "delete_path", "move_path", "mkdir"]) {
+    if (tools.tools.some((tool) => tool.name === name)) {
+      throw new Error(`read-only fixture exposed mutating MCP tool: ${name}`);
     }
   }
 
