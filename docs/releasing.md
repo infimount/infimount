@@ -22,6 +22,14 @@ checksummed release. See [artifact distribution](artifact-distribution.md).
 These gates qualify packages and service behavior without deploying a cluster or
 running a paid live-provider pilot.
 
+Fresh Rust and production JavaScript dependency audits run inside the `Release`
+workflow through the reusable `Dependency Audit` workflow. The publisher requires
+that gate to succeed for both tag-push and explicitly dispatched releases.
+Independent tag-triggered audits are insufficient because tags created with
+`GITHUB_TOKEN` do not start another push-triggered workflow. The audit retains
+its documented, dependency-graph-checked exceptions. A passing audit does not
+mean that every dependency with an advisory has been upgraded.
+
 Optional local dry run before tagging:
 
 ```bash

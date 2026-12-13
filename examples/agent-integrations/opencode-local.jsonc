@@ -3,7 +3,7 @@
   "mcp": {
     "infimount": {
       "type": "local",
-      "command": ["infimount_mcp", "--transport", "stdio"],
+      "command": ["infimount_mcp", "serve", "--transport", "stdio"],
       "enabled": true,
       "timeout": 10000
     }

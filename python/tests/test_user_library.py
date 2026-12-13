@@ -254,6 +254,98 @@ class SelectedInputsDeepAgentsTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             InfimountBackend(self.library._client)
 
+    def test_actual_agent_graph_routes_inputs_and_reuses_files_across_threads(self):
+        """Run the real async harness with a deterministic model and fake HTTP.
+
+        This closes the gap between direct backend/middleware calls and graph
+        execution. It does not qualify a model provider or deployed service.
+        """
+        from deepagents import create_deep_agent
+        from deepagents.backends import CompositeBackend
+        from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+        from langchain_core.messages import AIMessage, ToolMessage
+        from langgraph.checkpoint.memory import InMemorySaver
+        from pydantic import Field
+        from infimount.deepagents import InfimountBackend
+
+        class ScriptedModel(FakeMessagesListChatModel):
+            bound_names: list[list[str]] = Field(default_factory=list)
+
+            def bind_tools(self, tools, **kwargs):
+                self.bound_names.append([
+                    tool.name if hasattr(tool, "name") else tool["name"] for tool in tools
+                ])
+                return self
+
+            def get_num_tokens_from_messages(self, messages, tools=None):
+                return 100
+
+        def call(name, arguments, call_id):
+            return AIMessage(content="", tool_calls=[{
+                "name": name, "args": arguments, "id": call_id, "type": "tool_call",
+            }])
+
+        async def scenario():
+            client = TestClient(self.service, agent=self.agent.agent_id)
+            backend = CompositeBackend(
+                default=InfimountBackend(client), routes={"/inputs/": self.backend},
+            )
+            model = ScriptedModel(responses=[
+                call("read_file", {"file_path": "/inputs/source/input.txt"}, "read-input"),
+                call("write_file", {
+                    "file_path": "/inputs/source/input.txt", "content": "overwrite original",
+                }, "deny-input-write"),
+                call("write_file", {
+                    "file_path": "/outputs/result.txt", "content": "saved output",
+                }, "write-output"),
+                call("read_file", {"file_path": "/outputs/result.txt"}, "read-output"),
+                AIMessage(content="done"),
+            ])
+            checkpointer = InMemorySaver()
+            agent = create_deep_agent(
+                model=model, backend=backend, checkpointer=checkpointer,
+            )
+            result = await agent.ainvoke(
+                {"messages": [{"role": "user", "content": "Process the selected input."}]},
+                {"configurable": {"thread_id": "first-session"}},
+            )
+            outcomes = [item for item in result["messages"] if isinstance(item, ToolMessage)]
+            self.assertEqual([item.status for item in outcomes], [
+                "success", "error", "success", "success",
+            ])
+            self.assertIn("first line", str(outcomes[0].content))
+            self.assertIn("forbidden", str(outcomes[1].content))
+            self.assertIn("saved output", str(outcomes[3].content))
+            self.assertEqual(self.inputs.read("/source/input.txt").content, b"first line\nsecond line")
+            self.assertEqual(client.read("/outputs/result.txt").content, b"saved output")
+            self.assertTrue(model.bound_names)
+            self.assertTrue(all("execute" not in names for names in model.bound_names))
+
+            # Graph history belongs to the checkpointer. Stable workspace
+            # ownership lets a fresh backend see files in a different thread.
+            fresh_model = ScriptedModel(responses=[
+                call("read_file", {"file_path": "/outputs/result.txt"}, "fresh-read"),
+                AIMessage(content="done"),
+            ])
+            fresh_agent = create_deep_agent(
+                model=fresh_model,
+                backend=InfimountBackend(TestClient(self.service, agent=self.agent.agent_id)),
+                checkpointer=checkpointer,
+            )
+            fresh_result = await fresh_agent.ainvoke(
+                {"messages": [{"role": "user", "content": "Read my previous output."}]},
+                {"configurable": {"thread_id": "second-session"}},
+            )
+            fresh_outcomes = [
+                item for item in fresh_result["messages"] if isinstance(item, ToolMessage)
+            ]
+            self.assertEqual(len(fresh_outcomes), 1)
+            self.assertEqual(fresh_outcomes[0].status, "success")
+            self.assertIn("saved output", str(fresh_outcomes[0].content))
+            self.assertEqual(len(checkpointer.storage), 2)
+
+        asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

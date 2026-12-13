@@ -50,7 +50,7 @@ let connectedClient: Client | undefined;
 
 function parseArgs(): string[] {
   const raw = process.env.INFIMOUNT_MCP_ARGS;
-  if (!raw) return ["--transport", "stdio"];
+  if (!raw) return ["serve", "--transport", "stdio"];
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) return parsed;
@@ -65,7 +65,7 @@ function childEnv(): Record<string, string> | undefined {
   if (!home) return undefined;
 
   return Object.fromEntries(
-    Object.entries({ ...process.env, HOME: home })
+    Object.entries({ ...process.env, [process.platform === "win32" ? "APPDATA" : "HOME"]: home })
       .filter((entry): entry is [string, string] => typeof entry[1] === "string"),
   );
 }

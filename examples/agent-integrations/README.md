@@ -2,6 +2,10 @@
 
 These examples show how to connect agents to Infimount through MCP.
 
+Enable Agent Access and explicitly expose a storage with a suitable path policy
+in Infimount first. Use the installed sidecar's absolute path if
+`infimount_mcp` is not on `PATH`. Explicit stdio arguments start with `serve`.
+
 - `claude-desktop-stdio.json`: stdio MCP server config.
 - `generic-http.json`: generic local HTTP MCP server config.
 - `opencode-local.jsonc`: OpenCode local stdio MCP config.

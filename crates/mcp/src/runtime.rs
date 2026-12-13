@@ -9,6 +9,7 @@ use axum::http::{header::AUTHORIZATION, Request, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
@@ -19,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::confirmation::ConfirmationManager;
+use crate::legacy_handshake::LegacyHandshakeTransport;
 use crate::registry::StorageRegistry;
 use crate::server::InfimountMcpServer;
 use crate::session::SessionManager;
@@ -200,7 +202,10 @@ pub async fn serve_stdio_with_limits(
     let service = InfimountMcpServer::new(ctx, enabled_tools);
     let (stdin, stdout) = rmcp::transport::stdio();
     let running = service
-        .serve((BoundedStdioInput::new(stdin, request_limit), stdout))
+        .serve(LegacyHandshakeTransport::new(AsyncRwTransport::new_server(
+            BoundedStdioInput::new(stdin, request_limit),
+            stdout,
+        )))
         .await
         .map_err(rmcp::RmcpError::from)
         .map_err(Box::new)?;

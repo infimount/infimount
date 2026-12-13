@@ -19,9 +19,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added opt-in bounded OTLP/HTTP JSON export of fixed-cardinality hosted counters and native Linux amd64/arm64 container release qualification, publication and digest provenance (#251).
 - Added an optional HTTPS delegated download-link issuer with a pinned platform origin, dedicated service credential, provisional grants and authenticated owner-bound redemption (#252).
 - Added a governed PyO3 package with explicit local/S3 configuration, policy and scope checks, binary operations, fail-closed confirmations, bounded audits, and native ABI3 wheel/source release qualification (#254).
+- Added indexed SQLite and PostgreSQL metadata, restart recovery, offline state migration, durable publication receipts, optional quotas, retention and event delivery.
+- Added scoped mutable agent workspaces with revision preconditions and tombstones, plus immutable user-upload libraries whose selected originals can be reused explicitly by multiple agents (#277, #279).
+- Added an explicit PostgreSQL replication profile with shared versioned S3 or managed Linux file content. Acknowledged uploads survive loss of the receiving pod and its scratch disk, and any replica can complete them (#279).
+- Added Python workspace and library clients, a pinned DeepAgents file backend, read-only selected-input routing and explicit sandbox materialize/commit synchronization. Login, agent membership and graph checkpoints remain application responsibilities.
+
+### Changed
+
+- Removed arbitrary configuration-count, directory-scan and staging-sweep ceilings. Indexed publication history is uncapped unless the operator chooses capacity policy. Operational request, concurrency and storage budgets remain explicit (#278).
+- Keep standalone artifact/SQLite profiles single replica. Multiple workspace replicas require explicit replication configuration and a qualified shared content backend, rather than only changing the metadata database.
 
 ### Fixed
 
+- Preserve the legacy stdio handshake when current MCP clients first probe `server/discover`. Qualify actual MCP Python and OpenAI Agents SDK clients against the sidecar and hosted TLS service.
+- Repair Pi, Claude Desktop and OpenCode example launch arguments, and qualify the Pi starter against the packaged sidecar.
+- Make the canonical dependency audit a required release publication dependency, including automated tag entry points.
+- Diagnose the Linux NFS failed-mkdir negative-cache regression with repeated cross-mount races and syscall evidence. Qualify managed files on an unaffected client and document the required upstream fix for affected kernels.
 - Preserve Unicode paths and safely reject malformed percent escapes in shared MCP path decoding.
 - Make the atomic-write failure fixture independent of host filesystem permissions.
 

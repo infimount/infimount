@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Ubuntu VM qualification, not an installer or a production export recipe.
-# Requires nfs-kernel-server, nfs-common, Cargo, the Python fixture dependencies,
+# Requires nfs-kernel-server, nfs-common, strace, Rust 1.94.0, the Python fixture dependencies,
 # a built hosted binary, and a disposable PostgreSQL admin URL in the test env.
 set -euo pipefail
 
@@ -46,7 +46,7 @@ if [[ $(uname -s) != Linux ]]; then
   echo "Managed NFS qualification requires a Linux VM." >&2
   exit 1
 fi
-for command in exportfs mount mount.nfs umount mountpoint findmnt systemctl cargo "$NFS_TEST_PYTHON"; do
+for command in exportfs mount mount.nfs umount mountpoint findmnt systemctl cargo strace "$NFS_TEST_PYTHON"; do
   if ! command -v "$command" >/dev/null 2>&1; then
     echo "Missing qualification dependency: $command" >&2
     exit 1
@@ -117,8 +117,11 @@ NFS_TEST_EXPORTED=true
 "$NFS_TEST_PYTHON" - "$NFS_TEST_PRIMARY" "$NFS_TEST_PEER" "$NFS_TEST_UID" <<'PY'
 import json
 import os
+import platform
 import subprocess
 import sys
+
+print("NFS client kernel: " + platform.release(), flush=True)
 
 roots = sys.argv[1:3]
 for root in roots:
@@ -133,7 +136,16 @@ PY
 cd -- "$NFS_REPO_ROOT"
 export INFIMOUNT_TEST_MANAGED_FILE_ROOT="$NFS_TEST_PRIMARY"
 export INFIMOUNT_TEST_MANAGED_FILE_PEER="$NFS_TEST_PEER"
-cargo test -p infimount_core managed_file::tests --locked
+# Compile before tracing so a failure tail contains namespace activity rather
+# than compiler output. Use the same pinned toolchain as the hosted release gate.
+cargo +1.94.0 test -p infimount_core managed_file::tests --no-run --locked
+if ! strace -f -qq -o "$NFS_TEST_FIXTURE/namespace.trace" \
+  -e trace=openat,statx,linkat,unlinkat,renameat,fsync,close,mkdirat \
+  cargo +1.94.0 test -p infimount_core managed_file::tests::same_payload_race_returns_one_portable_reference --locked; then
+  tail -n 350 "$NFS_TEST_FIXTURE/namespace.trace" >&2
+  exit 1
+fi
+cargo +1.94.0 test -p infimount_core managed_file::tests --locked
 "$NFS_TEST_PYTHON" scripts/qualify-hosted-replicated.py \
   --backend file --content-root "$NFS_TEST_PRIMARY" \
   --binary "$NFS_TEST_BINARY" --report "$NFS_TEST_REPORT"

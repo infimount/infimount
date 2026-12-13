@@ -187,6 +187,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
       - name: Install exact release MSRV (Rust 1.94)
         uses: dtolnay/rust-toolchain@1.94
         with:
@@ -206,6 +214,23 @@ jobs:
 
       - name: Prepare packaged MCP sidecar for Tauri tests and coverage
         run: bash scripts/build-mcp-sidecar.sh
+
+      - name: Install pinned MCP qualification clients
+        run: |
+          python -m pip install 'mcp==2.3.0' 'openai-agents==0.27.0'
+          npm ci --prefix examples/agent-integrations/pi-infimount-extension --ignore-scripts --no-audit --no-fund
+
+      - name: Qualify MCP SDK, OpenAI Agents and committed stdio examples
+        run: |
+          MCP_BINARY="$PWD/apps/desktop/src-tauri/binaries/mcp-$(rustc --print host-tuple)"
+          python scripts/qualify-mcp-clients.py --binary "$MCP_BINARY" --report mcp-clients-acceptance.json
+          INFIMOUNT_MCP_COMMAND="$MCP_BINARY" npm --prefix examples/agent-integrations/pi-infimount-extension run smoke
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: mcp-client-compatibility
+          path: mcp-clients-acceptance.json
+          if-no-files-found: error
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::result_large_err -A clippy::needless_borrows_for_generic_args
@@ -1033,6 +1058,11 @@ jobs:
           path: out/windows/*
           if-no-files-found: warn
 
+  release-dependency-gate:
+    name: Release Gate / Dependency Audit
+    needs: release-signing-preflight
+    uses: ./.github/workflows/deps-audit.yml
+
   release-hosted-gate:
     name: Release Gate / Hosted Service
     needs: release-signing-preflight
@@ -1049,7 +1079,7 @@ jobs:
 
   create-release:
     name: Validate and Publish Release
-    needs: [build-linux, build-macos, build-windows, release-signing-preflight, release-hosted-gate, release-python-gate]
+    needs: [build-linux, build-macos, build-windows, release-signing-preflight, release-dependency-gate, release-hosted-gate, release-python-gate]
     runs-on: ubuntu-latest
     permissions:
       contents: write

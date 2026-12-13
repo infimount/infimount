@@ -1,4 +1,4 @@
-# Infimount 0.8.2-rc.1: governed artifact integrations
+# Infimount 0.8.2-rc.1: artifact integrations and persistent agent files
 
 Release: https://github.com/infimount/infimount/releases/tag/v0.8.2-rc.1
 
@@ -7,9 +7,10 @@ become available after the canonical Release workflow publishes them. Publicatio
 and validation status are recorded by Release and Post Release Validation.
 **v0.8.1 remains the stable release.**
 
-The candidate covers the bounded artifact service and integration scope accepted
+The candidate covers the artifact service and integration scope accepted
 in [ADR 0012](adr/0012-hosted-artifact-data-plane.md) and
-[ADR 0013](adr/0013-artifact-integrations-and-distribution.md). Other planned work
+[ADR 0013](adr/0013-artifact-integrations-and-distribution.md), plus scoped files
+from [ADR 0016](adr/0016-scoped-agent-workspaces.md). Other planned work
 continues in the [v0.8.2 roadmap](roadmaps/v0.8.2-governed-agent-data-plane.md).
 
 ## Desktop MCP binary operations
@@ -25,7 +26,7 @@ continues in the [v0.8.2 roadmap](roadmaps/v0.8.2-governed-agent-data-plane.md).
 
 ## Optional hosted artifact service
 
-The separate `infimount-hosted` executable supports one Linux replica with a
+The standalone artifact profile of `infimount-hosted` supports one Linux replica with a
 dedicated confined filesystem or explicitly configured S3-compatible storage.
 The desktop remains independently usable with its existing local configuration.
 
@@ -44,6 +45,54 @@ Deployment remains explicit. Container images and Kubernetes examples do not
 create a public service, configure an identity provider or run a live-provider
 pilot. See the [hosted service guide](hosted-artifact-service.md) for configuration,
 single-replica operation, storage cleanup requirements and deployment boundaries.
+
+## Persistent user uploads and agent workspaces
+
+User uploads now have immutable IDs and revisions, with persisted metadata that
+can be listed after a new session or restart. The trusted application selects
+specific originals for each agent. Selection permits read access to those files
+without allowing that agent to enumerate the user's whole library. Reusing an
+original across agents creates separate selections, not permanent duplicate
+originals.
+
+Mutable workspace files use revision preconditions. Concurrent changes to the
+same logical file produce a conflict instead of silently replacing another
+writer's output. Deletion retains a tombstone so an older revision cannot become
+current again accidentally. Commits are per file, and listings are not atomic
+whole-workspace snapshots.
+
+Choose SQLite for a standalone service or PostgreSQL for operated metadata.
+Multiple replicas require the explicit PostgreSQL replication profile and shared
+versioned S3 or managed file content. That profile uses disposable pod scratch,
+acknowledges uploads only after shared content and Ready metadata are durable,
+and permits another replica to complete the same operation. Standalone artifact
+and SQLite configurations retain their single-replica contract.
+
+Managed file content is Linux-only and service-owned. Real cached NFS testing
+uses independent mounts on one Ubuntu VM. This does not certify arbitrary NFS
+clients. An unaffected or patched Linux NFS kernel is required because an
+upstream failed-mkdir cache defect was reproduced during qualification. See
+[the NFS client requirement](managed-nfs-qualification.md#required-nfs-client-behavior).
+The fixture also does not certify arbitrary storage
+appliances, separate client machines, server failover, SMB or object-store FUSE.
+The current qualification outcome and remaining deployment boundaries belong in
+the [workspace readiness matrix](proposals/agent-workspace-readiness.md).
+
+Python clients include an optional pinned DeepAgents file backend, read-only
+selected-input routing and explicit materialize/commit sandbox synchronization.
+These are separate from MCP connections and native agent execution. See the
+[harness compatibility matrix](agent-harness-compatibility.md) for exact claims.
+The consuming application still owns login, agent membership, saved selections,
+upload UI and conversation/graph checkpoints. S3 or NFS uses the service identity,
+with logical user ownership enforced by Infimount and the trusted gateway.
+
+Configuration-count and scan ceilings have been removed. Indexed publication
+history has no default application count cap. Optional operator capacity policy
+and bounded concurrent work remain available. These choices do not establish
+unlimited throughput. Metadata mutations still serialize their accounting.
+
+See [user uploads](user-upload-library.md), [hosted workspaces](hosted-agent-workspaces.md)
+and [replicated deployments](replicated-agent-workspaces.md) for the contracts.
 
 ## Delegated download links and hosted counters
 

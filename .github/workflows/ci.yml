@@ -147,6 +147,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -160,6 +168,23 @@ jobs:
 
       - name: Prepare bundled sidecar and checksum resource
         run: node scripts/prepare-mcp-sidecar.mjs
+
+      - name: Install pinned MCP qualification clients
+        run: |
+          python -m pip install 'mcp==2.3.0' 'openai-agents==0.27.0'
+          npm ci --prefix examples/agent-integrations/pi-infimount-extension --ignore-scripts --no-audit --no-fund
+
+      - name: Qualify MCP SDK, OpenAI Agents and committed stdio examples
+        run: |
+          MCP_BINARY="$PWD/apps/desktop/src-tauri/binaries/mcp-$(rustc --print host-tuple)"
+          python scripts/qualify-mcp-clients.py --binary "$MCP_BINARY" --report mcp-clients-acceptance.json
+          INFIMOUNT_MCP_COMMAND="$MCP_BINARY" npm --prefix examples/agent-integrations/pi-infimount-extension run smoke
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: mcp-client-compatibility
+          path: mcp-clients-acceptance.json
+          if-no-files-found: error
 
       - name: Check formatting
         run: cargo fmt --all -- --check
