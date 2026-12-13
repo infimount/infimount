@@ -31,16 +31,19 @@ sync are explicitly per-file operations.
 
 ## Authority
 
-The trusted platform gateway authenticates the end user with Keycloak and
-checks user-to-agent permission before constructing the fixed workspace context.
+The trusted platform gateway authenticates the end user with its identity
+provider and checks user-to-agent permission before constructing the fixed
+workspace context.
 Infimount accepts that context only from an exact configured gateway issuer,
 subject, service tenant and client, with dedicated workspace token scopes and
 an explicitly allowed end-user issuer and workspace tenant.
 
 This is trusted gateway delegation. It does not claim that Infimount has verified
 the end user's login token or independently queried the platform's membership
-database. The existing Keycloak service-account profile is unchanged.
-The acting_for field remains audit-only.
+database. The existing RFC 9068 RS256 and qualified Keycloak service-account
+profiles are unchanged. Keycloak is a provider option, independent of the backing
+storage's identity model. Storage uses service credentials and does not need
+per-user accounts or buckets. The acting_for field remains audit-only.
 
 The gateway credential, owner context and sandbox base-revision manifest remain
 in trusted application state. The model sees relative paths. The sandbox
@@ -94,6 +97,7 @@ one-replica Recreate guard stays in place.
   contract tests, plus a real hosted-process workspace qualification.
 - Existing artifact, Keycloak, confinement, container and migration gates remain.
 
-Actual iQ Studio login middleware and agent launcher integration must be verified
-in its own repository. That source is not available in the connected repository
-set used for this implementation.
+Each external application's login, agent authorization and sandbox integration
+must be verified through its deployed API/SDK behavior. This includes proprietary
+applications such as iQ Studio and does not require access to their source.
+

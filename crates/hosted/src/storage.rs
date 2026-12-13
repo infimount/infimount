@@ -1167,7 +1167,7 @@ impl StoragePlane {
     ) -> Result<Value> {
         validate_content_type(content_type)?;
         self.authorize(principal, path, McpOperation::Write)?;
-        let cap = self.config.limits.inline_bytes.min(4 * 1024 * 1024);
+        let cap = self.config.limits.inline_bytes;
         let bytes = match encoding {
             "utf-8" => {
                 if content.len() > cap {
@@ -1386,8 +1386,11 @@ impl StoragePlane {
                     continue;
                 }
             };
-            let mut scanned = 0;
-            while scanned < 4096 {
+            // Stream provider pages until exhaustion. A total scan cutoff here
+            // strands expired versions behind a persistent prefix of unrelated,
+            // live or undeletable entries. The maintenance deadline still bounds
+            // the elapsed work without imposing a namespace-size ceiling.
+            loop {
                 let entry = match entries.try_next().await {
                     Ok(Some(entry)) => entry,
                     Ok(None) => break,
@@ -1396,7 +1399,6 @@ impl StoragePlane {
                         break;
                     }
                 };
-                scanned += 1;
                 if entry.metadata().is_dir() {
                     continue;
                 }
@@ -1992,7 +1994,17 @@ mod presign_tests {
 
     #[tokio::test]
     async fn staging_sweep_continues_after_a_locked_version_and_preserves_live_keys() {
+        assert_staging_sweep_preserves_live_keys(0).await;
+    }
+
+    #[tokio::test]
+    async fn staging_sweep_reaches_expired_versions_beyond_the_old_scan_ceiling() {
+        assert_staging_sweep_preserves_live_keys(16).await;
+    }
+
+    async fn assert_staging_sweep_preserves_live_keys(padding_pages: usize) {
         use axum::http::{Method, StatusCode, Uri};
+        use std::sync::atomic::AtomicUsize;
 
         let expired = crate::presign::staging_key(1, &Uuid::new_v4().to_string()).unwrap();
         let other_expired = crate::presign::staging_key(2, &Uuid::new_v4().to_string()).unwrap();
@@ -2012,14 +2024,56 @@ mod presign_tests {
 <IsLatest>true</IsLatest><LastModified>2026-01-01T00:00:00Z</LastModified>
 <ETag>"unrelated"</ETag><Size>1</Size></Version></ListVersionsResult>"#
         );
+        // Real provider pagination: 16 full pages of unrelated entries precede
+        // the expired versions. Repeating a prefix-limited scan could never
+        // reach the final page, even after many maintenance passes.
+        let mut listings = HashMap::new();
+        let mut marker = String::new();
+        for page in 0..padding_pages {
+            let mut versions = String::new();
+            for index in page * 256..(page + 1) * 256 {
+                versions.push_str(&format!(
+                    r#"<Version><Key>.infimount-hosted-staging/00000000000000000000/operator-note-{index:05}</Key>
+<VersionId>unrelated-{index}</VersionId><IsLatest>true</IsLatest>
+<LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"unrelated"</ETag><Size>1</Size></Version>"#
+                ));
+            }
+            let last = (page + 1) * 256 - 1;
+            let next_marker =
+                format!(".infimount-hosted-staging/00000000000000000000/operator-note-{last:05}");
+            let page_listing = format!(
+                r#"<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Name>staging-fixture</Name><IsTruncated>true</IsTruncated>
+<NextKeyMarker>{next_marker}</NextKeyMarker><NextVersionIdMarker>unrelated-{last}</NextVersionIdMarker>
+{versions}</ListVersionsResult>"#
+            );
+            listings.insert(marker, page_listing);
+            marker = next_marker;
+        }
+        listings.insert(marker, listing);
+        let listings = Arc::new(listings);
+        let listed_pages = Arc::new(AtomicUsize::new(0));
+        let observed_pages = listed_pages.clone();
         let deletes = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let observed = deletes.clone();
         let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
-            let listing = listing.clone();
+            let listings = listings.clone();
             let observed = observed.clone();
+            let observed_pages = observed_pages.clone();
             async move {
                 match method {
-                    Method::GET => (StatusCode::OK, listing),
+                    Method::GET => {
+                        observed_pages.fetch_add(1, Ordering::SeqCst);
+                        let marker =
+                            url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                                .find(|(key, _)| key == "key-marker")
+                                .map(|(_, value)| value.into_owned())
+                                .unwrap_or_default();
+                        match listings.get(&marker) {
+                            Some(listing) => (StatusCode::OK, listing.clone()),
+                            None => (StatusCode::BAD_REQUEST, String::new()),
+                        }
+                    }
                     Method::DELETE => {
                         let query = uri.query().unwrap_or_default().to_owned();
                         observed
@@ -2074,6 +2128,7 @@ mod presign_tests {
             tokio::time::timeout(Duration::from_secs(5), plane.sweep_presigned_staging(100)).await;
         server.abort();
         assert_eq!(result.unwrap(), Err(HostedError::NotFound));
+        assert_eq!(listed_pages.load(Ordering::SeqCst), padding_pages + 1);
         let deletes = deletes.lock().unwrap();
         assert_eq!(deletes.len(), 3);
         for (key, version) in [

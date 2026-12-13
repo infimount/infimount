@@ -19,8 +19,6 @@ use crate::error::{HostedError, Result};
 
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_SECRET_BYTES: usize = 64 * 1024;
-const MAX_CONFIG_STORAGES: usize = 64;
-const MAX_CONFIG_GRANTS: usize = 1024;
 const STAGING_SEGMENT: &str = ".infimount-hosted-staging";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -221,16 +219,12 @@ impl HostedConfig {
                 "shared state requires S3 artifact storages",
             ));
         }
-        if self.storages.is_empty() || self.storages.len() > MAX_CONFIG_STORAGES {
-            return Err(HostedError::Config(
-                "storage count is outside the supported range",
-            ));
+        if self.storages.is_empty() {
+            return Err(HostedError::Config("at least one storage is required"));
         }
-        if (self.grants.is_empty() && self.workspace.is_none())
-            || self.grants.len() > MAX_CONFIG_GRANTS
-        {
+        if self.grants.is_empty() && self.workspace.is_none() {
             return Err(HostedError::Config(
-                "grant count is outside the supported range",
+                "artifact grants or workspace authority are required",
             ));
         }
         let mut ids = HashSet::new();
@@ -298,9 +292,6 @@ impl AuthConfig {
                 "authentication limits are outside the supported range",
             ));
         }
-        if self.service_clients.len() > MAX_CONFIG_GRANTS {
-            return Err(HostedError::Config("too many service token profiles"));
-        }
         let mut identities = HashSet::new();
         for client in &self.service_clients {
             if !valid_identity(&client.subject)
@@ -319,11 +310,17 @@ impl AuthConfig {
 
 impl Limits {
     pub fn validate(&self) -> Result<()> {
+        let inline_json_bytes = self
+            .inline_bytes
+            .div_ceil(3)
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_add(1024));
         if self.inline_bytes == 0
-            || self.inline_bytes > 4 * 1024 * 1024
             || self.json_bytes < 1024
-            || self.json_bytes > 6 * 1024 * 1024
-            || self.inline_bytes.div_ceil(3) * 4 + 1024 > self.json_bytes
+            // Inline JSON is buffered, so its configured envelope must fit a
+            // Rust allocation and the base64 expansion must not wrap.
+            || isize::try_from(self.json_bytes).is_err()
+            || inline_json_bytes.is_none_or(|bytes| bytes > self.json_bytes)
             || self.transfer_bytes < self.inline_bytes
             || self.principal_staging_bytes < self.transfer_bytes
             || self.staging_bytes < self.principal_staging_bytes
@@ -782,6 +779,69 @@ mod tests {
     }
 
     #[test]
+    fn configuration_collections_have_no_legacy_count_ceiling() {
+        let dir = TempDir::new().unwrap();
+        let mut config = fixture(dir.path());
+        let storage = config.storages[0].clone();
+        config.storages = (0..65)
+            .map(|index| {
+                let mut storage = storage.clone();
+                storage.record.id = format!("storage-{index}");
+                storage.record.name = format!("Artifacts {index}");
+                storage
+            })
+            .collect();
+        let grant = config.grants[0].clone();
+        config.grants = (0..1025)
+            .map(|index| {
+                let mut grant = grant.clone();
+                grant.storage_id = "storage-0".into();
+                grant.subject = format!("user-{index}");
+                grant.prefix = format!("tenant-a/user-{index}");
+                grant
+            })
+            .collect();
+        config.auth.service_clients = (0..1025)
+            .map(|index| ServiceClientProfile {
+                profile: ServiceTokenProfile::Keycloak,
+                subject: format!("service-{index}"),
+                client_id: format!("client-{index}"),
+                tenant: "tenant-a".into(),
+            })
+            .collect();
+
+        let bytes = serde_json::to_vec(&config).unwrap();
+        assert!(bytes.len() < MAX_CONFIG_BYTES);
+        let path = dir.path().join("hosted.json");
+        std::fs::write(&path, bytes).unwrap();
+        let loaded = HostedConfig::from_file(&path).unwrap();
+        assert_eq!(loaded.storages.len(), 65);
+        assert_eq!(loaded.grants.len(), 1025);
+        assert_eq!(loaded.auth.service_clients.len(), 1025);
+
+        let mut invalid = config.clone();
+        invalid.storages[64].record.id = config.storages[0].record.id.clone();
+        assert!(invalid.validate().is_err());
+        let mut invalid = config.clone();
+        invalid.grants[1024] = config.grants[0].clone();
+        assert!(invalid.validate().is_err());
+        let mut invalid = config.clone();
+        invalid.grants[1024].subject = "invalid\nsubject".into();
+        assert!(invalid.validate().is_err());
+        let mut invalid = config.clone();
+        invalid.auth.service_clients[1024] = config.auth.service_clients[0].clone();
+        assert!(invalid.validate().is_err());
+        let mut invalid = config.clone();
+        invalid.auth.service_clients[1024].tenant = "invalid\ntenant".into();
+        assert!(invalid.validate().is_err());
+        let mut invalid = config.clone();
+        invalid.storages.clear();
+        assert!(invalid.validate().is_err());
+        config.grants.clear();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn checked_in_deployment_examples_match_the_actual_schema() {
         for example in [
             include_str!("../../../deploy/hosted/example-local.json"),
@@ -980,7 +1040,7 @@ mod tests {
     fn quotas_bound_inline_memory_and_aggregate_staging() {
         let mut limits = Limits::default();
         limits.validate().unwrap();
-        limits.inline_bytes += 1;
+        limits.inline_bytes = limits.json_bytes;
         assert!(limits.validate().is_err());
         limits = Limits::default();
         limits.json_bytes = limits.inline_bytes;
@@ -996,6 +1056,41 @@ mod tests {
         assert!(limits.validate().is_err());
         limits = Limits::default();
         limits.grant_ttl_seconds = 901;
+        assert!(limits.validate().is_err());
+    }
+
+    #[test]
+    fn inline_budgets_can_exceed_previous_product_ceilings() {
+        let mut limits = Limits {
+            inline_bytes: 8 * 1024 * 1024,
+            json_bytes: 12 * 1024 * 1024,
+            ..Limits::default()
+        };
+        limits.validate().unwrap();
+        limits.json_bytes = limits.inline_bytes.div_ceil(3) * 4 + 1024;
+        limits.validate().unwrap();
+        limits.json_bytes -= 1;
+        assert!(limits.validate().is_err());
+    }
+
+    #[test]
+    fn inline_budgets_reject_envelope_overflow_and_unrepresentable_buffers() {
+        // Exercise both base64 multiplication and envelope addition overflow.
+        for inline_bytes in [usize::MAX, (usize::MAX / 4) * 3] {
+            let limits = Limits {
+                inline_bytes,
+                json_bytes: usize::MAX,
+                transfer_bytes: usize::MAX,
+                principal_staging_bytes: usize::MAX,
+                staging_bytes: usize::MAX,
+                ..Limits::default()
+            };
+            assert!(limits.validate().is_err());
+        }
+        let limits = Limits {
+            json_bytes: isize::MAX as usize + 1,
+            ..Limits::default()
+        };
         assert!(limits.validate().is_err());
     }
 

@@ -14,12 +14,12 @@ or qualified storage-service replicas.
 
 Start from [the SQLite workspace example](../deploy/hosted/example-workspace-sqlite-s3.json).
 Use a fresh dedicated state directory and an empty private S3 prefix. The service
-checks the prefix before initializing accounting. Configure the actual Keycloak
-realm, service-account subject, client ID, allowed workspace tenant and secrets.
-The example uses a Keycloak service profile and proxy uploads. For the private
-deployment renderer, use a separate namespace and fresh state PVC. Its container
-mount stays `/data/state`, while the underlying volume is dedicated to this
-workspace service.
+checks the prefix before initializing accounting. Configure the actual token
+issuer, signing-key endpoint, service-account subject, client ID, allowed workspace
+tenant and secrets. The example uses the qualified Keycloak service profile and
+proxy uploads. For the private deployment renderer, use a separate namespace and
+fresh state PVC. Its container mount stays `/data/state`, while the underlying
+volume is dedicated to this workspace service.
 
 State and staging require a local Linux filesystem with standard Linux flock
 semantics. Use a local disk or attached block volume. Do not place SQLite,
@@ -53,10 +53,16 @@ object storage configuration across the move.
 
 ## Ownership and authorization
 
-The platform is the trusted delegator. iQ Studio verifies the user's Keycloak
-login and checks that the user may run the selected agent. It then constructs
-one fixed workspace scope in server code. The model supplies only paths inside
-that scope.
+The application gateway is the trusted delegator. It authenticates the user with
+the application's identity provider and checks permission to run the selected
+agent. It then constructs one fixed workspace scope in server code. The model
+supplies only paths inside that scope.
+
+Keycloak is a qualified identity-provider profile, not a storage requirement.
+The hosted verifier also supports its documented RFC 9068 RS256 access-token
+contract. Another issuer must satisfy that contract, including the configured
+audience, claims and signing keys. This does not imply arbitrary JWT compatibility
+or an unauthenticated hosted mode.
 
 Infimount authenticates the gateway token and requires all of the following:
 
@@ -65,16 +71,17 @@ Infimount authenticates the gateway token and requires all of the following:
 - Corresponding read/write permission on that configured delegate.
 - The configured end-user issuer and explicitly allowed workspace tenant.
 
-Use client-credentials tokens for the listed gateway service account. Disable
-legacy token exchange and impersonation for that account, as required by the
-[Keycloak service profile](hosted-artifact-service.md). The profile continues to
-reject ID tokens and ordinary user tokens presented as the trusted service.
+Use client-credentials tokens for the listed gateway service account. When using
+the [Keycloak service profile](hosted-artifact-service.md), disable legacy token
+exchange and impersonation for that account. The profile continues to reject ID
+tokens and ordinary user tokens presented as the trusted service.
 
 The gateway service tenant may be `platform` while the workspace tenant is a
 customer tenant. Each allowed owner tenant needs an explicit delegate entry.
 The gateway still verifies current user-to-agent membership. Infimount does not
 independently authenticate the end-user assertion or query that membership
-store. See [the authority contract](proposals/workspace-gateway-authority.md).
+store. Sending an ordinary user token does not select a workspace automatically.
+See [the authority contract](proposals/workspace-gateway-authority.md).
 
 `acting_for` remains audit-only. An artifact `create` grant does not authorize
 workspace mutation. Workspace revisions are private even under an otherwise
@@ -87,6 +94,39 @@ processes. Recheck current authorization when supplying a fresh token for an
 operation. Scheduled runs obtain the owner tuple from a trusted job record and
 recheck the applicable permission. Recovery may finish an already accepted
 durable publication without reconstructing authorization from an audit label.
+
+## Storage without application users
+
+Workspace ownership belongs to Infimount's authorization and metadata model.
+The backing storage only needs to authenticate the service that accesses it.
+Infimount does not create a storage account, operating-system user or bucket for
+each application user. One private bucket and prefix can hold many workspaces.
+Hashed issuer, tenant, user and agent components separate physical revision keys,
+while SQL maps each scoped logical path to its current immutable revision.
+
+| Storage role | Current support | Requirement |
+| --- | --- | --- |
+| Workspace content | Versioned S3 through OpenDAL | Verified create-only writes, exact-version reads and deletion |
+| Metadata | SQLite or PostgreSQL | Transactional owner keys, revisions and accounting |
+| Transfer staging and local state files | Local Linux disk or attached block volume | Existing local ownership and `flock` behavior, one service process |
+| Workspace content on NFS or another mounted filesystem | Not implemented in the hosted workspace profile | Qualified immutable-file publication, confined paths, revision reads and recovery/cleanup |
+
+Core filesystem access through OpenDAL does not yet provide the hosted workspace
+contract for mounted storage. Such an adapter could use a service-owned directory
+without creating per-user filesystem accounts. It must establish durable
+create-only publication and safe deletion of the exact retired revision, including
+crash and concurrent-operation behavior. A vendor's product name alone does not
+establish these capabilities. Test the actual protocol and deployment.
+
+Using a network filesystem for content would be a separate feature from placing
+SQLite or the current local state/staging files there. The existing NFS, SMB and
+FUSE prohibition for those local files remains in force.
+
+Keep storage credentials with the Infimount service. Broad direct bucket access,
+a shared root mount, or a generic storage tool available to agents can bypass
+workspace authorization. Folder names and hashes do not enforce access by
+themselves. The current sandbox integration shares selected bytes through
+materialize and commit, keeping backend credentials outside the sandbox.
 
 ## DeepAgents integration
 
@@ -196,13 +236,24 @@ lifetimes remain in force. They bound one unit of work or protect resources.
 They are not throughput claims. DeepAgents also has its own configurable output
 and execution limits, separate from storage admission.
 
+Configured storage, grant, service-client, audit-client and quota/retention-rule
+collections have no independent entry-count ceilings. The configuration parser
+still bounds the size of one input file. Inline and JSON body budgets are
+operator-selected, with checked encoding and allocation arithmetic. Their
+defaults are resource choices, not measured provider capacity. Confined directory
+listing can continue beyond earlier scan cutoffs, and provider staging cleanup
+streams paginated results within its maintenance deadline.
+
 The repository's gates cover SQL mutation/recovery, trusted scope enforcement,
 the actual pinned DeepAgents protocol and the production hosted process through
 TLS and OAuth. The workspace process script also exercises both SQL backends and
 offline migration when PostgreSQL is available. It does not qualify the actual
 iQ Studio login middleware, membership database or sandbox launcher.
 
-The two remaining integration boundaries are explicit: verify the adapter in the
-actual iQ Studio repository and qualify cross-host service ownership/recovery
-before enabling storage-service replicas. The deployment renderer continues to
-refuse multiple replicas.
+An external application, including proprietary iQ Studio, can qualify the
+integration through the API and SDK without sharing its source. Verify stable
+ownership across sessions, denied cross-user and cross-agent requests, permission
+revocation and sandbox commits through the deployed application. This acceptance
+is separate from Infimount's own qualification. Cross-host service ownership and
+recovery still require implementation and qualification before enabling service
+replicas. The deployment renderer continues to refuse multiple replicas.

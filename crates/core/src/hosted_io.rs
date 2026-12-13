@@ -382,8 +382,9 @@ impl ConfinedRoot {
     }
 
     /// Apply child policy before opening the child or probing its metadata.
-    /// Offsets and the scan bound still count denied names, bounding sparse
-    /// listings without disclosing those names in the result or cursor.
+    /// Offsets count denied names without disclosing them in the result or
+    /// cursor. Sparse scans cooperate with the async runtime and have no
+    /// directory-size ceiling.
     pub async fn list_page_with_filter<F>(
         &self,
         relative: &str,
@@ -420,12 +421,12 @@ impl ConfinedRoot {
         let mut entries = Vec::new();
         for entry in names {
             let entry = entry?;
-            examined += 1;
-            if examined > 10_000 {
-                return Err(CoreError::Config(
-                    "confined listing scan limit reached".into(),
-                ));
-            }
+            examined = examined
+                .checked_add(1)
+                .ok_or_else(|| CoreError::Config("listing offset is not representable".into()))?;
+            // Also yield during offset skips and sparse policy-filtered scans.
+            // The page limit bounds results, not the size of the directory.
+            tokio::task::consume_budget().await;
             if examined <= offset {
                 continue;
             }
@@ -1309,6 +1310,72 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         root.list_page("", 0, 100).await.unwrap();
+        assert!(events.read(&mut buffer).unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn sparse_listing_pages_beyond_ten_thousand_without_opening_denied_children() {
+        use std::ffi::CString;
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = ConfinedRoot::open(temporary.path()).unwrap();
+        for index in 0..10_016 {
+            File::create(temporary.path().join(format!("entry-{index}.bin"))).unwrap();
+        }
+        // Native directory order is not sorted. Pick actual late entries from
+        // this unchanged directory so both the sparse first page and resumed
+        // pages must cross the former scan ceiling on every filesystem.
+        let tail = std::fs::read_dir(temporary.path())
+            .unwrap()
+            .skip(10_000)
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != STAGING_SEGMENT)
+            .take(4)
+            .collect::<Vec<_>>();
+        assert_eq!(tail.len(), 4);
+        let allowed = &tail[1..];
+        let denied_path = temporary.path().join(&tail[0]);
+        // A rejected child beyond the former ceiling must not be opened for
+        // metadata, just as with a small directory.
+        // SAFETY: supported flags, returned descriptor is newly owned.
+        let descriptor = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(descriptor >= 0);
+        // SAFETY: inotify_init1 returned this newly owned descriptor.
+        let mut events = unsafe { File::from_raw_fd(descriptor) };
+        let denied = CString::new(denied_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid inotify fd, NUL-terminated path, supported event mask.
+        assert!(
+            unsafe { libc::inotify_add_watch(events.as_raw_fd(), denied.as_ptr(), libc::IN_OPEN) }
+                >= 0
+        );
+        let mut offset = 0;
+        let mut paths = Vec::new();
+        loop {
+            let (page, next) = root
+                .list_page_with_filter("", offset, 1, |path| {
+                    allowed.iter().any(|name| name == path)
+                })
+                .await
+                .unwrap();
+            assert_eq!(page.len(), 1);
+            paths.push(page[0].path.clone());
+            if let Some(next) = next {
+                assert!(next > offset && next > 10_000);
+                offset = next;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(paths.as_slice(), allowed);
+        let mut buffer = [0_u8; 1024];
+        assert_eq!(
+            events.read(&mut buffer).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(File::open(&denied_path).unwrap());
         assert!(events.read(&mut buffer).unwrap() > 0);
     }
 
