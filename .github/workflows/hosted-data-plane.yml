@@ -35,6 +35,8 @@ on:
       - "scripts/qualify-hosted-postgres.py"
       - "scripts/qualify-hosted-sqlite.py"
       - "scripts/qualify-hosted-workspace.py"
+      - "scripts/probe-workspace-deployment.py"
+      - "scripts/test-workspace-deployment-probe.py"
       - "scripts/qualify-hosted-replicated.py"
       - "scripts/qualify-managed-nfs.sh"
       - "scripts/test-deepagents-workspace.py"
@@ -49,6 +51,7 @@ on:
       - "scripts/test-publish-hosted-images.py"
       - "docs/hosted-artifact-service.md"
       - "docs/hosted-private-deployment.md"
+      - "docs/studio-workspace-integration.md"
       - "docs/hosted-presigned-provider-profile.md"
       - "docs/hosted-shared-state.md"
       - "docs/hosted-postgres-state.md"
@@ -76,6 +79,8 @@ on:
       - "scripts/qualify-hosted-postgres.py"
       - "scripts/qualify-hosted-sqlite.py"
       - "scripts/qualify-hosted-workspace.py"
+      - "scripts/probe-workspace-deployment.py"
+      - "scripts/test-workspace-deployment-probe.py"
       - "scripts/qualify-hosted-replicated.py"
       - "scripts/qualify-managed-nfs.sh"
       - "scripts/test-deepagents-workspace.py"
@@ -90,6 +95,7 @@ on:
       - "scripts/test-publish-hosted-images.py"
       - "docs/hosted-artifact-service.md"
       - "docs/hosted-private-deployment.md"
+      - "docs/studio-workspace-integration.md"
       - "docs/hosted-presigned-provider-profile.md"
       - "docs/hosted-shared-state.md"
       - "docs/hosted-postgres-state.md"
@@ -218,6 +224,7 @@ jobs:
       - name: Qualify scoped workspace backend and trusted sandbox handoff
         run: |
           pip install 'deepagents==0.7.15' 'langgraph==1.3.3'
+          python scripts/test-workspace-deployment-probe.py
           python scripts/test-workspace-tools.py --framework langgraph
           python scripts/test-deepagents-workspace.py --deepagents-version 0.7.15
           python scripts/qualify-hosted-workspace.py --binary target/debug/infimount-hosted --require-adapter --deepagents-version 0.7.15 --report hosted-workspace-acceptance.json

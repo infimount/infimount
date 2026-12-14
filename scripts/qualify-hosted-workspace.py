@@ -885,6 +885,31 @@ def langgraph_integration(cluster, args, report):
     return {"version": installed, "transport": "real HTTPS", "model": "none", "checkpointer": "InMemorySaver fixture"}
 
 
+def deployed_probe_integration(cluster, report):
+    """Keep the operator CLI's scenario on the existing real-process gate."""
+    sys.path.insert(0, str(ROOT / "python"))
+    from infimount.workspace import WorkspaceScope
+
+    spec = importlib.util.spec_from_file_location(
+        "workspace_deployment_probe", ROOT / "scripts/probe-workspace-deployment.py",
+    )
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    evidence = probe.run_probe(
+        cluster.fixture.origin,
+        owner_scope=WorkspaceScope(**cluster.scope("deployment-probe-owner")),
+        foreign_user_scope=WorkspaceScope(**cluster.scope("deployment-probe-foreign")),
+        second_agent_scope=WorkspaceScope(**cluster.scope("deployment-probe-owner", "second-agent")),
+        token_provider=lambda: cluster.token_for(scope=WORKSPACE_SCOPES + " " + LIBRARY_SCOPES),
+        ssl_context=cluster.fixture.context,
+        read_chunk_bytes=cluster.config["limits"]["inline_bytes"],
+    )
+    if evidence["status"] != "passed":
+        raise AssertionError("deployed workspace probe failed: " + json.dumps(evidence))
+    record(report, "deployed CLI scenario passes through real HTTPS: pinned inputs, reconnect, stale conflicts, positively controlled owner isolation and exact-revision cleanup")
+    return evidence
+
+
 def adapter_integration(cluster, args, report):
     sys.path.insert(0, str(ROOT / "python"))
     from infimount.workspace import WorkspaceClient, WorkspaceScope, WorkspaceError
@@ -1002,6 +1027,7 @@ def run_backend(args, report, *, admin_url=None):
             user_library_metadata(cluster, results)
             user_library(cluster, results)
             adapter = adapter_integration(cluster, args, results)
+            adapter["deployment_probe"] = deployed_probe_integration(cluster, results)
             assert_redacted(cluster)
             record(results, "workspace successes and denials keep OAuth credentials and file contents out of audit logs")
         except BaseException:

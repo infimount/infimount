@@ -52,31 +52,56 @@ revision against the workflow commit before saving the image. Checksums cover
 both the archive and inspection JSON. The architecture-specific names remain
 distinct when the release publisher merges both artifact downloads.
 
-Python qualification already retains five `python-<platform>-artifacts` wheel
-artifacts and `python-source-artifacts`. Pair a hosted run and a Python run with
-the **same full source commit**, and require both complete workflows to have
-concluded successfully. An individual artifact can exist before another job in
-its workflow finishes. If a path-filtered run is absent or its artifacts expired,
-dispatch the two qualification workflows at the intended source ref, selecting
-`retain_images` for the hosted run, and verify their resolved commit identities.
+Python qualification retains five `python-<platform>-artifacts` wheel artifacts,
+`python-source-artifacts` and a separate `python-distribution-inventory` artifact.
+The latter contains `python-distribution.json`, generated after all wheel and
+source checks pass. It records the exact checkout commit, candidate version,
+platform, filename, size and SHA-256 for every qualified Python payload. Its
+artifact name stays outside the `python-*-artifacts` collection pattern, so it
+cannot become an input to its own inventory job or the release publisher.
 
-For a Linux amd64 trial, set `SOURCE_SHA`, `HOSTED_RUN_ID` and `PYTHON_RUN_ID` to
-the intended commit and successful workflow runs. Run the following in a fresh
-working directory with GitHub CLI access to their artifacts:
+Pair a main-push or explicitly dispatched hosted run and Python run with the
+**same full source commit**, and require both complete workflows to have
+concluded successfully. PR qualification can check out a synthetic merge commit
+that differs from the API's branch head SHA. The development intake below uses
+the main-push or manual-run identities instead. Release calls continue recording
+the actual checked-out tag commit.
+
+An individual artifact can exist before another job in its workflow finishes.
+If a path-filtered run is absent or its artifacts expired, dispatch the two
+qualification workflows at the intended source ref, selecting `retain_images`
+for the hosted run, and verify their resolved commit identities.
+
+For a Linux amd64 trial, set `SOURCE_SHA`, `CANDIDATE_TAG`, `HOSTED_RUN_ID` and
+`PYTHON_RUN_ID` to the intended commit, candidate version such as `v0.8.2-rc.1`,
+and successful workflow runs. `CANDIDATE_TAG` identifies the expected package
+version and does not assert that a public release or Git tag exists. Run from a
+clean checkout of that source commit with GitHub CLI access to the artifacts
+and a new `candidate` directory:
 
 ```bash
 set -euo pipefail
-for run_id in "$HOSTED_RUN_ID" "$PYTHON_RUN_ID"; do
-  gh api "repos/infimount/infimount/actions/runs/$run_id" |
-    jq -e --arg sha "$SOURCE_SHA" '
+test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+git diff --quiet
+git diff --cached --quiet
+test ! -e candidate
+check_run() {
+  gh api "repos/infimount/infimount/actions/runs/$1" |
+    jq -e --arg sha "$SOURCE_SHA" --arg workflow ".github/workflows/$2" '
       .repository.full_name == "infimount/infimount" and
+      .path == $workflow and
+      ((.event == "push" and .head_branch == "main") or .event == "workflow_dispatch") and
       .head_sha == $sha and .status == "completed" and .conclusion == "success"
     ' >/dev/null
-done
+}
+check_run "$HOSTED_RUN_ID" hosted-data-plane.yml
+check_run "$PYTHON_RUN_ID" python-bindings.yml
 gh run download "$HOSTED_RUN_ID" --repo infimount/infimount \
   --name hosted-image-amd64 --dir candidate/hosted
 gh run download "$PYTHON_RUN_ID" --repo infimount/infimount \
   --name python-linux-x86_64-artifacts --dir candidate/python
+gh run download "$PYTHON_RUN_ID" --repo infimount/infimount \
+  --name python-distribution-inventory --dir candidate/python
 (
   cd candidate/hosted
   sha256sum --check amd64.sha256
@@ -89,18 +114,27 @@ jq -e --arg sha "$SOURCE_SHA" '
 docker load --input candidate/hosted/amd64.tar.gz
 test "$(docker image inspect infimount-hosted:qualification-amd64 --format '{{.Id}}')" = \
   "$(jq -er '.[0].Id' candidate/hosted/amd64.inspect.json)"
-sha256sum candidate/python/*.whl > candidate/python.sha256
-python -m pip install --no-index --find-links candidate/python infimount
+python scripts/check-distribution-assets.py candidate/python "$CANDIDATE_TAG" \
+  --revision "$SOURCE_SHA" --python-platform linux-x86_64
+wheel="$(jq -er '.files[] | select(.platform == "linux-x86_64") | .file' candidate/python/python-distribution.json)"
+python -m pip install --no-index "candidate/python/$wheel"
 ```
 
-Use a fresh Python environment and select the matching wheel for other client
-platforms. Record the source SHA, workflow run IDs, artifact metadata and wheel
-hashes with the internal intake. The trusted GitHub workflow run provides the
-source/build record. The checksum files verify transferred bytes and do not
-constitute a release signature. These CI artifacts have no canonical release
-attestation and do not create a public release, registry tag or PyPI package.
-Several development commits can carry the same candidate version, so keep their
-internal artifact paths and image references immutable and tied to the full SHA.
+Use a fresh Python environment and select the matching wheel artifact and
+`--python-platform` for other client platforms. The selected-platform validator
+requires exactly one downloaded wheel, checks its identity and metadata, and
+compares its size and SHA-256 with the producer's inventory. It reads that
+inventory without rewriting it. Full release checks still require all five
+wheels and the source archive.
+
+Retain the producer inventory, source SHA, workflow run IDs and artifact metadata
+with the internal intake. The successful trusted GitHub workflows provide the
+source/build record. A manifest does not authenticate itself, and its hashes
+verify transferred bytes rather than constituting a release signature. These CI
+artifacts have no canonical release attestation and do not create a public
+release, registry tag or PyPI package. Several development commits can carry the
+same candidate version, so keep their internal artifact paths and image
+references immutable and tied to the full SHA.
 
 An internal operator can import the verified wheel and loaded image into the
 chosen package and container repositories, run the organization's scanning

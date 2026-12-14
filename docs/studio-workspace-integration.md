@@ -209,8 +209,106 @@ successful mount does not prove those guarantees.
 
 ## Deployment acceptance
 
-Repository tests qualify tools, protocols and the real hosted process. One
-actual application deployment must demonstrate this sequence through its UI and APIs:
+### Executable workspace API probe
+
+Run `scripts/probe-workspace-deployment.py` from a trusted integration process
+with the installed, qualified `infimount` Python package. It targets an existing
+HTTPS deployment through the public `/workspace` and `/uploads` protocol. It
+uses the same SDK scenario exercised by the repository's real hosted-process
+qualification, with no emulator or framework dependency in the operator CLI.
+
+Supply three explicit scopes in a trusted JSON file. For example, an integration
+tenant can use this structure, with its actual issuer and authorized test identities:
+
+```json
+{
+  "owner": {
+    "user_issuer": "https://identity.internal/realms/agent-platform",
+    "tenant": "integration-tenant",
+    "user_subject": "integration-user-a",
+    "agent_id": "integration-agent-a"
+  },
+  "foreign_user": {
+    "user_issuer": "https://identity.internal/realms/agent-platform",
+    "tenant": "integration-tenant",
+    "user_subject": "integration-user-b",
+    "agent_id": "integration-agent-a"
+  },
+  "second_agent": {
+    "user_issuer": "https://identity.internal/realms/agent-platform",
+    "tenant": "integration-tenant",
+    "user_subject": "integration-user-a",
+    "agent_id": "integration-agent-b"
+  }
+}
+```
+
+The foreign-user control changes only the subject. The second-agent control
+changes only the agent ID. Both share the owner's trusted issuer and tenant.
+The gateway credential must have workspace and library read/write permission
+for these test owners. Keep scope configuration outside model-editable files.
+
+With the deployment URL, trusted scope file, token file and CA bundle selected
+by the operator:
+
+```bash
+python scripts/probe-workspace-deployment.py \
+  --base-url "$WORKSPACE_BASE_URL" \
+  --scope-file "$WORKSPACE_PROBE_SCOPES" \
+  --token-file "$WORKSPACE_TOKEN_FILE" \
+  --ca-bundle "$WORKSPACE_CA_BUNDLE" \
+  --report workspace-deployment-probe.json
+```
+
+Omit `--ca-bundle` to use the platform's standard trust store. TLS certificate
+and hostname verification remain required. The token file is read for each
+request, so a trusted credential process can rotate it during a run. Use
+`--foreign-user-token-file` and `--second-agent-token-file` when the controls
+need separate credentials. The callable `run_probe` accepts credential
+callbacks for trusted application orchestration.
+
+The SDK requests read pages of 64 KiB by default. Set `--read-chunk-bytes` to a
+positive page size within the deployment's configured `limits.inline_bytes`
+budget when necessary. This controls each request, not total file size. The
+probe checks the shared input tool's first-page encoding, revision and cursor,
+then uses the SDK's existing pinned-page reader to verify the complete original.
+A rejected page request preserves the service's stable error code, including
+`limit_exceeded`, in the report.
+
+| Check | Evidence produced |
+| --- | --- |
+| Uploaded original and selected input | Original bytes round-trip. The selected SDK view rejects writes, deletes and an unselected alias. |
+| Workspace output and reconnect | Shared file tools write an output. Fresh SDK clients and a restored trusted input selection retrieve the accepted revisions. |
+| Stale revision | A replacement succeeds at the observed revision. A stale write receives `conflict` and leaves the newer bytes intact. |
+| Foreign user and second agent | Each scope first writes and reads its own control. The owner's output then returns absent metadata and `not_found`. |
+| User-library isolation | The foreign user uploads and reads its own original before the owner's original returns `not_found`. |
+| Explicit sharing | A separate selection lets the second agent read the same original. The first agent's saved binding cannot be reused as that second agent. |
+| Cleanup | Every acknowledged probe resource is deleted at its exact latest probe-created revision and checked again. A concurrent change causes cleanup to fail without deleting the newer revision. |
+
+The probe generates unique paths under `/__infimount_probe__/<run UUID>/` and
+fresh user-library IDs. It never enumerates or deletes existing user content.
+The report records reconciliation operation IDs before mutations and contains
+scope hashes, resource IDs and revision evidence. It contains no bearer tokens
+or raw server error bodies. The report path must be new and is created with
+private permissions. Keep it with the trusted scope configuration for recovery.
+Exit `0` requires all checks and cleanup to pass. Operational failures exit `1`,
+and invalid startup configuration exits `2`. An ambiguous mutation or cleanup
+conflict leaves a failed report with the exact IDs to reconcile. Deletions use
+the service's normal tombstone and retention policy.
+
+This is namespace isolation under explicitly delegated gateway authority. A
+gateway token may legitimately assert multiple user subjects within its allowed
+tenant. The probe does not establish that the gateway authenticated those users
+or checked agent membership. Reconstructing clients proves reconnect behavior.
+It does not restart a service, replace a pod, or replace a sandbox. A proprietary
+application endpoint needs its own acceptance path unless it exposes the same
+public workspace/upload protocol.
+
+### Application and deployment acceptance
+
+Repository tests qualify tools, protocols and the real hosted process. The API
+probe adds evidence against the selected deployed endpoint. One actual
+application deployment must also demonstrate this sequence through its UI and APIs:
 
 1. A user logs in, uploads an original and finds it again in a new session.
 2. The user selects the original for two authorized agents. Each receives only
