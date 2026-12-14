@@ -4,6 +4,72 @@ This document is the operational checklist for cutting a release.
 
 ## 1. Pre-release checks
 
+### Mainline qualification and required checks
+
+Every pull request to `main`, including a documentation-only change, must pass
+the following 21 job contexts across seven workflows. Require the individual
+jobs because independent sibling failures are not covered by a workflow-level
+aggregate. These are check names, not workflow display names.
+
+| Workflow | Required check context |
+| --- | --- |
+| CI | `Desktop App (Lint & Test)` |
+| CI | `Rust MSRV 1.94.0` |
+| CI | `macOS Control Crate (Compile & Private Create)` |
+| CI | `Windows v2 Updater (ZIP-free)` |
+| CI | `Rust Core & Tauri` |
+| Coverage | `Frontend Coverage` |
+| Coverage | `Rust Coverage` |
+| Integration Tests | `Desktop Integration (Vitest)` |
+| Integration Tests | `Desktop UI (Playwright CT)` |
+| Integration Tests | `Desktop Smoke` |
+| Integration Tests | `Storage Simulator (OpenDAL)` |
+| Repo Lint | `Rust Formatting (fast)` |
+| Repo Lint | `GitHub Actions Lint` |
+| Repo Lint | `YAML Lint` |
+| Repo Lint | `Markdown Lint` |
+| Dependency Audit | `Rust Audit` |
+| Dependency Audit | `JavaScript Audit` |
+| Release Rehearsal | `Hermetic release rehearsal (Linux)` |
+| Release Rehearsal | `Native signing integrity rehearsal (macOS)` |
+| Release Rehearsal | `Native signing integrity rehearsal (Windows)` |
+| Release Pilot | `Desktop Release Pilot` |
+
+The required source for every context is **GitHub Actions** (`github-actions`,
+app/integration ID `15368`), as observed on current pull-request check runs.
+Configure a separate active branch ruleset targeting
+`~DEFAULT_BRANCH`, with no bypass actors, these 21 required status checks, and
+`strict_required_status_checks_policy: true`. The existing
+[main review ruleset](https://github.com/infimount/infimount/rules/12561239)
+retains its review and conversation-resolution requirements. Strict mode
+requires qualification with the latest `main`, so update the branch and obtain
+fresh checks after the base changes. See GitHub's
+[required-status-check rules](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging).
+
+Release Pilot runs on every PR to `main` so its required check cannot disappear
+because of a path filter. Hosted Data Plane Qualification and Python Binding
+Qualification remain additional path-filtered PR workflows and mandatory release
+gates. Their contexts are separate from these 21 universal checks. Requiring
+those contexts globally while their workflows can be skipped would block
+unrelated PRs. A manually dispatched workflow does not satisfy a PR required
+check. See GitHub's
+[required-check troubleshooting](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
+
+Feature-branch drafts remain permitted. Before final mainline integration,
+retarget to `main`, update the branch and obtain fresh qualification. Repo Lint
+handles base edits, but the other workflows need a `reopened` or `synchronize`
+pull-request event to run again.
+
+The source-controlled workflow definitions do not activate repository settings.
+Track the live configuration and enforcement evidence in
+[the required-check gate issue](https://github.com/infimount/infimount/issues/207).
+Completion requires verifying that a failing required job blocks merge without bypass,
+a base update invalidates stale qualification, a documentation-only PR receives
+all 21 contexts, and a settings readback confirms the new ruleset's contexts,
+source app, strict mode and empty bypass list. Preserve the existing main review
+rules while verifying the new ruleset. Passing workflow runs alone do not prove
+that GitHub enforces the merge gate.
+
 ### Zero manual product test execution
 
 Infimount releases are intended to require **zero manual product test execution**. Manual product test execution must not be a release gate. Before a tag can produce release artifacts, the `Release` workflow runs automated release-gate jobs for frontend tests, Playwright UI tests, Rust tests/coverage, desktop smoke, OpenDAL storage simulator verification, release consistency, feature-doc consistency, install-script smoke, and a release-policy guard that verifies artifact build jobs still depend on those gates.

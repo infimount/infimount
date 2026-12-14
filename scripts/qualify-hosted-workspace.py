@@ -6,7 +6,8 @@ local SQLite. The full suite also uses disposable real PostgreSQL, including
 offline replacement with live workspace heads, tombstones and pending writes.
 This is one service process with concurrent callers and restart. It does not
 claim multi-replica operation, deployed application integration or a real sandbox
-runtime. --require-adapter requires pinned DeepAgents and LangGraph packages.
+runtime. --require-adapter requires real DeepAgents and LangGraph graphs with
+pinned packages and deterministic tool calls, without a model API.
 """
 from __future__ import annotations
 
@@ -910,6 +911,169 @@ def deployed_probe_integration(cluster, report):
     return evidence
 
 
+def deepagents_integration(cluster, report):
+    """Compose the actual agent graph with production HTTPS and durable files."""
+    from deepagents import create_deep_agent
+    from deepagents.backends import CompositeBackend
+    from infimount.deepagents import InfimountBackend, InfimountInputsBackend
+    from infimount.library import InputSelection, UserLibraryClient
+    from infimount.workspace import UserLibraryScope, WorkspaceClient, WorkspaceScope
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from pydantic import Field
+
+    class ScriptedModel(FakeMessagesListChatModel):
+        bound_names: list[list[str]] = Field(default_factory=list)
+
+        def bind_tools(self, tools, **kwargs):
+            self.bound_names.append([tool.name if hasattr(tool, "name") else tool["name"] for tool in tools])
+            return self
+
+        def get_num_tokens_from_messages(self, messages, tools=None):
+            return 100
+
+    owner = WorkspaceScope(**cluster.scope("deepagents-lab"))
+
+    def workspace(scope=owner):
+        return WorkspaceClient(
+            cluster.fixture.origin, scope, token_provider=lambda: cluster.token_for(),
+            ssl_context=cluster.fixture.context, read_chunk_bytes=257, page_size=2,
+        )
+
+    def library():
+        return UserLibraryClient(
+            cluster.fixture.origin, UserLibraryScope(owner.user_issuer, owner.tenant, owner.user_subject),
+            token_provider=lambda: cluster.token_for(scope=LIBRARY_SCOPES),
+            ssl_context=cluster.fixture.context, read_chunk_bytes=257, page_size=2,
+        )
+
+    originals = library()
+    content = b"reusable original for the lab graph\n" * 12
+    cluster.test_contents.extend([content, b"saved output", b"newer accepted output", b"forbidden replacement"])
+    original = originals.upload("lab-source.txt", content)
+    original_object = cluster.object_for(original.revision)
+    selection_path = cluster.directory / "deepagents-selected-inputs.json"
+    selection_path.write_text(json.dumps(originals.select_inputs(owner, {"/source.txt": original.file_id}).to_dict()))
+    selection_path.chmod(0o600)
+
+    def selected(client, scope=owner):
+        saved = InputSelection.from_dict(json.loads(selection_path.read_text()))
+        return client.inputs(saved, agent_scope=scope)
+
+    models, checkpoints = [], []
+
+    def call(name, arguments, identifier):
+        return AIMessage(content="", tool_calls=[{
+            "name": name, "args": arguments, "id": identifier, "type": "tool_call",
+        }])
+
+    def graph(client, responses, inputs=None):
+        model, checkpoint = ScriptedModel(responses=responses), InMemorySaver()
+        models.append(model)
+        checkpoints.append(checkpoint)
+        backend = InfimountBackend(client)
+        if inputs is not None:
+            backend = CompositeBackend(default=backend, routes={"/inputs/": InfimountInputsBackend(inputs)})
+        return create_deep_agent(model=model, backend=backend, checkpointer=checkpoint)
+
+    async def invoke(agent, thread, expected):
+        result = await agent.ainvoke(
+            {"messages": [{"role": "user", "content": "Run the deterministic lab file scenario."}]},
+            {"configurable": {"thread_id": thread}},
+        )
+        identifiers = {identifier for identifier, _ in expected}
+        outcomes = [item for item in result["messages"]
+                    if isinstance(item, ToolMessage) and item.tool_call_id in identifiers]
+        assert [(item.tool_call_id, item.status) for item in outcomes] == expected
+        return outcomes
+
+    first_client = workspace()
+    first_graph = graph(first_client, [
+        call("read_file", {"file_path": "/inputs/source.txt"}, "initial-input"),
+        call("write_file", {"file_path": "/inputs/source.txt", "content": "forbidden replacement"}, "deny-input"),
+        call("write_file", {"file_path": "/outputs/result.txt", "content": "saved output"}, "initial-output"),
+        call("read_file", {"file_path": "/outputs/result.txt"}, "initial-read"),
+        AIMessage(content="first session complete"),
+        call("write_file", {"file_path": "/outputs/result.txt", "content": "stale output"}, "stale-output"),
+        AIMessage(content="stale attempt complete"),
+    ], selected(originals))
+    initial = asyncio.run(invoke(first_graph, "deepagents-first", [
+        ("initial-input", "success"), ("deny-input", "error"),
+        ("initial-output", "success"), ("initial-read", "success"),
+    ]))
+    assert str(initial[0].content).count("reusable original for the lab graph") == 12
+    assert "forbidden" in str(initial[1].content)
+    assert "saved output" in str(initial[3].content)
+    observed = first_client.stat("/outputs/result.txt").revision
+    assert originals.read_file(original.file_id, revision=original.revision).content == content
+
+    cluster.stop(kill=True)
+    cluster.start()
+    fresh_client, fresh_originals = workspace(), library()
+    assert fresh_client.stat("/outputs/result.txt").revision == observed
+    fresh_graph = graph(fresh_client, [
+        call("read_file", {"file_path": "/inputs/source.txt"}, "restored-input"),
+        call("read_file", {"file_path": "/outputs/result.txt"}, "restored-output"),
+        call("edit_file", {
+            "file_path": "/outputs/result.txt", "old_string": "saved output", "new_string": "newer accepted output",
+        }, "fresh-edit"),
+        AIMessage(content="reconstructed session complete"),
+    ], selected(fresh_originals))
+    resumed = asyncio.run(invoke(fresh_graph, "deepagents-new-thread", [
+        ("restored-input", "success"), ("restored-output", "success"), ("fresh-edit", "success"),
+    ]))
+    assert str(resumed[0].content).count("reusable original for the lab graph") == 12
+    assert "saved output" in str(resumed[1].content)
+    current = fresh_client.read("/outputs/result.txt")
+    assert current.content == b"newer accepted output" and current.metadata.revision != observed
+    stale = asyncio.run(invoke(first_graph, "deepagents-first", [("stale-output", "error")]))
+    assert "conflict" in str(stale[0].content)
+    assert fresh_client.read("/outputs/result.txt") == current
+
+    for label, scope in (
+        ("second-agent", WorkspaceScope(**cluster.scope("deepagents-lab", "second-agent"))),
+        ("foreign-user", WorkspaceScope(**cluster.scope("deepagents-foreign"))),
+    ):
+        inputs = None
+        responses = []
+        expected = []
+        if label == "second-agent":
+            second_selection = fresh_originals.select_inputs(scope, {"/source.txt": original.file_id})
+            inputs = fresh_originals.inputs(second_selection, agent_scope=scope)
+            responses.append(call("read_file", {"file_path": "/inputs/source.txt"}, "shared-original"))
+            expected.append(("shared-original", "success"))
+        responses.extend([
+            call("write_file", {"file_path": "/outputs/control.txt", "content": label}, "own-control"),
+            call("read_file", {"file_path": "/outputs/control.txt"}, "read-control"),
+            call("read_file", {"file_path": "/outputs/result.txt"}, "denied-output"),
+            AIMessage(content="isolation check complete"),
+        ])
+        outcomes = asyncio.run(invoke(graph(workspace(scope), responses, inputs), label, expected + [
+            ("own-control", "success"), ("read-control", "success"), ("denied-output", "error"),
+        ]))
+        assert label in str(outcomes[-2].content) and "not_found" in str(outcomes[-1].content)
+        if inputs is not None:
+            assert str(outcomes[0].content).count("reusable original for the lab graph") == 12
+    assert fresh_client.read("/outputs/result.txt") == current
+    assert fresh_originals.read_file(original.file_id, revision=original.revision).content == content
+    assert cluster.object_for(original.revision) == original_object
+    assert [item["path"] for item in cluster.manifest()["objects"].values()
+            if item["sha256"] == original.sha256] == [original_object["path"]], \
+        "agent input selection duplicated the permanent original"
+    for model in models:
+        assert model.bound_names and all("execute" not in names for names in model.bound_names)
+    for checkpoint in checkpoints:
+        data = repr(checkpoint.storage).encode()
+        assert PROCESS.S3_SECRET.encode() not in data
+        assert all(token.encode() not in data for token in cluster.fixture.tokens)
+    assert all(token not in selection_path.read_text() for token in cluster.fixture.tokens)
+    record(report, "actual DeepAgents graphs reuse a read-only original and persistent output after SIGKILL with reconstructed clients, backends, selection and a fresh graph thread, reject stale output and foreign user/agent reads, and expose no shell")
+    return {"factory": "create_deep_agent", "transport": "real HTTPS",
+            "model": "deterministic scripted model, no model API",
+            "checkpointer": "fresh InMemorySaver per graph, no chat-history persistence claim"}
+
+
 def adapter_integration(cluster, args, report):
     sys.path.insert(0, str(ROOT / "python"))
     from infimount.workspace import WorkspaceClient, WorkspaceScope, WorkspaceError
@@ -971,24 +1135,9 @@ def adapter_integration(cluster, args, report):
                 "deepagents": "explicitly omitted because the optional package is not installed",
                 "langgraph": graph}
     assert installed == args.deepagents_version, f"unexpected DeepAgents version {installed}, expected {args.deepagents_version}"
-    from infimount.deepagents import InfimountBackend
-    from deepagents.middleware.filesystem import FilesystemMiddleware
-
-    backend = InfimountBackend(client)
-    middleware = FilesystemMiddleware(backend=backend)
-    tools = {tool.name: tool for tool in middleware.tools}
-    runtime = SimpleNamespace(tool_call_id="production-workspace-qualification")
-    written = tools["write_file"].func(file_path="/framework.txt", content="first", runtime=runtime)
-    assert written.status == "success"
-    edited = tools["edit_file"].func(
-        file_path="/framework.txt", old_string="first", new_string="second", runtime=runtime
-    )
-    assert edited.status == "success"
-    assert client.read("/framework.txt").content == b"second"
-    assert tools["ls"].func(path="/", runtime=runtime).status == "success"
-    record(report, "pinned DeepAgents filesystem middleware writes and edits through the real hosted workspace API")
+    deepagents_graph = deepagents_integration(cluster, report)
     return {"workspace_client": "real HTTPS", "sandbox": "filesystem protocol fixture",
-            "deepagents": installed, "langgraph": graph}
+            "deepagents": installed, "deepagents_graph": deepagents_graph, "langgraph": graph}
 
 
 def safe_logs(cluster):
@@ -1168,7 +1317,7 @@ def main():
     parser.add_argument("--sqlite-only", action="store_true",
                         help="explicitly omit PostgreSQL backend and offline replacement qualification")
     parser.add_argument("--require-adapter", action="store_true",
-                        help="require pinned DeepAgents middleware and actual LangGraph ToolNode execution")
+                        help="require pinned DeepAgents and LangGraph graphs over production HTTPS")
     parser.add_argument("--deepagents-version", choices=("0.7.15", "0.7.49"), default="0.7.49",
                         help="exact DeepAgents version to qualify when its optional adapter is installed")
     parser.add_argument("--require-no-egress", action="store_true")

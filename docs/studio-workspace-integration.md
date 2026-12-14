@@ -304,11 +304,31 @@ It does not restart a service, replace a pod, or replace a sandbox. A proprietar
 application endpoint needs its own acceptance path unless it exposes the same
 public workspace/upload protocol.
 
+### Lab integration acceptance
+
+The repository lab is the acceptance target for the Infimount integration. It
+runs actual LangGraph `StateGraph`/`ToolNode` and DeepAgents `create_deep_agent`
+graphs against the production hosted executable over verified HTTPS. A scripted
+model supplies deterministic DeepAgents tool calls without a model API.
+
+The graph scenarios preserve files across service `SIGKILL`, reconstruct clients,
+backends and selected inputs in fresh graph threads, reject stale output writes,
+and check user and agent isolation with independent write/read controls. Two
+agents reuse one read-only original without duplicating its durable object.
+Fresh in-memory graph checkpointers keep this evidence specific to file
+persistence. The same hosted gate separately exercises interrupted uploads,
+operation replay, trusted sandbox file handoff and the deployment probe.
+
+See [the lab command and evidence](agent-harness-compatibility.md#production-https-lab)
+for exact versions, backend coverage and reproducible qualification. This lab
+does not depend on access to a proprietary application's deployment.
+
 ### Application and deployment acceptance
 
 Repository tests qualify tools, protocols and the real hosted process. The API
-probe adds evidence against the selected deployed endpoint. One actual
-application deployment must also demonstrate this sequence through its UI and APIs:
+probe adds evidence against the selected deployed endpoint. Before claiming
+integration with a particular application's deployment, demonstrate this
+sequence through that application's UI and APIs:
 
 1. A user logs in, uploads an original and finds it again in a new session.
 2. The user selects the original for two authorized agents. Each receives only

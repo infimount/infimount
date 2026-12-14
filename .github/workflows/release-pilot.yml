@@ -3,31 +3,6 @@ name: Release Pilot
 on:
   pull_request:
     branches: ["main"]
-    paths:
-      - ".github/workflows/release-pilot.yml"
-      - ".github/workflows/ci.yml"
-      - ".github/workflows/lint-repo.yml"
-      - ".github/workflows/deps-audit.yml"
-      - "scripts/check-curve25519-x25519-only.mjs"
-      - ".github/workflows/coverage.yml"
-      - "apps/desktop/**"
-      - "crates/core/**"
-      - "crates/hosted/**"
-      - "crates/mcp/**"
-      - "crates/control/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "scripts/build-mcp-sidecar.sh"
-      - "scripts/prepare-mcp-sidecar.mjs"
-      - "scripts/ci-apt-install.sh"
-      - "scripts/ci-apt-package-compat.sh"
-      - "scripts/test-ci-apt-package-compat.sh"
-      - "scripts/prepare-ci-apt-sources.sh"
-      - "scripts/release-pilot*.sh"
-      - "scripts/release-pilot*.mjs"
-      - "scripts/qualify-openai-hosted-synthetic*.mjs"
-      - "package.json"
-      - "pnpm-lock.yaml"
   push:
     branches:
       - "release/v*"
