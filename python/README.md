@@ -46,12 +46,20 @@ read operations return one configured-size page with explicit continuation.
 These optional integrations require Python 3.11+, while the base package keeps
 its CPython 3.10 contract without new mandatory dependencies.
 
-The optional `deepagents` extra accepts `deepagents>=0.7.15,<0.8`. Applications
-can retain their exact DeepAgents pin within that dependency range. Exact 0.7.15
-and 0.7.49 are qualified independently. The range does not establish qualification
-of every intervening or future 0.7 release. Its backends expose file tools,
-including a read-only selected-input view. They do not provide shell execution
-or replace the LangGraph checkpointer. A composite
+The optional `deepagents` extra accepts `deepagents>=0.7.15,<0.8`. Exact 0.7.15
+is retained as legacy interoperability evidence. **Use the tested 0.7.49 for new
+production installs.** The range does not establish qualification of every
+intervening or future 0.7 release.
+
+[GHSA-47w2-rfrr-wvq8](https://github.com/langchain-ai/deepagents/security/advisories/GHSA-47w2-rfrr-wvq8)
+affects configured permissions with `FilesystemBackend` in `>=0.5.2,<0.7.25`,
+fixed in 0.7.25.
+Remote logical-workspace tests do not certify `FilesystemBackend`, other
+`CompositeBackend` routes or external sandboxes. See the
+[qualification scope](https://github.com/infimount/infimount/blob/main/docs/agent-harness-compatibility.md#deepagents-evidence).
+
+The backends expose file tools, including a read-only selected-input view. They
+do not provide shell execution or replace the LangGraph checkpointer. A composite
 backend can route selected inputs, mutable workspace files and thread-local
 state separately.
 

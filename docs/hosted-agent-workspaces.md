@@ -151,26 +151,32 @@ explicit revision preconditions. The existing hosted `/mcp` artifact catalog
 retains its separate immutable publication contract.
 
 Use a source checkout or qualified release wheel containing this feature.
-Merging the source does not publish a package release. From the repository root,
-build and install the optional extra while retaining an application's chosen pin:
+Merging the source does not publish a package release. For new production
+installs, use the independently tested DeepAgents 0.7.49. From the repository root:
 
 ```sh
-python -m pip install './python[deepagents]' 'deepagents==0.7.15'
+python -m pip install './python[deepagents]' 'deepagents==0.7.49'
 ```
 
 The integration requires Python 3.11 or later. The extra accepts
-`deepagents>=0.7.15,<0.8`, with exact 0.7.15 and 0.7.49 qualified independently.
+`deepagents>=0.7.15,<0.8`, with 0.7.15 retained as legacy interoperability evidence.
 The dependency range is not evidence that every intervening or future release
 has been tested. The base Infimount package retains its existing Python support.
+
+[GHSA-47w2-rfrr-wvq8](https://github.com/langchain-ai/deepagents/security/advisories/GHSA-47w2-rfrr-wvq8)
+covers a permission-rule bypass with `FilesystemBackend` in `>=0.5.2,<0.7.25`,
+fixed in 0.7.25. Legacy remote-workspace compatibility does not certify path-based
+rules on `FilesystemBackend`, a composite's other routes or an external sandbox.
+
 For source qualification in a separate environment:
 
 ```sh
-python -m pip install 'deepagents==0.7.15' 'langgraph==1.3.3'
-python scripts/test-deepagents-workspace.py --deepagents-version 0.7.15
+python -m pip install 'deepagents==0.7.49' 'langgraph==1.3.3'
+python scripts/test-deepagents-workspace.py --deepagents-version 0.7.49
 ```
 
 The [compatibility matrix](agent-harness-compatibility.md#deepagents-evidence)
-includes the separate 0.7.49 gate, real graph tests and exact qualification scope.
+includes the legacy 0.7.15 gate, real graph tests and the advisory's scope.
 
 The trusted application creates `WorkspaceScope`, then
 `WorkspaceClient(service_url, scope, token_provider=...)`, then
@@ -181,8 +187,7 @@ verified. A private CA can be provided through an `ssl.SSLContext`.
 
 Pass the initialized `InfimountBackend` instance to `create_deep_agent` or to a
 `CompositeBackend` route. Construct a new backend instance for an independent
-session or
-concurrent run, using the same stable scope when they should see the same files.
+session or concurrent run, using the same stable scope when they should see the same files.
 
 The adapter supports listing, structured reads, create/replace writes, exact
 text edits, literal grep, glob, deletion, binary upload/download and async entry

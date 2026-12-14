@@ -10,6 +10,7 @@ import base64
 from dataclasses import FrozenInstanceError, asdict
 import hashlib
 import importlib.util
+import inspect
 import json
 import pickle
 import sys
@@ -469,6 +470,34 @@ class DeepAgentsProtocolTests(unittest.TestCase):
         self.assertEqual(edited.status, "success")
         listed = tools["ls"].func(path="/", runtime=runtime)
         self.assertEqual(listed.status, "success")
+
+    def test_filesystem_permission_denies_canonical_and_alias_paths(self):
+        from deepagents.middleware.filesystem import FilesystemMiddleware, FilesystemPermission
+
+        content = "synthetic-content-for-permission-regression"
+        self.assertIsNone(self.backend.write("/secret", content).error)
+        self.assertEqual(self.client.read("/secret").content, content.encode())
+        rule = FilesystemPermission(paths=["/secret"], operations=["read"], mode="deny")
+        # Current versions expose permissions publicly. The legacy version's
+        # real middleware uses the same rule through its earlier keyword.
+        permission_key = (
+            "permissions" if "permissions" in inspect.signature(FilesystemMiddleware).parameters
+            else "_permissions"
+        )
+        middleware = FilesystemMiddleware(backend=self.backend, **{permission_key: [rule]})
+        read = next(tool for tool in middleware.tools if tool.name == "read_file")
+        runtime = SimpleNamespace(tool_call_id="permission-alias-regression")
+        for path in ("/secret", "//secret", "///secret", "/secret/", "secret", "/./secret"):
+            with self.subTest(path=path):
+                self.service.calls.clear()
+                result = read.func(file_path=path, runtime=runtime)
+                self.assertEqual(result.status, "error")
+                self.assertNotIn(content, str(result.content))
+                operations = [
+                    json.loads(body).get("operation")
+                    for method, _, body, _ in self.service.calls if method == "POST"
+                ]
+                self.assertNotIn("read", operations)
 
 
 if __name__ == "__main__":
