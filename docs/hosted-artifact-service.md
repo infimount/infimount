@@ -299,7 +299,7 @@ must protect and retain the audit stream as identity-bearing operational data.
 In the artifact-only profile, the platform/runtime provides working-file storage
 and publishes finished outputs through create-only writes or verified staged
 uploads. Platforms that need Infimount-backed editable files can enable the
-[agent workspace profile](hosted-agent-workspaces.md) and its pinned DeepAgents
+[agent workspace profile](hosted-agent-workspaces.md) and its qualified DeepAgents
 adapter. Graph and conversation checkpoints remain separate. The original
 [issue #266 review](proposals/platform-owned-authorization-review.md) records the
 artifact boundary, and [ADR 0016](adr/0016-scoped-agent-workspaces.md) extends it

@@ -1,9 +1,9 @@
-# ADR 0017: Current MCP and scoped Studio workspace tools
+# ADR 0017: Current MCP and scoped application workspace tools
 
 - Status: accepted for opt-in implementation
 - Decision date: 2026-12-14
-- User approval: current MCP and FastMCP support, with LangGraph and iQ Studio as
-  the first application target and a deliberately narrow storage scope
+- User approval: current MCP and FastMCP support, with an agent platform using
+  LangGraph as the first integration target and a deliberately narrow storage scope
 - Extends [ADR 0016](0016-scoped-agent-workspaces.md)
 
 ## Problem
@@ -15,8 +15,8 @@ transport double and testing the hosted process separately do not establish the
 combined integration. The prior MCP compatibility shim only lets current clients
 fall back to a legacy protocol.
 
-The first application target is iQ Studio. It needs durable files across agent
-runs while retaining its own login, agent permissions, graph checkpoints and
+The consuming application needs durable files across agent runs while retaining
+its own login, agent permissions, graph checkpoints and
 sandbox runtime. Infimount should supply this storage contract without becoming
 another agent runtime, identity service or general MCP gateway.
 
@@ -61,7 +61,7 @@ revision. A supplied operation ID reconciles the same attempted mutation.
 
 ```mermaid
 flowchart TD
-    S["iQ Studio: login and agent permission"] --> G["LangGraph tool adapter"]
+    S["Application: login and agent permission"] --> G["LangGraph tool adapter"]
     S --> M["Scoped MCP facade"]
     G --> W["Infimount workspace API"]
     M --> W
@@ -71,8 +71,8 @@ flowchart TD
     B --> F["Qualified mounted filesystem"]
 ```
 
-Studio binds one authorized scope in trusted code and obtains a fresh credential
-for each operation. Its credential callback rechecks current membership. The
+The application binds one authorized scope in trusted code and obtains a fresh
+credential for each operation. Its credential callback rechecks current membership. The
 FastMCP factory returns a server object and does not open a listener. A shared
 network deployment must authenticate its own caller and resolve the authorized
 scope before routing to that object. One owner's server object must never become
@@ -81,7 +81,7 @@ an unauthenticated endpoint shared by unrelated users.
 Direct LangGraph integration does not require MCP. The MCP facade is for clients
 that use that protocol. Both reach the same authenticated workspace service and
 the same consistency rules. Storage credentials remain at the service, while
-graph checkpoints and sandbox execution remain in Studio.
+graph checkpoints and sandbox execution remain in the application.
 
 ### Storage scope
 
@@ -117,16 +117,16 @@ to NFS products beyond the tested profile.
 5. Existing desktop, DeepAgents, hosted identity, transfer, replication and release
    gates continue to pass. Optional extras do not become base Python dependencies.
 
-The actual iQ Studio login and agent-membership integration remains a deployment
-acceptance step. Source qualification does not claim access to or modification
-of proprietary Studio code.
+The consuming application's login and agent-membership integration remains a
+deployment acceptance step. Source qualification does not claim access to or
+modification of proprietary application code.
 
 ## Narrow roadmap
 
-Complete this shared tool and protocol contract first. Then qualify one Studio
+Complete this shared tool and protocol contract first. Then qualify one application
 deployment with one storage profile and its existing sandbox provider. Add
 interfaces or consistency features only for a demonstrated workflow gap.
-See [the Studio integration guide](../studio-workspace-integration.md).
+See [the application integration guide](../studio-workspace-integration.md).
 
 ## Primary upstream contracts
 

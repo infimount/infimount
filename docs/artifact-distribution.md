@@ -2,8 +2,9 @@
 
 Release status: this pipeline is part of the
 [v0.8.2-rc.1 source candidate](release-notes-0.8.2-rc.1.md), prepared for automated
-qualification. Candidate artifacts become available after release publication.
-v0.8.1 remains the stable release.
+qualification. Published candidate packages become available after release
+publication. Qualified development artifacts can be used for an integration trial
+as described below. v0.8.1 remains the stable release.
 
 The [canonical release workflow](../.github/workflows/release.yml) builds the
 desktop application, hosted container and Python package from the same release
@@ -34,6 +35,80 @@ and [Python qualification](../.github/workflows/python-bindings.yml). Neither ha
 registry-write permission or a PyPI publication step. Release runs reuse those
 workflows. The publisher loads the exact container archives that passed native
 tests instead of rebuilding them in the publishing job.
+
+## Development artifacts before release
+
+Successful native container jobs on pushes to `main` retain the exact tested
+images as `hosted-image-amd64` and `hosted-image-arm64` Actions artifacts for
+**seven days**. A manual hosted-qualification run can request the same exports
+with `retain_images: true`. The reusable workflow accepts that option too.
+Ordinary pull-request runs do not export images. Release calls retain the
+repository's normal artifact retention policy.
+
+Each image artifact contains its architecture's Docker archive, inspection JSON
+and checksum file, for example `amd64.tar.gz`, `amd64.inspect.json` and
+`amd64.sha256`. Export checks the Linux architecture, OCI source URL and source
+revision against the workflow commit before saving the image. Checksums cover
+both the archive and inspection JSON. The architecture-specific names remain
+distinct when the release publisher merges both artifact downloads.
+
+Python qualification already retains five `python-<platform>-artifacts` wheel
+artifacts and `python-source-artifacts`. Pair a hosted run and a Python run with
+the **same full source commit**, and require both complete workflows to have
+concluded successfully. An individual artifact can exist before another job in
+its workflow finishes. If a path-filtered run is absent or its artifacts expired,
+dispatch the two qualification workflows at the intended source ref, selecting
+`retain_images` for the hosted run, and verify their resolved commit identities.
+
+For a Linux amd64 trial, set `SOURCE_SHA`, `HOSTED_RUN_ID` and `PYTHON_RUN_ID` to
+the intended commit and successful workflow runs. Run the following in a fresh
+working directory with GitHub CLI access to their artifacts:
+
+```bash
+set -euo pipefail
+for run_id in "$HOSTED_RUN_ID" "$PYTHON_RUN_ID"; do
+  gh api "repos/infimount/infimount/actions/runs/$run_id" |
+    jq -e --arg sha "$SOURCE_SHA" '
+      .repository.full_name == "infimount/infimount" and
+      .head_sha == $sha and .status == "completed" and .conclusion == "success"
+    ' >/dev/null
+done
+gh run download "$HOSTED_RUN_ID" --repo infimount/infimount \
+  --name hosted-image-amd64 --dir candidate/hosted
+gh run download "$PYTHON_RUN_ID" --repo infimount/infimount \
+  --name python-linux-x86_64-artifacts --dir candidate/python
+(
+  cd candidate/hosted
+  sha256sum --check amd64.sha256
+)
+jq -e --arg sha "$SOURCE_SHA" '
+  length == 1 and .[0].Architecture == "amd64" and .[0].Os == "linux" and
+  .[0].Config.Labels["org.opencontainers.image.revision"] == $sha and
+  .[0].Config.Labels["org.opencontainers.image.source"] == "https://github.com/infimount/infimount"
+' candidate/hosted/amd64.inspect.json >/dev/null
+docker load --input candidate/hosted/amd64.tar.gz
+test "$(docker image inspect infimount-hosted:qualification-amd64 --format '{{.Id}}')" = \
+  "$(jq -er '.[0].Id' candidate/hosted/amd64.inspect.json)"
+sha256sum candidate/python/*.whl > candidate/python.sha256
+python -m pip install --no-index --find-links candidate/python infimount
+```
+
+Use a fresh Python environment and select the matching wheel for other client
+platforms. Record the source SHA, workflow run IDs, artifact metadata and wheel
+hashes with the internal intake. The trusted GitHub workflow run provides the
+source/build record. The checksum files verify transferred bytes and do not
+constitute a release signature. These CI artifacts have no canonical release
+attestation and do not create a public release, registry tag or PyPI package.
+Several development commits can carry the same candidate version, so keep their
+internal artifact paths and image references immutable and tied to the full SHA.
+
+An internal operator can import the verified wheel and loaded image into the
+chosen package and container repositories, run the organization's scanning
+policy, and record the resulting registry digest before deployment. That import
+needs the repository endpoints and a scoped publishing identity on a runner that
+can reach them. The upstream qualification workflow has no internal-registry
+credentials and performs no registry push. Actual platform, identity-provider,
+database and storage acceptance remains a deployment step.
 
 ## Container identity and access
 

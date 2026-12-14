@@ -680,7 +680,7 @@ def main():
         "external_egress_denied": args.require_no_egress,
         "fixture_scope": "local managed files and versioned Moto S3 protocol behavior",
         "file_content_mount": "operator-selected mount" if args.content_root else "local temporary directory",
-        "deployment_scope": "no real NFS server crash, S3 vendor enforcement, deployed iQ Studio or production Keycloak is claimed",
+        "deployment_scope": "no real NFS server crash, S3 vendor enforcement, deployed consuming application or production Keycloak is claimed",
     }
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

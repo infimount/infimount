@@ -84,11 +84,13 @@ appliances, separate client machines, server failover, SMB or object-store FUSE.
 The current qualification outcome and remaining deployment boundaries belong in
 the [workspace readiness matrix](proposals/agent-workspace-readiness.md).
 
-Python clients include an optional pinned DeepAgents file backend, read-only
+Python clients include an optional DeepAgents file backend, read-only
 selected-input routing and explicit materialize/commit sandbox synchronization.
+The DeepAgents extra accepts `>=0.7.15,<0.8`, with exact 0.7.15 and 0.7.49
+qualified separately. Adapter construction does not require one exact CI pin.
 New optional LangGraph tools and a FastMCP workspace factory share the same
 fixed-scope file operations, paged reads and explicit revision preconditions.
-The first application target is iQ Studio under
+The first integration target is an agent platform using LangGraph under
 [ADR 0017](adr/0017-current-mcp-and-studio-workspace-tools.md). The factory starts
 no listener and does not replace the application's login or scope binding.
 These are separate from MCP connections and native agent execution. See the

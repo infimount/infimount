@@ -3,9 +3,9 @@
   "listen": "0.0.0.0:8080",
   "allow_non_loopback": true,
   "auth": {
-    "issuer": "https://identity.example.com/realms/iqstudio",
+    "issuer": "https://identity.example.com/realms/agent-platform",
     "audience": "https://storage.example.com/mcp",
-    "jwks_url": "https://identity.example.com/realms/iqstudio/protocol/openid-connect/certs",
+    "jwks_url": "https://identity.example.com/realms/agent-platform/protocol/openid-connect/certs",
     "max_token_lifetime_seconds": 3600,
     "jwks_cache_seconds": 300,
     "jwks_refresh_min_seconds": 30,
@@ -13,7 +13,7 @@
       {
         "profile": "keycloak",
         "subject": "platform-service-subject",
-        "client_id": "iq-studio-workspaces",
+        "client_id": "agent-platform-workspaces",
         "tenant": "platform"
       }
     ]
@@ -109,11 +109,11 @@
     "prefix": "workspaces",
     "delegates": [
       {
-        "issuer": "https://identity.example.com/realms/iqstudio",
+        "issuer": "https://identity.example.com/realms/agent-platform",
         "subject": "platform-service-subject",
         "tenant": "platform",
-        "client_id": "iq-studio-workspaces",
-        "user_issuer": "https://identity.example.com/realms/iqstudio",
+        "client_id": "agent-platform-workspaces",
+        "user_issuer": "https://identity.example.com/realms/agent-platform",
         "workspace_tenant": "tenant-a",
         "read": true,
         "write": true,

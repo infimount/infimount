@@ -8,8 +8,8 @@ for the other two. Evidence and supported integration targets were reviewed on 2
 
 | Surface | Contract | Current evidence and boundary |
 | --- | --- | --- |
-| Python DeepAgents | `InfimountBackend` and `InfimountInputsBackend` implement `BackendProtocol` | Qualified with `deepagents==0.7.49`, Python 3.11+. Real synchronous/async protocol, middleware, composite routing and complete deterministic agent graph tests. No shell execution. |
-| LangGraph | `create_workspace_tools` returns sync/async tools for `ToolNode`, with workspace files outliving graph threads | Pinned LangGraph 1.3.3, model schemas contain only file arguments, real graph over the hosted HTTPS service. Studio supplies authorization, selected-input metadata and its graph checkpointer. |
+| Python DeepAgents | `InfimountBackend` and `InfimountInputsBackend` implement `BackendProtocol` | Dependency range `deepagents>=0.7.15,<0.8`, with API tests for exact 0.7.15 (legacy) and 0.7.49 (recommended for new production installs), Python 3.11+. Real synchronous/async protocol, middleware, composite routing and complete deterministic agent graph tests. No shell execution. |
+| LangGraph | `create_workspace_tools` returns sync/async tools for `ToolNode`, with workspace files outliving graph threads | Pinned LangGraph 1.3.3, model schemas contain only file arguments, real graph over the hosted HTTPS service. The consuming application supplies authorization, selected-input metadata and its graph checkpointer. |
 | Scoped FastMCP workspace facade | `create_workspace_server` exposes the same fixed-scope file operations | FastMCP 3.4.15 and 4.2.9 in separate environments, real in-process clients and shared operation tests. No listener starts automatically. The embedding application authenticates callers and binds one authorized owner. |
 | Ordinary desktop MCP | stdio or loopback Streamable HTTP filesystem tools | Generated setup for Claude Code/Desktop, Cursor, VS Code and OpenCode. Pi has an extension starter. Protocol/configuration tests do not certify every client release or model. |
 | Hosted artifact MCP | OAuth-protected Streamable HTTP tools for immutable artifacts | Production HTTP/TLS/OAuth qualification and the actual current OpenAI Agents SDK exercise the artifact surface. The mutable `/workspace` API is separate. Its optional scoped Python MCP facade does not alter the artifact catalog. |
@@ -21,15 +21,41 @@ for the other two. Evidence and supported integration targets were reviewed on 2
 
 ## DeepAgents evidence
 
-Run the pinned gate with:
+The optional package extra accepts `deepagents>=0.7.15,<0.8`. The adapter does
+not require equality with one CI pin. Exact 0.7.15 is retained as legacy
+interoperability evidence. **Use the tested 0.7.49 for new production installs.**
+The dependency range does not establish qualification of every intervening or
+future 0.7 release.
+
+[GHSA-47w2-rfrr-wvq8](https://github.com/langchain-ai/deepagents/security/advisories/GHSA-47w2-rfrr-wvq8)
+affects versions `>=0.5.2,<0.7.25` and is fixed in 0.7.25. It concerns configured
+path-based denial or approval rules with `FilesystemBackend`, where an alternate
+path can reach a target the rule intended to restrict. Infimount's remote logical
+workspace tests establish its API and owner checks. They do not certify
+`FilesystemBackend`, other `CompositeBackend` routes or external sandboxes.
+Those components need acceptance against the application's actual configuration.
+
+Run each pinned qualification in a separate Python environment. For the
+recommended 0.7.49:
 
 ```sh
-python -m pip install 'deepagents==0.7.49'
-python scripts/test-deepagents-workspace.py
+python -m pip install 'deepagents==0.7.49' 'langgraph==1.3.3'
+python scripts/test-deepagents-workspace.py --deepagents-version 0.7.49
+python scripts/test-workspace-tools.py --framework langgraph
 ```
 
-The gate refuses a missing/different DeepAgents version and refuses skipped
-tests. The complete graph regression uses the actual `create_deep_agent`,
+For legacy interoperability with 0.7.15:
+
+```sh
+python -m pip install 'deepagents==0.7.15' 'langgraph==1.3.3'
+python scripts/test-deepagents-workspace.py --deepagents-version 0.7.15
+python scripts/test-workspace-tools.py --framework langgraph
+```
+
+The gate verifies the requested exact DeepAgents version, checks that the
+package extra admits it and refuses skipped tests. CI runs 0.7.15 on Python 3.14
+and 0.7.49 on Python 3.11 with the same pinned LangGraph version. The complete
+graph regression uses the actual `create_deep_agent`,
 `CompositeBackend`, filesystem tools and LangGraph runtime. A deterministic chat
 model issues tool calls and an in-memory transport double implements the HTTP
 boundary. It proves:
@@ -39,12 +65,19 @@ boundary. It proves:
   graph thread with the same owner tuple.
 - Graph checkpoints and workspace files have independent lifetimes.
 - A file-only backend does not register the `execute` tool.
+- Read denials reject the tested path aliases before the remote backend reads content.
 
-The 2026-12-13 local run passed 30 tests with DeepAgents 0.7.49, LangGraph 1.3.3
-and LangChain 1.6.0 on Python 3.12. This is real harness execution with a model
-stub and transport double. Separate hosted process gates cover the deployed
-service contracts. Neither proves the consuming application's login, membership
-checks, sandbox launcher or end-to-end model quality.
+The earlier 2026-12-13 local run passed 30 tests with DeepAgents 0.7.49,
+LangGraph 1.3.3 and LangChain 1.6.0 on Python 3.12. On 2026-12-14, separate
+0.7.15 and 0.7.49 environments each passed 31 backend, library, sandbox and
+complete graph tests, including path-alias denial, plus 7 LangGraph/shared-tool
+tests, using LangGraph 1.3.3 and Python 3.12.16. Both used ordinary adapter
+construction, with no skipped tests.
+
+This is real harness execution with a model stub and transport double. Separate
+hosted process gates cover the deployed service contracts and explicitly run
+with DeepAgents 0.7.15. Neither proves the consuming application's login,
+membership checks, sandbox launcher or end-to-end model quality.
 
 ## MCP version compatibility
 
@@ -106,7 +139,7 @@ paid model calls and the consuming application's complete workflow remain
 separate evidence. These checks do not turn deployment choices into a blanket
 manual release gate.
 
-## LangGraph and Studio tools
+## LangGraph and application tools
 
 The optional Python factories share one `WorkspaceTools` implementation over the
 existing authenticated `WorkspaceClient`. They expose five workspace operations
@@ -125,9 +158,9 @@ The strict runner refuses missing/wrong dependencies or skipped tests. The real
 hosted workspace qualification additionally runs a deterministic `StateGraph`
 and `ToolNode` against the actual service through TLS, with persistent output,
 stale-write rejection and current application authorization checks. There is no
-paid model, proprietary Studio source or real sandbox in that fixture.
+paid model, proprietary application source or real sandbox in that fixture.
 
-See [the Studio integration guide](studio-workspace-integration.md) for the
+See [the application integration guide](studio-workspace-integration.md) for the
 fixed-scope factories, storage profiles and actual deployment acceptance.
 
 For the enabled Codex task adapter, executable hashing proves which bytes will

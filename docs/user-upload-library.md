@@ -207,7 +207,7 @@ DeepAgents routes and sandbox copies. They run the actual pinned DeepAgents
 protocol against a transport test double. Rust and hosted-process tests cover
 the production authorization, storage and database contracts separately.
 
-A proprietary application such as iQ Studio integrates through these public
-APIs without exposing its source. Its acceptance test must exercise its actual
+A proprietary application integrates through these public APIs without exposing
+its source. Its acceptance test must exercise its actual
 login, upload UI, saved conversations, membership revocation and sandbox launcher.
 Infimount's repository tests cannot prove those application-specific decisions.

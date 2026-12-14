@@ -47,10 +47,10 @@ protocols. Infimount should not imply that provider reach alone is unique.
 
 ## Improvements that deserve priority
 
-On 2026-12-14 the user selected LangGraph and iQ Studio as the first application
-target. [ADR 0017](../adr/0017-current-mcp-and-studio-workspace-tools.md) accepts
+On 2026-12-14 the user selected an agent platform using LangGraph as the first
+integration target. [ADR 0017](../adr/0017-current-mcp-and-studio-workspace-tools.md) accepts
 native current MCP and a small shared workspace tool surface. The
-[Studio guide](../studio-workspace-integration.md) applies the useful integration
+[application integration guide](../studio-workspace-integration.md) applies the useful integration
 lessons while retaining a narrow scope. This does not adopt the rest of any
 competitor's platform.
 

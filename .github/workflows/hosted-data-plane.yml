@@ -7,6 +7,11 @@ on:
         required: false
         default: ""
         type: string
+      retain_images:
+        description: "Retain qualified native image archives for an integration trial"
+        required: false
+        default: false
+        type: boolean
   pull_request:
     branches: ["main"]
     paths:
@@ -35,6 +40,7 @@ on:
       - "scripts/test-deepagents-workspace.py"
       - "python/infimount/**"
       - "python/tests/test_workspace.py"
+      - "python/tests/test_workspace_tools.py"
       - "python/tests/test_user_library.py"
       - "python/pyproject.toml"
       - "scripts/render-hosted-private-deployment.py"
@@ -75,6 +81,7 @@ on:
       - "scripts/test-deepagents-workspace.py"
       - "python/infimount/**"
       - "python/tests/test_workspace.py"
+      - "python/tests/test_workspace_tools.py"
       - "python/tests/test_user_library.py"
       - "python/pyproject.toml"
       - "scripts/render-hosted-private-deployment.py"
@@ -88,6 +95,12 @@ on:
       - "docs/hosted-postgres-state.md"
       - "docs/hosted-sqlite-state.md"
   workflow_dispatch:
+    inputs:
+      retain_images:
+        description: "Retain qualified native image archives for seven days"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -104,19 +117,41 @@ env:
   AWS_EC2_METADATA_DISABLED: "true"
 
 jobs:
-  workspace-client:
-    name: Scoped DeepAgents and sandbox contract
+  workspace-client-compatibility:
+    name: DeepAgents ${{ matrix.deepagents }} (Python ${{ matrix.python }})
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deepagents: "0.7.15"
+            python: "3.14"
+          - deepagents: "0.7.49"
+            python: "3.11"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - name: Install pinned DeepAgents protocol
-        run: pip install 'deepagents==0.7.49'
+        run: pip install 'deepagents==${{ matrix.deepagents }}' 'langgraph==1.3.3'
       - name: Qualify remote adapter and sandbox conflict handling
-        run: python scripts/test-deepagents-workspace.py
+        run: |
+          python scripts/test-deepagents-workspace.py --deepagents-version '${{ matrix.deepagents }}'
+          python scripts/test-workspace-tools.py --framework langgraph
+
+  workspace-client:
+    name: Scoped DeepAgents and sandbox contract
+    needs: workspace-client-compatibility
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every pinned compatibility environment
+        env:
+          QUALIFICATION_RESULT: ${{ needs.workspace-client-compatibility.result }}
+        run: test "$QUALIFICATION_RESULT" = success
 
   qualify:
     name: Identity, confined filesystem and synthetic S3
@@ -182,10 +217,10 @@ jobs:
           --report-prefix hosted-fastmcp-clients-acceptance
       - name: Qualify scoped workspace backend and trusted sandbox handoff
         run: |
-          pip install 'deepagents==0.7.49' 'langgraph==1.3.3'
+          pip install 'deepagents==0.7.15' 'langgraph==1.3.3'
           python scripts/test-workspace-tools.py --framework langgraph
-          python scripts/test-deepagents-workspace.py
-          python scripts/qualify-hosted-workspace.py --binary target/debug/infimount-hosted --require-adapter --report hosted-workspace-acceptance.json
+          python scripts/test-deepagents-workspace.py --deepagents-version 0.7.15
+          python scripts/qualify-hosted-workspace.py --binary target/debug/infimount-hosted --require-adapter --deepagents-version 0.7.15 --report hosted-workspace-acceptance.json
       - name: Qualify PostgreSQL replicas with separate pod scratch
         run: >-
           python scripts/qualify-hosted-replicated.py --binary target/debug/infimount-hosted
@@ -380,19 +415,32 @@ jobs:
           name: hosted-isolated-${{ matrix.arch }}
           path: isolated-evidence/*.json
           if-no-files-found: error
-      - name: Preserve the exact qualified release image
-        if: inputs.release_tag != ''
+      - name: Preserve the exact qualified image
+        if: inputs.release_tag != '' || inputs.retain_images || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         env:
           IMAGE_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           mkdir -p hosted-image
-          docker save "infimount-hosted:qualification-$IMAGE_ARCH" | gzip -n > "hosted-image/$IMAGE_ARCH.tar.gz"
           docker image inspect "infimount-hosted:qualification-$IMAGE_ARCH" > "hosted-image/$IMAGE_ARCH.inspect.json"
+          jq -e --arg arch "$IMAGE_ARCH" --arg revision "$GITHUB_SHA" '
+            length == 1 and
+            .[0].Architecture == $arch and
+            .[0].Os == "linux" and
+            .[0].Config.Labels["org.opencontainers.image.revision"] == $revision and
+            .[0].Config.Labels["org.opencontainers.image.source"] == "https://github.com/infimount/infimount"
+          ' "hosted-image/$IMAGE_ARCH.inspect.json" >/dev/null
+          docker save "infimount-hosted:qualification-$IMAGE_ARCH" | gzip -n > "hosted-image/$IMAGE_ARCH.tar.gz"
+          (
+            cd hosted-image
+            sha256sum "$IMAGE_ARCH.tar.gz" "$IMAGE_ARCH.inspect.json" > "$IMAGE_ARCH.sha256"
+            sha256sum --check "$IMAGE_ARCH.sha256"
+          )
       - uses: actions/upload-artifact@v6
-        if: inputs.release_tag != ''
+        if: inputs.release_tag != '' || inputs.retain_images || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         with:
           name: hosted-image-${{ matrix.arch }}
           path: hosted-image/*
           if-no-files-found: error
           compression-level: 0
+          retention-days: ${{ inputs.release_tag != '' && '0' || '7' }}
