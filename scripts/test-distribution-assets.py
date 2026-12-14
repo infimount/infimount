@@ -3,6 +3,9 @@
 import importlib.util
 import io
 import json
+import shutil
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -31,6 +34,24 @@ class DistributionTests(unittest.TestCase):
                 archive.addfile(member, io.BytesIO(data))
         self.image = {"schema_version": 1, "tag": "v0.8.2-rc.1", "source_commit": "a" * 40, "image": "ghcr.io/infimount/infimount-hosted", "digest": "sha256:" + "b" * 64, "platforms": [{"platform": "linux/" + arch, "digest": "sha256:" + str(number) * 64, "config_digest": "sha256:" + str(number + 2) * 64} for number, arch in enumerate(["amd64", "arm64"], 1)]}
         self.write_image()
+
+    def selected_fixture(self):
+        directory = self.directory / "selected"
+        directory.mkdir()
+        manifest = {"schema_version": 1, "tag": "v" + self.version, "source_commit": "a" * 40,
+                    "files": distribution.check_python(self.directory, self.version)}
+        row = next(row for row in manifest["files"] if row["platform"] == "linux-x86_64")
+        shutil.copy2(self.directory / row["file"], directory / row["file"])
+        self.write_inventory(directory, manifest)
+        return directory, manifest, row
+
+    def write_inventory(self, directory, manifest):
+        (directory / "python-distribution.json").write_text(json.dumps(manifest))
+
+    def verify_selected(self, directory, **changes):
+        arguments = {"tag": "v" + self.version, "revision": "a" * 40, "platform": "linux-x86_64"}
+        arguments.update(changes)
+        return distribution.check_selected_python(directory, **arguments)
 
     def write_image(self):
         (self.directory / "hosted-image.json").write_text(json.dumps(self.image))
@@ -80,6 +101,107 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, expected):
                 distribution.check_image(self.directory, "v" + self.version, "a" * 40)
             self.image[field] = original
+
+    def test_producer_inventory_cli_and_selected_wheel_preserve_release_validation(self):
+        command = [sys.executable, str(Path(distribution.__file__)), str(self.directory),
+                   "v" + self.version, "--revision", "a" * 40]
+        produced = subprocess.run(command + ["--python-only", "--write-inventory"], capture_output=True, text=True)
+        self.assertEqual(produced.returncode, 0, produced.stdout + produced.stderr)
+        released = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(released.returncode, 0, released.stdout + released.stderr)
+        directory = self.directory / "downloaded"
+        directory.mkdir()
+        manifest = json.loads((self.directory / "python-distribution.json").read_text())
+        row = next(row for row in manifest["files"] if row["platform"] == "linux-x86_64")
+        shutil.copy2(self.directory / row["file"], directory / row["file"])
+        shutil.copy2(self.directory / "python-distribution.json", directory / "python-distribution.json")
+        selected = subprocess.run([sys.executable, str(Path(distribution.__file__)), str(directory),
+                                   "v" + self.version, "--revision", "a" * 40,
+                                   "--python-platform", "linux-x86_64"], capture_output=True, text=True)
+        self.assertEqual(selected.returncode, 0, selected.stdout + selected.stderr)
+        self.assertEqual(self.verify_selected(directory), row)
+
+    def test_selected_wheel_requires_producer_inventory_and_exact_identity(self):
+        directory, manifest, _ = self.selected_fixture()
+        (directory / "python-distribution.json").unlink()
+        with self.assertRaisesRegex(ValueError, "missing Python producer inventory"):
+            self.verify_selected(directory)
+        self.write_inventory(directory, manifest)
+        for changes, message in [
+            ({"revision": ""}, "exact source revision"),
+            ({"revision": "b" * 40}, "inventory source mismatch"),
+            ({"tag": "v0.8.2-rc.2"}, "inventory tag mismatch"),
+            ({"platform": "macos-arm64"}, "selected platform file"),
+        ]:
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, message):
+                self.verify_selected(directory, **changes)
+
+    def test_selected_wheel_rejects_manifest_size_hash_and_platform_mismatch(self):
+        directory, manifest, row = self.selected_fixture()
+        for field, value, message in [
+            ("bytes", row["bytes"] + 1, "size disagrees"),
+            ("sha256", "0" * 64, "checksum disagrees"),
+            ("file", "infimount-0.8.2rc1-cp310-abi3-win_amd64.whl", "filename and platform disagree"),
+            ("file", "infimount-0.8.2rc2-cp310-abi3-manylinux_2_28_x86_64.whl", "wheel version mismatch"),
+        ]:
+            original = row[field]
+            row[field] = value
+            self.write_inventory(directory, manifest)
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, message):
+                self.verify_selected(directory)
+            row[field] = original
+
+    def test_selected_wheel_rejects_unsafe_and_ambiguous_manifest_names(self):
+        directory, manifest, row = self.selected_fixture()
+        original = row["file"]
+        for value in ("../outside.whl", "/tmp/outside.whl", "..\\outside.whl"):
+            row["file"] = value
+            self.write_inventory(directory, manifest)
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "unsafe Python inventory filename"):
+                self.verify_selected(directory)
+        row["file"] = original
+        manifest["files"][-1] = dict(row)
+        self.write_inventory(directory, manifest)
+        with self.assertRaisesRegex(ValueError, "ambiguous Python inventory entry"):
+            self.verify_selected(directory)
+
+    def test_selected_wheel_rejects_missing_ambiguous_and_tampered_payloads(self):
+        directory, _, row = self.selected_fixture()
+        wheel = directory / row["file"]
+        original = wheel.read_bytes()
+        wheel.unlink()
+        with self.assertRaisesRegex(ValueError, "exactly one downloaded wheel"):
+            self.verify_selected(directory)
+        wheel.write_bytes(original)
+        extra = directory / "unverified.whl"
+        extra.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "exactly one downloaded wheel"):
+            self.verify_selected(directory)
+        extra.unlink()
+        wheel.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "checksum disagrees"):
+            self.verify_selected(directory)
+
+    def test_selected_wheel_still_checks_metadata_after_matching_inventory(self):
+        directory, manifest, row = self.selected_fixture()
+        changed = self.write_wheel(self.tags[0], self.metadata.replace("0.8.2rc1", "0.8.2"))
+        wheel = directory / row["file"]
+        shutil.copy2(changed, wheel)
+        row.update(sha256=distribution.file_hash(wheel), bytes=wheel.stat().st_size)
+        self.write_inventory(directory, manifest)
+        with self.assertRaisesRegex(ValueError, "metadata disagrees"):
+            self.verify_selected(directory)
+
+    def test_selected_verification_cannot_rewrite_producer_inventory(self):
+        directory, _, _ = self.selected_fixture()
+        before = (directory / "python-distribution.json").read_bytes()
+        result = subprocess.run([sys.executable, str(Path(distribution.__file__)), str(directory),
+                                 "v" + self.version, "--revision", "a" * 40,
+                                 "--python-platform", "linux-x86_64", "--write-inventory"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot rewrite the producer inventory", result.stderr)
+        self.assertEqual((directory / "python-distribution.json").read_bytes(), before)
 
 
 if __name__ == "__main__":

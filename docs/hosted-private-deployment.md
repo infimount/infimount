@@ -189,6 +189,41 @@ provider passes the [presigned-upload qualification](hosted-presigned-provider-p
 The repository qualifies a pinned Silo build. Older upstream MinIO is not
 qualified, and AWS S3 still needs deployment-specific conformance evidence.
 
+## Probe the deployed workspace API
+
+After the service is reachable, run
+[`scripts/probe-workspace-deployment.py`](../scripts/probe-workspace-deployment.py)
+from the trusted gateway network using the qualified installed Python SDK,
+actual delegated test scopes and a bearer-token file. The
+[application integration guide](studio-workspace-integration.md#executable-workspace-api-probe)
+defines the scope-file format, command and exact acceptance boundary.
+
+This small scenario exercises the actual public HTTPS route, CA trust, upload
+proxy, user-library original, read-only selected SDK view, workspace writes,
+client reconnect and stale-write rejection. Foreign-user and second-agent
+isolation each require a successful write/read control first. The same scenario
+is exercised against disposable SQLite and PostgreSQL hosted-process fixtures
+in CI. That CI result does not imply that this particular deployment was tested.
+
+The externally visible URL and prefix must agree with the service's `public_url`
+and upload grants. The SDK forwards credentials only to the same verified
+HTTPS origin and expected upload path. A proxy rewriting the public origin or
+prefix needs matching service configuration. The probe can expose that mismatch
+before an application integration attempt.
+
+Use dedicated authorized integration identities. The probe creates only fresh
+synthetic originals and run-unique workspace paths. It journals operation IDs
+and cleans up only acknowledged exact revisions. A newer revision, ambiguous
+response or failed cleanup produces failure evidence for reconciliation, with
+no broad cleanup operation. Reports contain no bearer credentials and require
+a new private output file.
+
+Reconnecting SDK clients does not establish process restart or failover. Gateway
+login and membership checks, the actual sandbox lifecycle, credential rotation,
+network policy enforcement and coordinated database/content recovery remain
+deployment acceptance tasks. A delegated token's ability to select an allowed
+user scope is part of the gateway trust contract.
+
 ## Qualification with external egress blocked
 
 The Dockerfile provides a `qualification` target extending the exact production

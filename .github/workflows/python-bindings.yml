@@ -187,4 +187,11 @@ jobs:
           if [ -z "$tag" ]; then
             tag="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           fi
-          python scripts/check-distribution-assets.py distribution "$tag" --python-only
+          python scripts/check-distribution-assets.py distribution "$tag" --python-only \
+            --revision "$GITHUB_SHA" --write-inventory
+      - name: Preserve the qualified Python inventory
+        uses: actions/upload-artifact@v6
+        with:
+          name: python-distribution-inventory
+          path: distribution/python-distribution.json
+          if-no-files-found: error

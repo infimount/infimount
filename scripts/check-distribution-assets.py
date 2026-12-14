@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate native wheel coverage and digest-pinned hosted release identity."""
+"""Validate native distributions or one source-pinned development wheel."""
 from __future__ import annotations
 
 import argparse
@@ -33,8 +33,11 @@ def safe_member(name):
 
 
 def file_hash(path):
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def wheel_platform(tag):
@@ -51,6 +54,35 @@ def wheel_platform(tag):
     raise ValueError(f"unqualified wheel platform: {tag}")
 
 
+def wheel_identity(name, expected_version):
+    match = re.fullmatch(r"infimount-([^-]+)-cp310-abi3-(.+)\.whl", name)
+    require(match is not None, f"unexpected wheel name or ABI: {name}")
+    require(match[1] == expected_version, f"wheel version mismatch: {name}")
+    return wheel_platform(match[2]), match[2]
+
+
+def check_wheel(path, expected_version):
+    platform, filename_tags = wheel_identity(path.name, expected_version)
+    with zipfile.ZipFile(path) as archive:
+        members = archive.infolist()
+        require(all(safe_member(item.filename) for item in members), "unsafe wheel member")
+        require(sum(item.file_size for item in members) <= 256 * 1024 * 1024, "wheel uncompressed size exceeds limit")
+        metadata_names = [item.filename for item in members if item.filename.endswith(".dist-info/METADATA")]
+        wheel_names = [item.filename for item in members if item.filename.endswith(".dist-info/WHEEL")]
+        require(len(metadata_names) == len(wheel_names) == 1, "wheel metadata is ambiguous")
+        require(archive.getinfo(metadata_names[0]).file_size <= 1024 * 1024, "wheel metadata exceeds limit")
+        metadata = email.parser.BytesParser().parsebytes(archive.read(metadata_names[0]))
+        require(metadata["Name"] == "infimount" and metadata["Version"] == expected_version, "wheel metadata disagrees with release")
+        require(metadata["Requires-Python"] == ">=3.10", "wheel Python version contract mismatch")
+        wheel_metadata = email.parser.BytesParser().parsebytes(archive.read(wheel_names[0]))
+        tags = wheel_metadata.get_all("Tag") or []
+        require(tags and all(tag.startswith("cp310-abi3-") for tag in tags), "wheel lacks the qualified ABI3 tag")
+        require(set(tags) == {f"cp310-abi3-{tag}" for tag in filename_tags.split(".")}, "wheel filename and metadata platform disagree")
+        require(any(item.filename.startswith("infimount/_native") and item.filename.endswith((".so", ".pyd")) for item in members), "wheel is missing the native extension")
+        require("infimount/__init__.py" in archive.namelist(), "wheel is missing the public package")
+    return {"file": path.name, "platform": platform, "sha256": file_hash(path), "bytes": path.stat().st_size}
+
+
 def check_python(directory, version):
     expected_version = python_version(version)
     wheels = sorted(directory.glob("*.whl"))
@@ -58,30 +90,11 @@ def check_python(directory, version):
     seen = set()
     inventory = []
     for path in wheels:
-        match = re.fullmatch(r"infimount-([^-]+)-cp310-abi3-(.+)\.whl", path.name)
-        require(match is not None, f"unexpected wheel name or ABI: {path.name}")
-        require(match[1] == expected_version, f"wheel version mismatch: {path.name}")
-        platform = wheel_platform(match[2])
+        row = check_wheel(path, expected_version)
+        platform = row["platform"]
         require(platform not in seen, f"duplicate wheel platform: {platform}")
         seen.add(platform)
-        with zipfile.ZipFile(path) as archive:
-            members = archive.infolist()
-            require(all(safe_member(item.filename) for item in members), "unsafe wheel member")
-            require(sum(item.file_size for item in members) <= 256 * 1024 * 1024, "wheel uncompressed size exceeds limit")
-            metadata_names = [item.filename for item in members if item.filename.endswith(".dist-info/METADATA")]
-            wheel_names = [item.filename for item in members if item.filename.endswith(".dist-info/WHEEL")]
-            require(len(metadata_names) == len(wheel_names) == 1, "wheel metadata is ambiguous")
-            require(archive.getinfo(metadata_names[0]).file_size <= 1024 * 1024, "wheel metadata exceeds limit")
-            metadata = email.parser.BytesParser().parsebytes(archive.read(metadata_names[0]))
-            require(metadata["Name"] == "infimount" and metadata["Version"] == expected_version, "wheel metadata disagrees with release")
-            require(metadata["Requires-Python"] == ">=3.10", "wheel Python version contract mismatch")
-            wheel_metadata = email.parser.BytesParser().parsebytes(archive.read(wheel_names[0]))
-            tags = wheel_metadata.get_all("Tag") or []
-            require(tags and all(tag.startswith("cp310-abi3-") for tag in tags), "wheel lacks the qualified ABI3 tag")
-            require(set(tags) == {f"cp310-abi3-{tag}" for tag in match[2].split(".")}, "wheel filename and metadata platform disagree")
-            require(any(item.filename.startswith("infimount/_native") and item.filename.endswith((".so", ".pyd")) for item in members), "wheel is missing the native extension")
-            require("infimount/__init__.py" in archive.namelist(), "wheel is missing the public package")
-        inventory.append({"file": path.name, "platform": platform, "sha256": file_hash(path), "bytes": path.stat().st_size})
+        inventory.append(row)
     require(seen == PLATFORMS, "wheel platform coverage is incomplete")
     sources = sorted(directory.glob("infimount-*.tar.gz"))
     require(len(sources) == 1, "exactly one Python source archive is required")
@@ -98,6 +111,51 @@ def check_python(directory, version):
     source = sources[0]
     inventory.append({"file": source.name, "platform": "source", "sha256": file_hash(source), "bytes": source.stat().st_size})
     return inventory
+
+
+def check_selected_python(directory, tag, revision, platform):
+    require(platform in PLATFORMS, "unqualified Python platform")
+    require(tag.startswith("v"), "candidate tag must start with v")
+    expected_version = python_version(tag[1:])
+    require(re.fullmatch(r"[0-9a-f]{40}", revision), "selected wheel requires the exact source revision")
+    manifest_path = directory / "python-distribution.json"
+    require(manifest_path.is_file(), "missing Python producer inventory")
+    manifest = json.loads(manifest_path.read_text())
+    require(isinstance(manifest, dict) and manifest.get("schema_version") == 1, "Python inventory schema mismatch")
+    require(manifest.get("tag") == tag, "Python inventory tag mismatch")
+    require(manifest.get("source_commit") == revision, "Python inventory source mismatch")
+    rows = manifest.get("files")
+    require(isinstance(rows, list) and len(rows) == len(PLATFORMS) + 1, "Python inventory coverage is incomplete")
+    by_platform = {}
+    names = set()
+    for row in rows:
+        require(isinstance(row, dict) and set(row) == {"file", "platform", "sha256", "bytes"}, "invalid Python inventory entry")
+        name = row["file"]
+        require(isinstance(name, str) and name not in ("", ".", "..") and "/" not in name and "\\" not in name,
+                "unsafe Python inventory filename")
+        row_platform = row["platform"]
+        require(isinstance(row_platform, str) and row_platform in PLATFORMS | {"source"}, "unqualified Python inventory platform")
+        require(row_platform not in by_platform and name not in names, "ambiguous Python inventory entry")
+        if row_platform == "source":
+            require(name == f"infimount-{expected_version}.tar.gz", "source inventory filename disagrees with candidate")
+        else:
+            actual_platform, _ = wheel_identity(name, expected_version)
+            require(actual_platform == row_platform, "wheel inventory filename and platform disagree")
+        require(isinstance(row["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", row["sha256"]), "invalid Python inventory checksum")
+        require(type(row["bytes"]) is int and row["bytes"] >= 0, "invalid Python inventory size")
+        by_platform[row_platform] = row
+        names.add(name)
+    require(set(by_platform) == PLATFORMS | {"source"}, "Python inventory platform coverage is incomplete")
+    expected = by_platform[platform]
+    wheels = sorted(directory.glob("*.whl"))
+    require(len(wheels) == 1, "exactly one downloaded wheel is required for selected-platform verification")
+    wheel = wheels[0]
+    require(wheel.name == expected["file"], "downloaded wheel does not match the selected platform file")
+    require(wheel.stat().st_size == expected["bytes"], "downloaded wheel size disagrees with producer inventory")
+    require(file_hash(wheel) == expected["sha256"], "downloaded wheel checksum disagrees with producer inventory")
+    actual = check_wheel(wheel, expected_version)
+    require(actual == expected, "downloaded wheel disagrees with producer inventory")
+    return actual
 
 
 def check_image(directory, tag, revision):
@@ -120,9 +178,16 @@ def main():
     parser.add_argument("tag")
     parser.add_argument("--revision", default="")
     parser.add_argument("--python-only", action="store_true")
+    parser.add_argument("--python-platform", choices=sorted(PLATFORMS),
+                        help="verify one downloaded wheel against the producer inventory and exact source revision")
     parser.add_argument("--write-inventory", action="store_true")
     args = parser.parse_args()
     require(args.tag.startswith("v"), "release tag must start with v")
+    if args.python_platform:
+        require(not args.write_inventory, "selected-platform verification cannot rewrite the producer inventory")
+        wheel = check_selected_python(args.directory, args.tag, args.revision, args.python_platform)
+        print(f"Selected wheel verified: {wheel['file']} from {args.revision} ({args.tag})")
+        return
     files = check_python(args.directory, args.tag[1:])
     if not args.python_only:
         check_image(args.directory, args.tag, args.revision)
