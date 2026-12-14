@@ -101,12 +101,25 @@ Desktop notifications, when enabled by the user, are attention signals only. The
 
 ## Dependency audit policy
 
-The dependency audit blocks RustSec vulnerabilities regardless of severity, except for two documented scopes enforced by [.github/workflows/deps-audit.yml](../.github/workflows/deps-audit.yml):
+The dependency audit blocks RustSec vulnerabilities regardless of severity, except for the two documented exceptions in [.github/workflows/deps-audit.yml](../.github/workflows/deps-audit.yml):
 
-- [`RUSTSEC-2023-0071`](https://rustsec.org/advisories/RUSTSEC-2023-0071.html), the Marvin timing attack in `rsa`, has no fixed release. It is pulled transitively by reqsign's optional Azure client-certificate/JWT support, which Infimount does not enable or expose. The audit verifies the documented inverse dependency tree. Remove the exception when a fixed `rsa` release is available.
+- [`RUSTSEC-2023-0071`](https://github.com/RustSec/advisory-db/blob/main/crates/rsa/RUSTSEC-2023-0071.md), the Marvin timing attack in `rsa`, is fixed in `rsa >=0.10.0`. The lockfile retains `rsa 0.9.10` through `reqsign-azure-storage 3.2.0`, `reqsign-core 3.3.0` and `reqsign-google 3.1.0`. Configured Google Cloud Storage service-account credentials reach private-key JWT signing through [the GCS operator](../crates/core/src/registry.rs) and reqsign. This is inherited security debt. The audit records the inverse dependency tree but does not establish timing-sidechannel nonapplicability. The hosted JWT verifier already uses `rsa 0.10.0`.
 - [`RUSTSEC-2026-0620`](curve25519-scoped-rustsec-exception.md) explicitly excludes x-only X25519 multiplication. An all-features, all-targets dependency guard allows only the pinned `age 0.11.5` to `x25519-dalek 2.0.1` to `curve25519-dalek 4.1.3` path. All other curve versions must be patched releases at least `5.1.0`.
 
-These scoped exceptions do not claim the affected crate versions are patched. JavaScript production audits have no ignored advisories.
+The RSA migration constraints were checked on 2026-12-14. The latest published
+reqsign 3.x core, Azure and Google releases still require `rsa ^0.9.2`. The
+upstream reqsign 4.x crypto-provider
+stack uses [`reqsign-crypto-rustcrypto 1.0.0`](https://docs.rs/crate/reqsign-crypto-rustcrypto/1.0.0/source/Cargo.toml)
+with `rsa ^0.10.0`. OpenDAL 0.58.x and 0.59.x retain reqsign 3.x.
+[`OpenDAL 0.60.0`](https://docs.rs/crate/opendal-core/0.60.0/source/Cargo.toml)
+uses reqsign 4.x and requires Rust 1.95, above this repository's Rust 1.94
+contract. Removing the remaining RSA exception therefore needs a separately
+qualified dependency/API migration or a supported upstream backport, not a
+lockfile-only patch. Remove the exception after all remaining RSA consumers use
+a patched version and the credential-signing integrations pass qualification.
+
+These exceptions do not claim the retained affected crate versions are patched.
+JavaScript production audits have no ignored advisories.
 
 The previous [rmcp exception](rmcp-scoped-rustsec-exception.md) is retired.
 Infimount now uses rmcp 3.13.0, which includes the fix for RUSTSEC-2026-0462.
