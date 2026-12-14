@@ -196,7 +196,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install exact release MSRV (Rust 1.94)
-        uses: dtolnay/rust-toolchain@1.94
+        uses: dtolnay/rust-toolchain@1.120
         with:
           components: rustfmt, clippy
 
