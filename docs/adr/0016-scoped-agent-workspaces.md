@@ -11,7 +11,7 @@ explicit PostgreSQL replicated profile. Current deployment and schema contracts
 are in [the workspace guide](../hosted-agent-workspaces.md) and
 [replicated workspaces](../replicated-agent-workspaces.md).
 [ADR 0017](0017-current-mcp-and-studio-workspace-tools.md) adds the focused
-LangGraph and iQ Studio integration target.
+integration target of an agent platform using LangGraph.
 
 ## Decision
 
@@ -106,6 +106,6 @@ one-replica Recreate guard stays in place.
 - Existing artifact, Keycloak, confinement, container and migration gates remain.
 
 Each external application's login, agent authorization and sandbox integration
-must be verified through its deployed API/SDK behavior. This includes proprietary
-applications such as iQ Studio and does not require access to their source.
+must be verified through its deployed API/SDK behavior. Proprietary applications
+can qualify their integrations without exposing their source.
 

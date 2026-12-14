@@ -75,8 +75,8 @@ writers, arbitrary hard links and symlink traversal are not supported.
 A shared filesystem must provide these Linux namespace and durability semantics.
 A read-write-many volume is necessary for cross-node mounting, but the volume
 access mode alone does not prove the semantics. Qualify the actual NFS server,
-mount options, outage and failover behavior. No Hitachi appliance model is
-certified merely because its interface is named NFS, S3 or Fast File. SMB and
+mount options, outage and failover behavior. No storage appliance is
+certified solely by exposing an NFS or S3 interface. SMB and
 object-store FUSE mounts are not qualified by this feature. Keep SQLite and
 standalone durable staging on local Linux storage.
 

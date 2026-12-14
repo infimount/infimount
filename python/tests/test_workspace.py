@@ -1,7 +1,7 @@
 """Transport/unit contracts, including the real pinned DeepAgents protocol.
 
 The in-memory service below is deliberately a test double. These tests do not
-qualify HTTP, SQL persistence, Keycloak, or an actual iQ Studio deployment.
+qualify HTTP, SQL persistence, Keycloak, or a deployed consuming application.
 """
 from __future__ import annotations
 

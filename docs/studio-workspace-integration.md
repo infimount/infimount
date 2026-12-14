@@ -1,12 +1,12 @@
-# LangGraph and iQ Studio workspace integration
+# LangGraph workspace integration for agent platforms
 
-The first application target is a dependable file layer for LangGraph and
-iQ Studio. Studio binds the user and agent. Infimount persists their files over
-the configured storage. The same scoped operations work as ordinary LangGraph
-tools or through an optional FastMCP facade.
+This guide describes a dependable file layer for an agent platform using
+LangGraph. The consuming application binds the user and agent. Infimount persists
+their files over the configured storage. The same scoped operations work as
+ordinary LangGraph tools or through an optional FastMCP facade.
 
 This guide covers the Infimount integration contract. It does not claim that
-proprietary Studio source or its deployed login flow has been modified.
+proprietary application source or its deployed login flow has been modified.
 The scope is accepted in
 [ADR 0017](adr/0017-current-mcp-and-studio-workspace-tools.md).
 
@@ -14,7 +14,7 @@ The scope is accepted in
 
 ```mermaid
 flowchart TD
-    U["Studio: user login and selected agent"] --> A["Authorize and bind workspace"]
+    U["Application: user login and selected agent"] --> A["Authorize and bind workspace"]
     A --> L["LangGraph tools"]
     A --> M["Scoped MCP tools"]
     L --> W["Infimount workspace service"]
@@ -27,7 +27,7 @@ flowchart TD
 
 | Owner | Responsibilities |
 | --- | --- |
-| Studio | Login, current user-to-agent permission, selecting original uploads, graph execution, LangGraph checkpoints, sandbox lifecycle and output acceptance |
+| Application | Login, current user-to-agent permission, selecting original uploads, graph execution, LangGraph checkpoints, sandbox lifecycle and output acceptance |
 | Infimount | Scoped logical files, immutable original uploads, revision preconditions, transfer verification, persistence, retention and storage access |
 | Storage deployment | Service credentials, durable provider operations, its own availability and backup guarantees |
 
@@ -38,7 +38,7 @@ Original uploads belong to the user and can be explicitly selected for multiple
 agents without copying or granting the whole library.
 
 Backing storage does not need accounts for every application user. Service
-credentials reach a dedicated private namespace, while Infimount and Studio
+credentials reach a dedicated private namespace, while Infimount and the application
 enforce logical ownership. The workspace is managed content. It does not adopt
 an arbitrary existing bucket or NFS directory tree in place. Existing documents
 enter through explicit uploads or selections.
@@ -49,11 +49,15 @@ Use a wheel or source build containing this feature. The current source version
 is an unpublished release candidate. An extra declaration does not establish
 PyPI publication.
 
-| Extra | Pinned adapter dependency | Purpose |
+| Extra | Adapter dependency | Purpose |
 | --- | --- | --- |
 | `langgraph` | LangGraph 1.3.3 | Standard tools for a real `ToolNode` |
 | `mcp` | FastMCP 4.2.9 | Optional scoped MCP server factory |
-| `deepagents` | DeepAgents 0.7.49 | Existing complete file-backend protocol |
+| `deepagents` | `deepagents>=0.7.15,<0.8` | Existing complete file-backend protocol |
+
+DeepAgents 0.7.15 and 0.7.49 are qualified independently. Applications can retain
+their exact pin within the dependency range. That range does not establish
+qualification of every intervening or future 0.7 release.
 
 These integrations require Python 3.11 or later. The base package retains
 CPython 3.10 support and has no new mandatory Python runtime dependency.
@@ -108,8 +112,8 @@ def build_workspace_graph(
 An existing agent graph can use the returned tool list in its own `ToolNode`
 and model binding. Both synchronous and asynchronous tool calls use the same
 operations. Async wrappers move blocking HTTPS work off the event loop.
-Studio supplies its existing graph checkpointer. Keep clients, service tokens
-and tool bindings out of checkpoint state. Persist authorized selection
+The application supplies its existing graph checkpointer. Keep clients, service
+tokens and tool bindings out of checkpoint state. Persist authorized selection
 references, revisions and ordinary graph messages as appropriate.
 
 The application constructs a fresh binding for an authorized invocation. Never
@@ -175,20 +179,20 @@ useful when an application or harness consumes MCP instead of Python tools.
 
 The object is bound to one authorized user-agent scope. In-process use or a
 dedicated trusted run can use that binding directly. To expose it over HTTP,
-Studio must authenticate the connecting caller and ensure the caller is
+the application must authenticate the connecting caller and ensure the caller is
 authorized for that exact scope. Passing a FastMCP auth provider authenticates
 the caller, but does not itself map arbitrary users to the correct workspace.
 Do not mount one owner's facade globally for unrelated users.
 
 The underlying `WorkspaceClient` still authenticates every storage request with
 the gateway credential. That service credential does not authenticate the client
-connecting to Studio. These are separate boundaries.
+connecting to the application. These are separate boundaries.
 
 The hosted service's existing `/mcp` endpoint retains its immutable artifact
 catalog. The mutable workspace API is `/workspace`. The optional Python facade
 adapts that API without changing artifact publication semantics.
 
-## Storage choice for the first Studio deployment
+## Storage choice for the first application deployment
 
 | Profile | Fit and evidence |
 | --- | --- |
@@ -206,7 +210,7 @@ successful mount does not prove those guarantees.
 ## Deployment acceptance
 
 Repository tests qualify tools, protocols and the real hosted process. One
-actual Studio deployment must demonstrate this sequence through its UI and APIs:
+actual application deployment must demonstrate this sequence through its UI and APIs:
 
 1. A user logs in, uploads an original and finds it again in a new session.
 2. The user selects the original for two authorized agents. Each receives only
@@ -217,7 +221,7 @@ actual Studio deployment must demonstrate this sequence through its UI and APIs:
    a conflict. A foreign user or agent cannot read that output.
 5. A membership change blocks the next storage operation through the application's
    credential callback.
-6. Studio materializes selected files into its sandbox, accepts selected outputs,
+6. The application materializes selected files into its sandbox, accepts selected outputs,
    replaces the sandbox and retrieves the committed output.
 7. The selected service and storage profile pass restart, credential rotation,
    interrupted transfer and coordinated database/content restore checks.
@@ -237,6 +241,6 @@ those projects have been independently qualified here.
 | [DeepAgents](https://docs.langchain.com/oss/python/deepagents/backends) | Reuse the harness's tool/backend contracts and keep checkpoints separate | A replacement agent runtime |
 | [OpenDAL YinYang](https://github.com/apache/opendal-yinyang) | Evaluate its upstream contracts before a future mount project | Adoption while the filesystem foundation remains experimental |
 
-The decision criterion is a complete, reliable Studio workflow. More interfaces,
+The decision criterion is a complete, reliable application workflow. More interfaces,
 continuous synchronization, POSIX mounting, atomic multi-file commits and
 additional providers follow demonstrated gaps in that workflow.

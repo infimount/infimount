@@ -8,6 +8,7 @@ Thank you for your interest in contributing to Infimount! This document provides
 - [Development Setup](#development-setup)
 - [Making Changes](#making-changes)
 - [Pull Request Process](#pull-request-process)
+- [Public Integration Examples](#public-integration-examples)
 - [Code Style](#code-style)
 - [Reporting Issues](#reporting-issues)
 
@@ -111,6 +112,18 @@ cargo test --workspace
 4. **Address review feedback** and update your PR as needed
 
 5. **Ensure CI passes** - all tests and linting must pass
+
+## Public Integration Examples
+
+Describe consuming applications and organizations with neutral roles such as
+"agent platform" or "application gateway". Use fictional example identities and
+domains. Employer names, private product names, internal issue references and
+private review results require explicit publication approval before inclusion in
+source files, documentation, examples, commit messages or pull-request descriptions.
+
+Public upstream project names remain appropriate when documenting compatibility.
+Record tested versions and reproducible evidence separately from a consuming
+application's deployment acceptance.
 
 ## Code Style
 

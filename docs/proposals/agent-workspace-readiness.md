@@ -1,11 +1,11 @@
 # Agent workspace readiness
 
-Reviewed on 2026-12-13 after the scoped workspace implementation in
+Reviewed on 2026-12-14 after the scoped workspace implementation in
 [PR #277](https://github.com/infimount/infimount/pull/277) and replicated workspaces
 and reusable user uploads in [PR #279](https://github.com/infimount/infimount/pull/279).
 The latest qualification at the exact candidate commit is authoritative. An
 earlier passing run does not supersede a later failing run. This assessment does
-not claim that an external iQ Studio deployment has been tested.
+not claim that an external application deployment has been tested.
 
 See the [harness compatibility matrix](../agent-harness-compatibility.md) for
 client-specific evidence and the [agent storage comparison](agent-storage-landscape.md)
@@ -40,7 +40,7 @@ that profile. Existing standalone deployment semantics remain unchanged.
 | Selected agent inputs | Trusted read-only aliases tied to the user and target agent | Selection metadata is not a sandbox bearer capability |
 | Mutable files without lost edits | Immutable revisions and transactional head compare-and-swap | Conflicts require a fresh read |
 | Delete and recreate | Revisioned tombstones prevent stale updates | User-library file IDs cannot be reused, directory delete is per-file |
-| DeepAgents filesystem | Mutable and selected-input adapters tested with actual 0.7.49 | Other versions need their own contract qualification |
+| DeepAgents filesystem | Mutable and selected-input adapters tested independently with actual 0.7.15 and 0.7.49 | Package range `>=0.7.15,<0.8` admits installation, while other versions need their own contract qualification |
 | Sandbox working files | Trusted materialize/commit with captured base revisions | Provider execution, output acceptance and graph checkpoints belong to the platform |
 | Standalone metadata replacement | Offline SQLite-to-PostgreSQL migration preserves heads and tombstones | Does not convert a standalone deployment into replicated mode |
 | Replicated transfers | Two processes, separate scratch, acknowledged PUT survives receiving-process and scratch loss | Actual multi-node infrastructure, database failover and storage outages require deployment testing |
@@ -100,8 +100,8 @@ contract. A ReadWriteMany volume declaration alone does not prove it.
 
 ## Acceptance before broader claims
 
-An application such as iQ Studio can qualify its integration through the public
-API and SDK without sharing its proprietary source:
+A consuming application can qualify its integration through the public API and
+SDK without sharing its proprietary source:
 
 1. Authenticate a real user, upload and list an original, restart the session,
    and select that same original for two agents. Verify denied cross-user,

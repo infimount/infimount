@@ -1,4 +1,4 @@
-"""DeepAgents 0.7.49 backend for one trusted Infimount workspace.
+"""DeepAgents 0.7 backend for one trusted Infimount workspace.
 
 Install the infimount[deepagents] extra on Python 3.11 or later. Construct one
 backend per authenticated agent session. The workspace scope remains stable
@@ -9,27 +9,30 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime, timezone
-from importlib.metadata import version
 from threading import Lock
 from typing import Any
 
-from deepagents.backends.protocol import (
-    BackendProtocol, DeleteResult, EditResult, FileDownloadResponse,
-    FileInfo, FileUploadResponse, GlobResult, GrepResult, LsResult, ReadResult,
-    WriteResult,
-)
-from deepagents.backends.utils import (
-    InvalidGlobPatternError, compile_grep_include_glob,
-    perform_string_replacement, slice_read_response,
-)
+try:
+    from deepagents.backends.protocol import (
+        BackendProtocol, DeleteResult, EditResult, FileDownloadResponse,
+        FileInfo, FileUploadResponse, GlobResult, GrepResult, LsResult, ReadResult,
+        WriteResult,
+    )
+    from deepagents.backends.utils import (
+        InvalidGlobPatternError, compile_grep_include_glob,
+        perform_string_replacement, slice_read_response,
+    )
+except ImportError as error:
+    raise ImportError(
+        "The Infimount adapter requires the DeepAgents 0.7 backend protocol. "
+        "Install infimount[deepagents] (deepagents>=0.7.15,<0.8)."
+    ) from error
 
 from .workspace import (
     WorkspaceClient, WorkspaceError, WorkspaceFile, WorkspaceMetadata, WorkspaceScope,
     normalize_path,
 )
 from .library import SelectedInputClient
-
-QUALIFIED_DEEPAGENTS_VERSION = "0.7.49"
 
 
 def _file_info(metadata: WorkspaceMetadata) -> FileInfo:
@@ -89,11 +92,6 @@ class InfimountBackend(BackendProtocol):
     def __init__(self, client: WorkspaceClient | SelectedInputClient) -> None:
         if not isinstance(client.scope, WorkspaceScope):
             raise TypeError("Agent tools require an agent workspace or an explicit input selection.")
-        if version("deepagents") != QUALIFIED_DEEPAGENTS_VERSION:
-            raise RuntimeError(
-                "This adapter is qualified with deepagents=="
-                + QUALIFIED_DEEPAGENTS_VERSION + ". Install infimount[deepagents]."
-            )
         self._client = client
         self._seen: dict[str, str | None] = {}
         self._seen_lock = Lock()

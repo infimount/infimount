@@ -5,7 +5,7 @@ The fixture uses a disposable OAuth issuer, private CA, versioned Moto S3 and
 local SQLite. The full suite also uses disposable real PostgreSQL, including
 offline replacement with live workspace heads, tombstones and pending writes.
 This is one service process with concurrent callers and restart. It does not
-claim multi-replica operation, deployed iQ Studio integration or a real sandbox
+claim multi-replica operation, deployed application integration or a real sandbox
 runtime. --require-adapter requires pinned DeepAgents and LangGraph packages.
 """
 from __future__ import annotations
@@ -770,7 +770,7 @@ class FilesystemSandbox:
 
 
 def langgraph_integration(cluster, args, report):
-    """Actual ToolNode graph plus production HTTPS, no model or Studio claim."""
+    """Actual ToolNode graph plus production HTTPS, without a live application."""
     from importlib.metadata import PackageNotFoundError, version
     try:
         installed = version("langgraph")
@@ -790,7 +790,7 @@ def langgraph_integration(cluster, args, report):
     allowed = True
 
     def authorized_token(scopes):
-        # Synthetic application authorization. A deployed Studio supplies its
+        # Synthetic application authorization. A deployed application supplies its
         # actual login and current membership decision here.
         if not allowed:
             raise PermissionError("fixture membership revoked")
@@ -941,11 +941,11 @@ def adapter_integration(cluster, args, report):
     try:
         installed = version("deepagents")
     except PackageNotFoundError:
-        assert not args.require_adapter, "deepagents==0.7.49 is required by --require-adapter"
+        assert not args.require_adapter, f"deepagents=={args.deepagents_version} is required by --require-adapter"
         return {"workspace_client": "real HTTPS", "sandbox": "filesystem protocol fixture",
                 "deepagents": "explicitly omitted because the optional package is not installed",
                 "langgraph": graph}
-    assert installed == "0.7.49", f"unexpected DeepAgents version {installed}"
+    assert installed == args.deepagents_version, f"unexpected DeepAgents version {installed}, expected {args.deepagents_version}"
     from infimount.deepagents import InfimountBackend
     from deepagents.middleware.filesystem import FilesystemMiddleware
 
@@ -1143,6 +1143,8 @@ def main():
                         help="explicitly omit PostgreSQL backend and offline replacement qualification")
     parser.add_argument("--require-adapter", action="store_true",
                         help="require pinned DeepAgents middleware and actual LangGraph ToolNode execution")
+    parser.add_argument("--deepagents-version", choices=("0.7.15", "0.7.49"), default="0.7.49",
+                        help="exact DeepAgents version to qualify when its optional adapter is installed")
     parser.add_argument("--require-no-egress", action="store_true")
     args = parser.parse_args()
     args.image = None
@@ -1174,7 +1176,7 @@ def main():
         "postgres_replacement": "explicitly omitted by --sqlite-only" if args.sqlite_only else "real disposable PostgreSQL",
         "external_egress_denied": args.require_no_egress,
         "fixture_scope": "private-CA OAuth and versioned Moto S3, no presigned signature or multi-replica qualification",
-        "deployment_scope": "no live iQ Studio, production Keycloak, or external sandbox deployment is claimed",
+        "deployment_scope": "no live consuming application, production Keycloak, or external sandbox deployment is claimed",
     }
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

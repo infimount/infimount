@@ -4,7 +4,7 @@ Release status: included in the [v0.8.2-rc.1 source candidate](release-notes-0.8
 prepared for automated qualification. Candidate packages become available after
 release publication. v0.8.1 remains the stable release.
 
-The `infimount` Python package embeds a narrow Rust adapter over Infimount's
+The native `infimount.Client` API embeds a narrow Rust adapter over Infimount's
 shared policy, path validation and OpenDAL operations. It works in the Python
 process and does not start the desktop application, an MCP listener or the
 hosted Linux service. The implementation is approved by
@@ -36,15 +36,21 @@ operating-system authority can bypass any in-process library using another
 library or a system call. Use the authenticated hosted service or an independent
 sandbox when the Python code itself is untrusted.
 
-The package is an embedded storage API, not a drop-in Deep Agents
-`BackendProtocol` implementation. An embedding application can route an
-agent-facing `/outputs/` namespace to a configured storage prefix, but that
-adapter must translate paths, byte or text results, pagination and typed errors
-to the runtime's own contract. No Deep Agents version or sandbox adapter is
-qualified by the package tests in this release. In particular, there is no
-`edit`, overwrite, append, glob, grep, directory-creation or streaming-write API.
-Writes are create-only and bounded to 4 MiB. A runtime requiring those additional
-operations must explicitly reject them or use a separately qualified integration.
+The native `Client` is an embedded storage API and does not implement the
+DeepAgents `BackendProtocol`. Its storage tests do not qualify a DeepAgents
+backend or sandbox provider. This native API has no `edit`, overwrite, append,
+glob, grep, directory-creation or streaming-write operation. Writes are
+create-only and bounded to 4 MiB.
+
+The package separately provides qualified
+[hosted workspace adapters](hosted-agent-workspaces.md#deepagents-integration):
+`InfimountBackend` and `InfimountInputsBackend`. These implement the DeepAgents
+file contract over the authenticated hosted service, including mutable files
+and read-only selected inputs. See the
+[harness compatibility matrix](agent-harness-compatibility.md) for tested versions
+and the sandbox integration boundary. The native `Client` and hosted adapters
+have different authority and operation contracts.
+
 The native S3 bearer link also does not substitute for the hosted service's
 authenticated, backend-neutral download route.
 

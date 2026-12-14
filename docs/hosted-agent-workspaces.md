@@ -145,25 +145,32 @@ materialize and commit, keeping backend credentials outside the sandbox.
 ## DeepAgents integration
 
 For ordinary LangGraph graphs or a scoped MCP tool surface, use the optional
-factories described in [the Studio integration guide](studio-workspace-integration.md).
+factories described in [the application integration guide](studio-workspace-integration.md).
 Both call this same authenticated workspace API with fixed owner context and
 explicit revision preconditions. The existing hosted `/mcp` artifact catalog
 retains its separate immutable publication contract.
 
-Use a build containing this feature. Merging the source does not publish a
-package release. The optional Python extra pins the tested protocol:
+Use a source checkout or qualified release wheel containing this feature.
+Merging the source does not publish a package release. From the repository root,
+build and install the optional extra while retaining an application's chosen pin:
 
 ```sh
-pip install 'infimount[deepagents]'
+python -m pip install './python[deepagents]' 'deepagents==0.7.15'
 ```
 
-The integration requires Python 3.11 or later and DeepAgents 0.7.49. The base
-Infimount package retains its existing Python support. For source qualification:
+The integration requires Python 3.11 or later. The extra accepts
+`deepagents>=0.7.15,<0.8`, with exact 0.7.15 and 0.7.49 qualified independently.
+The dependency range is not evidence that every intervening or future release
+has been tested. The base Infimount package retains its existing Python support.
+For source qualification in a separate environment:
 
 ```sh
-python -m pip install 'deepagents==0.7.49'
-python scripts/test-deepagents-workspace.py
+python -m pip install 'deepagents==0.7.15' 'langgraph==1.3.3'
+python scripts/test-deepagents-workspace.py --deepagents-version 0.7.15
 ```
+
+The [compatibility matrix](agent-harness-compatibility.md#deepagents-evidence)
+includes the separate 0.7.49 gate, real graph tests and exact qualification scope.
 
 The trusted application creates `WorkspaceScope`, then
 `WorkspaceClient(service_url, scope, token_provider=...)`, then
@@ -173,13 +180,13 @@ can recheck membership and refresh the gateway token. HTTPS certificates are
 verified. A private CA can be provided through an `ssl.SSLContext`.
 
 Pass the initialized `InfimountBackend` instance to `create_deep_agent` or to a
-`CompositeBackend` route. The pinned DeepAgents release does not accept backend
-factories. Construct a new backend instance for an independent session or
+`CompositeBackend` route. Construct a new backend instance for an independent
+session or
 concurrent run, using the same stable scope when they should see the same files.
 
 The adapter supports listing, structured reads, create/replace writes, exact
 text edits, literal grep, glob, deletion, binary upload/download and async entry
-points. `write` follows the actual 0.7.49 upsert contract. An edit reads the
+points. `write` follows the qualified DeepAgents upsert contract. An edit reads the
 current content and compares its revision on commit. No stale edit is silently
 retried against newer content. Directory deletion is per-file and can report
 partial conflicts. Atomic rename and cross-file transactions are not provided.
@@ -271,11 +278,11 @@ streams paginated results within its maintenance deadline.
 The repository's gates cover SQL mutation/recovery, trusted scope enforcement,
 the actual pinned DeepAgents protocol and the production hosted process through
 TLS and OAuth. The workspace process script also exercises both SQL backends and
-offline migration when PostgreSQL is available. It does not qualify the actual
-iQ Studio login middleware, membership database or sandbox launcher.
+offline migration when PostgreSQL is available. It does not qualify the consuming
+application's login middleware, membership database or sandbox launcher.
 
-An external application, including proprietary iQ Studio, can qualify the
-integration through the API and SDK without sharing its source. Verify stable
+An external application can qualify its integration through the API and SDK
+without sharing its source. Verify stable
 ownership across sessions, denied cross-user and cross-agent requests, permission
 revocation and sandbox commits through the deployed application. This acceptance
 is separate from Infimount's own qualification. The [replicated profile](replicated-agent-workspaces.md) has separate

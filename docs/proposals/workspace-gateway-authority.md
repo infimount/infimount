@@ -81,8 +81,8 @@ membership decisions.
 An actual gateway integration must verify resumed sessions, denied cross-user
 and cross-agent access, revoked membership, scheduled owner resolution and
 sandbox output commits. These are API/SDK acceptance tests through the external
-application. Proprietary applications such as iQ Studio do not need to expose
-their source to qualify the integration. No live application integration is
+application. Proprietary applications do not need to expose their source to
+qualify the integration. No live application integration is
 claimed without the corresponding deployment evidence.
 
 This authority contract does not change the hosted service's single-process

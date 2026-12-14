@@ -22,19 +22,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added indexed SQLite and PostgreSQL metadata, restart recovery, offline state migration, durable publication receipts, optional quotas, retention and event delivery.
 - Added scoped mutable agent workspaces with revision preconditions and tombstones, plus immutable user-upload libraries whose selected originals can be reused explicitly by multiple agents (#277, #279).
 - Added an explicit PostgreSQL replication profile with shared versioned S3 or managed Linux file content. Acknowledged uploads survive loss of the receiving pod and its scratch disk, and any replica can complete them (#279).
-- Added Python workspace and library clients, a pinned DeepAgents file backend, read-only selected-input routing and explicit sandbox materialize/commit synchronization. Login, agent membership and graph checkpoints remain application responsibilities.
+- Added Python workspace and library clients, an optional DeepAgents file backend, read-only selected-input routing and explicit sandbox materialize/commit synchronization. Login, agent membership and graph checkpoints remain application responsibilities.
 - Added scoped LangGraph tools and an optional FastMCP workspace facade sharing five workspace operations and two optional selected-input operations, with explicit revision preconditions and paged reads.
 
 ### Changed
 
 - Upgrade rmcp to 3.13.0 for native MCP 2026-07-28 and legacy protocol support. Qualify current FastMCP 4.2.9 and maintained FastMCP 3.4.15 in separate environments. Remove the obsolete RUSTSEC-2026-0462 exception.
-- Focus the next application integration on LangGraph and iQ Studio, keeping login, agent permission, checkpoints and sandbox execution in the consuming application.
+- Focus the next integration on an agent platform using LangGraph, keeping login, agent permission, checkpoints and sandbox execution in the consuming application.
 
 - Removed arbitrary configuration-count, directory-scan and staging-sweep ceilings. Indexed publication history is uncapped unless the operator chooses capacity policy. Operational request, concurrency and storage budgets remain explicit (#278).
 - Keep standalone artifact/SQLite profiles single replica. Multiple workspace replicas require explicit replication configuration and a qualified shared content backend, rather than only changing the metadata database.
 
 ### Fixed
 
+- Allow applications to retain DeepAgents 0.7.15 with the optional `>=0.7.15,<0.8` dependency range. Remove the constructor equality check and qualify exact 0.7.15 and 0.7.49 independently.
 - Replace the legacy discovery-fallback shim with native modern discovery and direct first requests. Preserve legacy wire shapes and validate modern HTTP routing headers before dispatch. Qualify actual MCP Python and OpenAI Agents SDK clients against the sidecar and hosted TLS service.
 - Repair Pi, Claude Desktop and OpenCode example launch arguments, and qualify the Pi starter against the packaged sidecar.
 - Make the canonical dependency audit a required release publication dependency, including automated tag entry points.
