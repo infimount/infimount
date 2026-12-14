@@ -267,6 +267,14 @@ request, so a trusted credential process can rotate it during a run. Use
 need separate credentials. The callable `run_probe` accepts credential
 callbacks for trusted application orchestration.
 
+The SDK requests read pages of 64 KiB by default. Set `--read-chunk-bytes` to a
+positive page size within the deployment's configured `limits.inline_bytes`
+budget when necessary. This controls each request, not total file size. The
+probe checks the shared input tool's first-page encoding, revision and cursor,
+then uses the SDK's existing pinned-page reader to verify the complete original.
+A rejected page request preserves the service's stable error code, including
+`limit_exceeded`, in the report.
+
 | Check | Evidence produced |
 | --- | --- |
 | Uploaded original and selected input | Original bytes round-trip. The selected SDK view rejects writes, deletes and an unselected alias. |

@@ -902,6 +902,7 @@ def deployed_probe_integration(cluster, report):
         second_agent_scope=WorkspaceScope(**cluster.scope("deployment-probe-owner", "second-agent")),
         token_provider=lambda: cluster.token_for(scope=WORKSPACE_SCOPES + " " + LIBRARY_SCOPES),
         ssl_context=cluster.fixture.context,
+        read_chunk_bytes=cluster.config["limits"]["inline_bytes"],
     )
     if evidence["status"] != "passed":
         raise AssertionError("deployed workspace probe failed: " + json.dumps(evidence))

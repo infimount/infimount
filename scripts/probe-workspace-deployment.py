@@ -8,6 +8,7 @@ check agent membership, restart the service, or exercise a sandbox provider.
 from __future__ import annotations
 
 import argparse
+import base64
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -72,6 +73,7 @@ def run_probe(
     foreign_user_token_provider: Callable[[], str] | None = None,
     second_agent_token_provider: Callable[[], str] | None = None,
     ssl_context: ssl.SSLContext | None = None, timeout: float = 30.0,
+    read_chunk_bytes: int = 64 * 1024,
     evidence_writer: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run the same bounded SDK scenario in deployed and disposable environments.
@@ -90,7 +92,7 @@ def run_probe(
         "foreign_user": foreign_user_token_provider or token_provider,
         "second_agent": second_agent_token_provider or token_provider,
     }
-    options = {"ssl_context": context, "timeout": timeout}
+    options = {"ssl_context": context, "timeout": timeout, "read_chunk_bytes": read_chunk_bytes}
 
     def workspace(role: str) -> WorkspaceClient:
         return WorkspaceClient(base_url, scopes[role], providers[role], **options)
@@ -113,7 +115,7 @@ def run_probe(
     report: dict[str, Any] = {
         "schema_version": 1, "status": "running", "run_id": run_id,
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
-        "base_url": base_url,
+        "base_url": base_url, "read_chunk_bytes": read_chunk_bytes,
         "scope_sha256": {
             role: hashlib.sha256(json.dumps(asdict(scope), sort_keys=True).encode()).hexdigest()
             for role, scope in scopes.items()
@@ -176,9 +178,20 @@ def run_probe(
         selection = libraries["owner"].select_inputs(owner_scope, {"/source.txt": source.file_id})
         inputs = libraries["owner"].inputs(selection, agent_scope=owner_scope)
         tools = WorkspaceTools(clients["owner"], inputs=inputs)
-        read = tools.input_read("/source.txt")
-        require(read["ok"] is True and read["content"] == original.decode()
-                and read["metadata"]["revision"] == source.revision, "selected_input_readback_mismatch")
+        read = tools.input_read("/source.txt", revision=source.revision)
+        if read["ok"] is not True:
+            raise WorkspaceError(read["error"])
+        require(read["encoding"] in ("utf-8", "base64"), "selected_input_encoding_invalid")
+        page = (read["content"].encode("utf-8") if read["encoding"] == "utf-8"
+                else base64.b64decode(read["content"], validate=True))
+        # Shared tools return one byte page. Validate that page's contract, then
+        # reuse the SDK's revision-pinned full reader for complete-byte evidence.
+        require(bool(page) and page == original[:len(page)] and read["offset"] == 0
+                and read["metadata"]["revision"] == source.revision
+                and read["next_offset"] == (len(page) if len(page) < len(original) else None),
+                "selected_input_page_mismatch")
+        require(inputs.read("/source.txt", revision=source.revision).content == original,
+                "selected_input_readback_mismatch")
         expect_error(lambda: inputs.read("/unselected.txt"), "not_found")
         expect_error(lambda: inputs.write("/source.txt", b"forbidden", expected_revision=source.revision), "forbidden")
         expect_error(lambda: inputs.delete("/source.txt", expected_revision=source.revision), "forbidden")
@@ -310,6 +323,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--second-agent-token-file", type=Path)
     parser.add_argument("--ca-bundle", type=Path)
     parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument("--read-chunk-bytes", type=int, default=64 * 1024,
+                        help="SDK read-page size, must fit the deployment's inline_bytes budget")
     parser.add_argument("--report", type=Path, required=True, help="new evidence file, must not already exist")
     args = parser.parse_args(argv)
     try:
@@ -324,7 +339,8 @@ def main(argv: list[str] | None = None) -> int:
             second_agent_scope=scopes["second_agent"], token_provider=token_file(args.token_file),
             foreign_user_token_provider=token_file(args.foreign_user_token_file) if args.foreign_user_token_file else None,
             second_agent_token_provider=token_file(args.second_agent_token_file) if args.second_agent_token_file else None,
-            ssl_context=context, timeout=args.timeout, evidence_writer=report_writer(args.report),
+            ssl_context=context, timeout=args.timeout, read_chunk_bytes=args.read_chunk_bytes,
+            evidence_writer=report_writer(args.report),
         )
     except (OSError, ValueError, TypeError):
         parser.exit(2, "Deployment probe could not start. Check trusted scopes, HTTPS URL, CA, credentials and a new writable report path.\n")

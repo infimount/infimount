@@ -197,6 +197,9 @@ from the trusted gateway network using the qualified installed Python SDK,
 actual delegated test scopes and a bearer-token file. The
 [application integration guide](studio-workspace-integration.md#executable-workspace-api-probe)
 defines the scope-file format, command and exact acceptance boundary.
+Match `--read-chunk-bytes` to the deployment's `limits.inline_bytes` budget when
+it is below the SDK's default 64 KiB request size. The probe reuses the SDK's
+paged reader, so a smaller page does not impose a total-file-size limit.
 
 This small scenario exercises the actual public HTTPS route, CA trust, upload
 proxy, user-library original, read-only selected SDK view, workspace writes,

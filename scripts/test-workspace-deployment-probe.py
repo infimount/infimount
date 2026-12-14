@@ -89,6 +89,36 @@ class DeploymentProbeTests(unittest.TestCase):
         self.assertTrue(any(item["scope"] == "foreign_user" and item["status"] == "committed"
                             for item in report["mutations"]))
 
+    def test_small_server_read_budget_requires_configured_pages_and_preserves_error_code(self):
+        class SmallReadBudget(FakeService):
+            def exchange(self, method, url, body, headers):
+                if method == "POST":
+                    request = json.loads(body)
+                    if (request["operation"] == "read" and request["length"] > 8
+                            and self.metadata(request["scope"], request["path"])["exists"]):
+                        return 413, {"error": "limit_exceeded"}
+                return super().exchange(method, url, body, headers)
+
+        self.service = SmallReadBudget()
+        denied = self.run_probe()
+        self.assertEqual(denied["status"], "failed")
+        self.assertEqual(denied["checks"][-1], {
+            "name": "upload_and_selected_input", "status": "failed", "error": "limit_exceeded",
+        })
+        self.assertTrue(denied["cleanup_complete"])
+
+        self.service = SmallReadBudget()
+        report = self.run_probe(read_chunk_bytes=8)
+        self.assertEqual(report["status"], "passed")
+        self.assertTrue(report["cleanup_complete"])
+        source = report["mutations"][0]
+        reads = [json.loads(body) for method, _, body, _ in self.service.calls
+                 if method == "POST" and json.loads(body)["operation"] == "read"]
+        self.assertTrue(all(request["length"] == 8 for request in reads))
+        source_reads = [request for request in reads if request["path"] == source["path"]]
+        self.assertTrue(any(request["offset"] > 0 for request in source_reads))
+        self.assertTrue(all(request["revision"] == source["revision"] for request in source_reads))
+
     def test_expired_credential_during_negative_read_is_not_isolation_evidence(self):
         class ExpireNegativeRead(FakeService):
             def exchange(self, method, url, body, headers):
@@ -223,11 +253,12 @@ class DeploymentProbeTests(unittest.TestCase):
             token.write_text("test-token\n")
             report_path = directory / "report.json"
             arguments = ["--base-url", "https://test.invalid", "--scope-file", str(scopes),
-                         "--token-file", str(token), "--report", str(report_path)]
+                         "--token-file", str(token), "--read-chunk-bytes", "8", "--report", str(report_path)]
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(PROBE.main(arguments), 0)
             evidence = report_path.read_text()
             self.assertEqual(json.loads(evidence)["status"], "passed")
+            self.assertEqual(json.loads(evidence)["read_chunk_bytes"], 8)
             self.assertEqual(report_path.stat().st_mode & 0o777, 0o600)
             with self.assertRaises(FileExistsError):
                 PROBE.report_writer(report_path)
