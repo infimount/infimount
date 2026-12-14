@@ -184,6 +184,8 @@ def controlled_storage(module):
             self.block_delete_prefix = None
             self.hold_head_key = None
             self.head_started = threading.Event()
+            self.head_repeated = threading.Event()
+            self.head_lock = threading.Lock()
             self.head_release = threading.Event()
             self.head_timed_out = threading.Event()
             self.hold_get_key = None
@@ -234,7 +236,10 @@ def controlled_storage(module):
                     start_response("503 Service Unavailable", [("Content-Length", "0")])
                     return [b""]
             if method == "HEAD" and self.hold_head_key and path.endswith("/" + self.hold_head_key):
-                self.head_started.set()
+                with self.head_lock:
+                    if self.head_started.is_set():
+                        self.head_repeated.set()
+                    self.head_started.set()
                 if not self.head_release.wait(timeout=45):
                     self.head_timed_out.set()
                 start_response("503 Service Unavailable", [("Content-Length", "0")])
@@ -1216,6 +1221,10 @@ def stalled_maintenance(args, module, report):
             conflict_key = "tenants/race/stalled-recovery.bin"
             conflict = cluster.upload("a", conflict_key.removeprefix("tenants/"), content)
             cluster.put("b", conflict, content)
+            # One maintenance worker must both survive the stalled recovery and
+            # clean up unrelated retention. Its readiness is process-local.
+            # Stop the setup peer before introducing the publication conflict.
+            cluster.stop(("b",))
             cluster.client.put_object(Bucket=cluster.bucket, Key=conflict_key, Body=b"sentinel")
             assert cluster.tool("a", "complete_upload", {"id": conflict["upload_id"]},
                                 error=True) == {"error": "conflict"}
@@ -1240,6 +1249,11 @@ def stalled_maintenance(args, module, report):
             assert (cluster.state / "staging" / conflict["upload_id"]).exists()
             assert cluster.read_backend(conflict_key) == b"sentinel"
             assert not cluster.events(conflict_key)
+            # A second held HEAD from the sole worker proves its previous
+            # maintenance turn timed out and recorded an unhealthy result.
+            # Observe that boundary before consulting the readiness cache.
+            assert cluster.storage.head_repeated.wait(timeout=5), \
+                "maintenance did not retry after its stalled reconciliation deadline"
             eventually(lambda: cluster.endpoints["a"].request("GET", "/health/ready")[0] == 503,
                        "timed-out maintenance did not make readiness unhealthy", timeout=5)
             assert not cluster.storage.head_timed_out.is_set(), "fixture timeout masked maintenance isolation"
@@ -1251,7 +1265,7 @@ def stalled_maintenance(args, module, report):
             # The conflicting destination remains unchanged and unresolved.
             cluster.storage.hold_head_key = None
             cluster.storage.head_release.set()
-            recovered = available_tool("b", "create_upload", replacement)
+            recovered = available_tool("a", "create_upload", replacement)
             assert recovered["upload_id"] in cluster.manifest()["reservations"], \
                 "unrelated retained prefix did not regain usable quota"
             available_tool("a", "abort_upload", {"id": recovered["upload_id"]})
@@ -1263,7 +1277,7 @@ def stalled_maintenance(args, module, report):
             eventually(lambda: cluster.endpoints["a"].request("GET", "/health/ready")[0] == 503,
                        "unresolved publication conflict became healthy after provider latency cleared", timeout=5)
             assert conflict["upload_id"] in cluster.manifest()["reservations"]
-            report.append("stalled reconciliation permits unrelated exact-version retention and quota release, preserves uncertain charging and unhealthy readiness, and recovered quota is reusable after provider latency clears")
+            report.append("one maintenance worker's stalled reconciliation permits unrelated exact-version retention and quota release, preserves uncertain charging and unhealthy readiness, and recovered quota is reusable after provider latency clears")
         finally:
             cluster.close()
 

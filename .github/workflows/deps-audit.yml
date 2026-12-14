@@ -26,7 +26,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
-      - name: Verify documented rsa exception dependency tree
+      - name: Record retained rsa 0.9 credential-signing dependency paths
         run: |
           set -euo pipefail
           cargo tree --workspace --invert rsa@0.9.10 | tee /tmp/rsa-tree.txt
@@ -45,7 +45,9 @@ jobs:
           node scripts/check-curve25519-x25519-only.mjs --self-test
           node scripts/check-curve25519-x25519-only.mjs
       - name: Run cargo audit
-        # RUSTSEC-2023-0071 has no fixed rsa release.
+        # Inherited rsa 0.9.10 exception in reqsign Azure/Google credential signing.
+        # RUSTSEC-2023-0071 is fixed in rsa >=0.10.0. The tree above records
+        # dependencies, not timing nonapplicability. See docs/security.md.
         # RUSTSEC-2026-0620 explicitly excludes x-only X25519 multiplication.
         # The preceding all-features/all-targets guard permits only the exact
         # age 0.11.5 -> x25519-dalek 2.0.1 -> curve25519-dalek 4.1.3 path.

@@ -46,7 +46,9 @@ jobs:
 
   macos:
     name: Native signing integrity rehearsal (macOS)
-    runs-on: macos-latest
+    # This text-fixture signature test does not depend on CPU architecture.
+    # Keep macOS 26 while using Intel capacity for the signing rehearsal.
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v6
       - name: Sign and tamper-test disposable fixture

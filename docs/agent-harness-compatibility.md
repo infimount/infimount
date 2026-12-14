@@ -74,10 +74,45 @@ complete graph tests, including path-alias denial, plus 7 LangGraph/shared-tool
 tests, using LangGraph 1.3.3 and Python 3.12.16. Both used ordinary adapter
 construction, with no skipped tests.
 
-This is real harness execution with a model stub and transport double. Separate
-hosted process gates cover the deployed service contracts and explicitly run
-with DeepAgents 0.7.15. Neither proves the consuming application's login,
-membership checks, sandbox launcher or end-to-end model quality.
+### Production HTTPS lab
+
+The hosted workspace gate also composes the actual `create_deep_agent` and
+`CompositeBackend` with the production Rust executable through verified HTTPS.
+Its deterministic model emits real tool calls. Controlled OAuth issuer and S3
+fixtures supply identity and storage without external accounts.
+
+| Lab check | Required result |
+| --- | --- |
+| Selected input | The agent reads every line across multiple SDK pages. An attempted write through `/inputs/` fails, preserving the original bytes. |
+| Process replacement | After `SIGKILL`, a restarted service, reconstructed clients, backend, saved input selection and fresh graph thread retrieve the original and accepted output revisions. |
+| Stale output | The new graph edits the accepted output. A write from the old graph receives `conflict` and preserves the newer revision and bytes. |
+| Owner isolation | A different user and a second agent each write and read their own control file before being denied the owner's output. |
+| Reusable original | A separate selection lets the second agent read the same original. The durable manifest still contains one original object. |
+| Authority boundary | No `execute` tool is registered. Credentials stay out of graph checkpoints, saved selections and service audit logs. |
+
+Run the SQLite lab with the pinned dependencies and a built hosted executable:
+
+```sh
+python -m pip install 'moto[server,s3]==5.2.6' 'deepagents==0.7.49' 'langgraph==1.3.3'
+cargo +1.94.0 build -p infimount_hosted --locked
+LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false \
+  python scripts/qualify-hosted-workspace.py \
+  --binary target/debug/infimount-hosted --sqlite-only --require-adapter \
+  --deepagents-version 0.7.49 --report hosted-workspace-acceptance.json
+```
+
+On 2026-12-14, the complete SQLite lab passed all 19 scenario groups separately
+with DeepAgents 0.7.15 and 0.7.49, LangGraph 1.3.3 and Python 3.12.16, using the
+verified production executable from source revision
+`62a9cf7cd20c97d42bab3126333b098c731d0196`. Hosted CI runs the same graph scenario
+with 0.7.49 against both SQLite and PostgreSQL. The independent API matrix
+retains legacy 0.7.15 coverage.
+
+Each reconstructed graph deliberately uses a fresh `InMemorySaver`. This proves
+file persistence independently of chat history. Lab acceptance covers the
+Infimount integration without access to a proprietary application. Application
+login, live membership enforcement, a provider sandbox launcher, durable chat
+checkpoints and live model quality require their own deployment evidence.
 
 ## MCP version compatibility
 
