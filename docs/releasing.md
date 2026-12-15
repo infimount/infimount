@@ -37,9 +37,11 @@ aggregate. These are check names, not workflow display names.
 
 The required source for every context is **GitHub Actions** (`github-actions`,
 app/integration ID `15368`), as observed on current pull-request check runs.
-Configure a separate active branch ruleset targeting
-`~DEFAULT_BRANCH`, with no bypass actors, these 21 required status checks, and
-`strict_required_status_checks_policy: true`. The existing
+The active
+[main-required-ci ruleset](https://github.com/infimount/infimount/rules/29555510)
+targets `~DEFAULT_BRANCH`, with no bypass actors, these 21 required status checks,
+and `strict_required_status_checks_policy: true`. Its live configuration was
+read back and verified on 2026-12-15. The existing
 [main review ruleset](https://github.com/infimount/infimount/rules/12561239)
 retains its review and conversation-resolution requirements. Strict mode
 requires qualification with the latest `main`, so update the branch and obtain
