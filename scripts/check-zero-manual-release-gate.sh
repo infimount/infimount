@@ -137,7 +137,7 @@ require_file_contains "$RELEASE_WORKFLOW" "Cryptographically verify updater sign
 require_file_contains "$RELEASE_WORKFLOW" "Verify Windows Authenticode chain"
 require_file_contains "$RELEASE_WORKFLOW" "Re-download and validate draft release assets"
 require_file_contains "$RELEASE_WORKFLOW" "Re-download and validate published release"
-require_file_contains "$RELEASE_WORKFLOW" "dtolnay/rust-toolchain@1.94"
+require_file_contains "$RELEASE_WORKFLOW" "dtolnay/rust-toolchain@1.95.0"
 require_file_contains "$RELEASE_WORKFLOW" "Apply tag version before consistency validation"
 require_file_contains "$RELEASE_WORKFLOW" "releases/download/\${GITHUB_REF_NAME}"
 require_file_contains "$RELEASE_WORKFLOW" "Every release requires updater signing"

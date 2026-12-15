@@ -94,13 +94,13 @@ qualified #246 source tree on 27 November 2026. Verify any subsequent
 candidate independently before live use.
 
 From the repository root, with the project's Node.js 24, pnpm 10, Rust
-1.94.0 and Linux Tauri prerequisites installed:
+1.95.0 and Linux Tauri prerequisites installed:
 
 ```bash
 pnpm install --frozen-lockfile
 node scripts/prepare-mcp-sidecar.mjs
-cargo +1.94.0 check -p infimount --all-targets --features hosted-live-pilot --locked
-cargo +1.94.0 test -p infimount --features hosted-live-pilot --locked
+cargo +1.95.0 check -p infimount --all-targets --features hosted-live-pilot --locked
+cargo +1.95.0 test -p infimount --features hosted-live-pilot --locked
 node --test scripts/qualify-openai-hosted-synthetic.test.mjs
 ```
 

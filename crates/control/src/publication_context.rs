@@ -99,10 +99,10 @@ where
 
     let workspace_op = open_storage(&workspace_storage.id)?;
     let workspace_caps = workspace_op.info().capability();
-    if !workspace_caps.stat
-        || !workspace_caps.read
-        || !workspace_caps.write
-        || !workspace_caps.write_with_if_not_exists
+    if !workspace_caps.stat()
+        || !workspace_caps.read()
+        || !workspace_caps.write()
+        || !workspace_caps.write_with_if_not_exists()
     {
         return Err(CoreError::Config(
             "Agent Task workspace lacks required safe receipt capabilities for publication".into(),
@@ -111,10 +111,10 @@ where
 
     let destination_op = open_storage(&destination_storage.id)?;
     let destination_caps = destination_op.info().capability();
-    if !destination_caps.stat
-        || !destination_caps.read
-        || !destination_caps.write
-        || !destination_caps.write_with_if_not_exists
+    if !destination_caps.stat()
+        || !destination_caps.read()
+        || !destination_caps.write()
+        || !destination_caps.write_with_if_not_exists()
     {
         return Err(CoreError::Config(
             "publication destination does not support safe create-only publication".into(),
@@ -335,12 +335,10 @@ mod tests {
         assert_eq!(result.workspace.id, WORKSPACE_ID);
         assert_eq!(result.destination_dir, "exports");
         assert_eq!(result.task_root, format!("tasks/{TASK_ID}"));
-        assert!(
-            result
-                .workspace_op
-                .info()
-                .capability()
-                .write_with_if_not_exists
-        );
+        assert!(result
+            .workspace_op
+            .info()
+            .capability()
+            .write_with_if_not_exists());
     }
 }

@@ -32,7 +32,7 @@ This project adheres to the [Contributor Covenant Code of Conduct](CODE_OF_CONDU
 ## Development Setup
 
 ### Prerequisites
-- **Rust 1.94+** (the repository's exact MSRV is declared in `Cargo.toml` and checked in CI)
+- **Rust 1.95+** (the repository's exact MSRV is declared in `Cargo.toml` and checked in CI)
 - **Node.js 24** (matches `.nvmrc` and CI)
 - **pnpm 10** (package manager used by CI)
 - **Tauri 2 system dependencies** (see [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/))

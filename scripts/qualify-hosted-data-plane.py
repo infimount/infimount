@@ -38,7 +38,7 @@ def main() -> int:
         environment["INFIMOUNT_HOSTED_TEST_S3_BUCKET"] = bucket
         environment["AWS_EC2_METADATA_DISABLED"] = "true"
         return subprocess.call(
-            ["cargo", "+1.94.0", "test", "-p", "infimount_hosted", "--locked",
+            ["cargo", "+1.95.0", "test", "-p", "infimount_hosted", "--locked",
              "--test", "s3_qualification", "--", "--ignored", "--nocapture"],
             cwd=root, env=environment,
         )

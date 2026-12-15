@@ -205,7 +205,7 @@ See [Building from Source](#️-building-from-source) below.
 | **Azure Blob Storage**          | ✅ Stable  | Container/account key auth; advanced capabilities depend on account support |
 | **Google Cloud Storage**        | ✅ Stable  | Service account JSON; advanced capabilities depend on bucket support        |
 | **WebDAV**                      | ✅ Stable  | Nextcloud, ownCloud, etc.; optional compatibility mode for servers that cannot create collection placeholders |
-| **SFTP**                        | ✅ Stable  | Linux/macOS only; key-based SFTP via OpenDAL. Password login is intentionally not exposed because OpenDAL SFTP does not support it |
+| **SFTP**                        | ✅ Stable  | Linux/macOS only; key-based SFTP via OpenDAL. Infimount does not expose password login. See the [v0.8.2 configuration migration](docs/backend-capabilities.md#sftp-configuration-migration-in-v082) |
 | **FTP**                         | ⏸ Disabled | Temporarily disabled in v0.8 due to an upstream command-injection vulnerability; may return after a fixed OpenDAL release |
 
 Use **Validate** in Add/Edit Storage to check reachability, grouped capability summaries, sanitized fix hints, and MCP readiness notes before browsing or exposing a storage to agents.
@@ -254,7 +254,7 @@ requiring human confirmation. Integration scope is recorded in
 
 ### Prerequisites
 
-- **Rust 1.94+** — [rustup.rs](https://rustup.rs/) (the pinned workspace toolchain and current MSRV)
+- **Rust 1.95+** — [rustup.rs](https://rustup.rs/) (the pinned workspace toolchain and current MSRV)
 - **Node.js 24** and **pnpm 10** — [pnpm.io](https://pnpm.io/installation)
 - **Tauri dependencies** — [Platform-specific setup](https://tauri.app/start/prerequisites/)
 

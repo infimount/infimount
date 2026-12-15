@@ -77,7 +77,7 @@ pub fn schema_write_file_with_limit(max_bytes: u32) -> serde_json::Value {
         "encoding": { "type": "string", "enum": ["utf-8", "base64"], "default": "utf-8", "description": "How content is encoded. Use base64 for binary files (images, spreadsheets, archives)." },
         "overwrite": { "type": "boolean", "default": true },
         "create_parents": { "type": "boolean", "default": false },
-        "content_type": { "type": "string", "maxLength": 255, "description": "Optional ASCII media type, such as image/png. Rejected before writing when the backend cannot persist content type." },
+        "content_type": { "type": "string", "maxLength": 255, "description": "Optional ASCII media-type hint, such as image/png. Backends may omit or replace it. Use stat_path to check the stored value when it is required." },
         "user_metadata": {
           "type": "object",
           "description": "Optional user metadata to attach during writes when the backend advertises write_with_user_metadata.",

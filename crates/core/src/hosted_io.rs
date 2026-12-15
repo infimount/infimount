@@ -1,9 +1,13 @@
 //! Linux descriptor confinement for the optional hosted artifact service.
 //!
-//! File data still passes exclusively through OpenDAL. The small OS boundary
-//! here pins directories and regular files without following symlinks, and
-//! publishes a completed staging inode with an atomic create-only hard link.
-//! A pathname check followed by an ordinary OpenDAL open would be racy.
+//! File data still passes exclusively through OpenDAL. A private read service
+//! supplies bounded positioned reads from retained, validated descriptors.
+//! The FS service handles writes and metadata. The OS boundary also pins paths
+//! without following symlinks and publishes a completed staging inode with an
+//! atomic create-only hard link. Reopening a pathname after pinning would lose
+//! that guarantee, especially after retirement on another NFS client.
+mod pinned_read;
+
 use std::fs::File;
 use std::future::Future;
 use std::io;
@@ -113,14 +117,7 @@ impl PinnedFile {
         end: u64,
         retention: Option<Arc<dyn Send + Sync>>,
     ) -> Result<PinnedReader> {
-        PinnedReader::new(
-            self.operator.clone(),
-            self.key.clone(),
-            self.file.clone(),
-            offset,
-            end,
-            retention,
-        )
+        PinnedReader::new(self.file.clone(), offset, end, retention)
     }
 }
 
@@ -171,8 +168,6 @@ pub struct PinnedReader {
 
 impl PinnedReader {
     fn new(
-        operator: Operator,
-        key: String,
         file: Arc<File>,
         offset: u64,
         end: u64,
@@ -183,23 +178,32 @@ impl PinnedReader {
         }
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| io::Error::other("read requires an async runtime"))?;
+        // The read service owns the descriptor and its resource lease together.
+        // Unlike the pathname FS service, it never reopens or stats the inode
+        // after a managed revision has been retired on another NFS client.
+        let operator = pinned_read::operator(file, retention);
         let (commands, mut receiver) = tokio::sync::mpsc::channel::<ReadCommand>(1);
         std::thread::Builder::new()
             .name("infimount-file-read".into())
             .spawn(move || {
-                let mut file = Some(file);
-                let mut retention = retention;
+                let mut operator = Some(operator);
                 runtime.block_on(async {
                     let mut reader: Option<opendal::FuturesAsyncReader> = None;
                     let mut remaining = end - offset;
+                    if remaining == 0 {
+                        return;
+                    }
                     while let Some(command) = receiver.recv().await {
                         let mut result: io::Result<Vec<u8>> = async {
                             if reader.is_none() {
                                 reader = Some(
                                     operator
-                                        .reader_with(&key)
+                                        .as_ref()
+                                        .expect("read service retained")
+                                        .reader_with(pinned_read::KEY)
                                         .concurrent(1)
                                         .chunk(STREAM_BUFFER_BYTES)
+                                        .prefetch(0)
                                         .await?
                                         .into_futures_async_read(offset..end)
                                         .await?,
@@ -228,8 +232,7 @@ impl PinnedReader {
                             };
                         if finished {
                             drop(reader.take());
-                            drop(file.take());
-                            drop(retention.take());
+                            drop(operator.take());
                             let _ = command.reply.send(result);
                             break;
                         }
@@ -238,8 +241,7 @@ impl PinnedReader {
                         }
                     }
                 });
-                drop(file);
-                drop(retention);
+                drop(operator);
             })?;
         Ok(Self {
             commands,
@@ -767,8 +769,6 @@ impl StagedFile {
         retention: Option<Arc<dyn Send + Sync>>,
     ) -> Result<PinnedReader> {
         PinnedReader::new(
-            self.operator.clone(),
-            self.key.clone(),
             self.file.clone(),
             offset,
             end,
@@ -925,16 +925,12 @@ pub async fn publish_stage_checked<F>(
 where
     F: Fn() -> Result<()>,
 {
-    if !stage.finished || !destination.info().capability().write_with_if_not_exists {
+    if !stage.finished || !destination.info().capability().write_with_if_not_exists() {
         return Err(CoreError::Config(
             "safe create-only writes are unsupported".into(),
         ));
     }
-    if content_type.is_some() && !destination.info().capability().write_with_content_type {
-        return Err(CoreError::Config(
-            "content type writes are unsupported".into(),
-        ));
-    }
+    crate::operations::validate_write_options(destination, false, content_type, false)?;
     check()?;
     let mut reader = stage.reader_with_retention(
         0,
@@ -1445,6 +1441,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_pinned_ranges_survive_unlink_before_first_read() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = ConfinedRoot::open(temporary.path()).unwrap();
+        let path = temporary.path().join("content.bin");
+        let bytes: Vec<u8> = (0..STREAM_BUFFER_BYTES * 3 + 29)
+            .map(|offset| (offset % 251) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let pinned = root.pin_file("content.bin").unwrap();
+        let left_range = 13..STREAM_BUFFER_BYTES * 2 + 17;
+        let right_range = STREAM_BUFFER_BYTES - 3..bytes.len() - 7;
+        let mut left = pinned
+            .reader_with_retention(left_range.start as u64, left_range.end as u64, None)
+            .unwrap();
+        let mut right = pinned
+            .reader_with_retention(right_range.start as u64, right_range.end as u64, None)
+            .unwrap();
+        // Neither reader has fetched a byte. Their shared descriptor must
+        // survive removal, and positioned reads must not share a seek cursor.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement must never be read").unwrap();
+        drop(pinned);
+        let mut left_bytes = Vec::new();
+        let mut right_bytes = Vec::new();
+        let (left_result, right_result) = tokio::join!(
+            left.read_to_end(&mut left_bytes),
+            right.read_to_end(&mut right_bytes)
+        );
+        left_result.unwrap();
+        right_result.unwrap();
+        assert_eq!(left_bytes, bytes[left_range]);
+        assert_eq!(right_bytes, bytes[right_range]);
+    }
+
+    #[tokio::test]
+    async fn terminal_and_cancelled_readers_drop_descriptor_before_request_lease() {
+        struct Lease {
+            file: std::sync::Weak<File>,
+            closed_first: Arc<AtomicBool>,
+            _permit: tokio::sync::OwnedSemaphorePermit,
+        }
+
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                self.closed_first
+                    .store(self.file.upgrade().is_none(), Ordering::Release);
+            }
+        }
+
+        for outcome in ["complete", "range_error", "empty", "cancel_idle"] {
+            let temporary = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(temporary.path(), b"abc").unwrap();
+            let file = Arc::new(File::open(temporary.path()).unwrap());
+            let closed_first = Arc::new(AtomicBool::new(false));
+            let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+            let lease = Arc::new(Lease {
+                file: Arc::downgrade(&file),
+                closed_first: closed_first.clone(),
+                _permit: capacity.clone().acquire_owned().await.unwrap(),
+            });
+            let end = match outcome {
+                "range_error" => 4,
+                "empty" => 0,
+                _ => 3,
+            };
+            let mut reader = PinnedReader::new(file, 0, end, Some(lease)).unwrap();
+            if outcome == "cancel_idle" {
+                drop(reader);
+            } else {
+                let mut bytes = Vec::new();
+                let result = reader.read_to_end(&mut bytes).await;
+                if outcome == "range_error" {
+                    assert!(
+                        result.is_err(),
+                        "short reads must not satisfy an exact range"
+                    );
+                } else {
+                    result.unwrap();
+                    assert_eq!(bytes, if outcome == "empty" { &b""[..] } else { b"abc" });
+                }
+                // Keep the terminal reader alive until the lease is released.
+                let returned =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), capacity.acquire())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert!(closed_first.load(Ordering::Acquire), "{outcome}");
+                drop(returned);
+                continue;
+            }
+            let _returned =
+                tokio::time::timeout(std::time::Duration::from_secs(2), capacity.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(closed_first.load(Ordering::Acquire), "{outcome}");
+        }
+    }
+
+    #[tokio::test]
     async fn staged_binary_commit_is_exact_create_only_and_cleanup_is_private() {
         let temporary = tempfile::tempdir().unwrap();
         let root = ConfinedRoot::open(temporary.path()).unwrap();
@@ -1671,11 +1767,15 @@ mod tests {
         type Lister = opendal::raw::oio::Lister;
         type Deleter = opendal::raw::oio::Deleter;
         type Copier = opendal::raw::oio::Copier;
+        type Composer = opendal::raw::oio::Composer;
         fn info(&self) -> opendal::raw::ServiceInfo {
             self.inner.info()
         }
         fn capability(&self) -> opendal::Capability {
             self.inner.capability()
+        }
+        fn hints(&self) -> opendal::Hints {
+            self.inner.hints()
         }
         async fn create_dir(
             &self,
@@ -1729,9 +1829,16 @@ mod tests {
             from: &str,
             to: &str,
             args: opendal::raw::OpCopy,
-            options: opendal::raw::OpCopier,
         ) -> opendal::Result<Self::Copier> {
-            self.inner.copy(ctx, from, to, args, options)
+            self.inner.copy(ctx, from, to, args)
+        }
+        fn compose(
+            &self,
+            ctx: &opendal::OperationContext,
+            to: &str,
+            args: opendal::raw::OpCompose,
+        ) -> opendal::Result<Self::Composer> {
+            self.inner.compose(ctx, to, args)
         }
         async fn rename(
             &self,

@@ -13,7 +13,7 @@ the actual storage deployment before making the corresponding claim.
 
 ## Run the gate
 
-The VM must already have `nfs-kernel-server`, `nfs-common`, `strace`, Rust 1.94.0,
+The VM must already have `nfs-kernel-server`, `nfs-common`, `strace`, Rust 1.95.0,
 the hosted Python fixture dependencies, and the built
 `target/debug/infimount-hosted` executable.
 Provide the PostgreSQL qualification URL in `INFIMOUNT_TEST_POSTGRES_URL`, or one
@@ -112,7 +112,14 @@ NFS may rename the still-open staging entry to `.nfs...` and defer its removal,
 leaving two links after the namespace operation appears to have completed.
 Private random stage names are never reused. The published descriptor remains
 pinned during recovery, and arbitrary external hard links remain rejected.
-OpenDAL still owns all file-content reads and writes.
+Content reads use a private read-only OpenDAL service for the already validated
+descriptor. Its positioned reads run on Tokio's blocking pool, while OpenDAL
+plans ranges and streams bounded buffers. It does not reopen the retired
+inode's procfs path or request fresh metadata before the first byte. This
+preserves an admitted reader when another mount retires the revision. The
+ordinary OpenDAL FS service continues to handle writes and metadata operations.
+See [ADR 0018](adr/0018-storage-signing-rsa-migration.md#already-admitted-file-readers)
+for the OpenDAL 0.60 migration decision.
 
 The core gate includes a peer that caches missing revision and terminal-marker
 lookups before another client publishes and retires the revision. Visibility
@@ -129,9 +136,10 @@ under its own authenticated export and network policy.
 The core tests cover confined paths, independent provider instances, immutable
 publication, pinned reads, interrupted hard-link installation, and retirement.
 The identical-payload publication race repeats across 64 fresh namespaces. The
-NFS fixture also captures namespace syscalls for that test and prints their tail
-on failure, so a transient error can be traced without accepting a successful
-retry as a fix. Kernel and mount details are printed before the tests.
+NFS fixture also captures namespace, metadata and positioned-read syscalls for
+the core tests. It prints their tail and available stale-handle context on
+failure, so an error can be traced without accepting a successful retry as a
+fix. Kernel and mount details are printed before the tests.
 The replicated harness covers cross-process completion, head comparisons,
 process loss, delayed writes, cancellation, expiry, original user uploads, and
 database binding. Test cases create and remove only their own subdirectories.

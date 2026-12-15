@@ -196,12 +196,12 @@ impl Client {
         self.authorize_relative(&parsed.backend_path, operation)?;
         let capability = self.op.info().capability();
         let supported = match operation {
-            Operation::List => capability.list,
-            Operation::Stat => capability.stat,
-            Operation::Read => capability.stat && capability.read,
-            Operation::Write => capability.write && capability.write_with_if_not_exists,
-            Operation::Delete => capability.stat && capability.delete,
-            Operation::DownloadLink => capability.stat && capability.presign_read,
+            Operation::List => capability.list(),
+            Operation::Stat => capability.stat(),
+            Operation::Read => capability.stat() && capability.read(),
+            Operation::Write => capability.write() && capability.write_with_if_not_exists(),
+            Operation::Delete => capability.stat() && capability.delete(),
+            Operation::DownloadLink => capability.stat() && capability.presign_read(),
         };
         if !supported {
             return Err(Error::Unsupported);

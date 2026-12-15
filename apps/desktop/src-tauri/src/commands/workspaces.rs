@@ -253,12 +253,12 @@ pub async fn create_workspace_atomic(
         })?;
 
     let caps = op.info().capability();
-    if !caps.stat || !caps.read || !caps.write || !caps.create_dir || !caps.list {
+    if !caps.stat() || !caps.read() || !caps.write() || !caps.create_dir() || !caps.list() {
         return Err(err_with_details(
             McpErrorCode::ERR_BACKEND_UNSUPPORTED,
             format!(
                 "storage '{}' does not support required operations (stat={}, read={}, write={}, create_dir={}, list={})",
-                request.storage_id, caps.stat, caps.read, caps.write, caps.create_dir, caps.list
+                request.storage_id, caps.stat(), caps.read(), caps.write(), caps.create_dir(), caps.list()
             ),
             serde_json::json!({ "storageId": request.storage_id }),
         ));
@@ -1547,9 +1547,9 @@ fn validate_checkpoint_context(
         ));
     }
     let capabilities = op.info().capability();
-    let supported = capabilities.stat
-        && capabilities.read
-        && (!require_write || (capabilities.write && capabilities.delete));
+    let supported = capabilities.stat()
+        && capabilities.read()
+        && (!require_write || (capabilities.write() && capabilities.delete()));
     if !supported {
         return Err(err(
             McpErrorCode::ERR_BACKEND_UNSUPPORTED,

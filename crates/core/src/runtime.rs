@@ -147,11 +147,11 @@ mod tests {
         let cache = OperatorCache::new();
         let source = make_source("test", SourceKind::Local, "/tmp");
         let op = get_or_create_operator(&cache, &source, 7).unwrap();
-        assert!(op.info().capability().read);
+        assert!(op.info().capability().read());
 
         // Second call should return cached
         let op2 = get_or_create_operator(&cache, &source, 7).unwrap();
-        assert!(op2.info().capability().read);
+        assert!(op2.info().capability().read());
 
         // Invalidate
         invalidate_source(&cache, "test");

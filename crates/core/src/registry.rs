@@ -20,12 +20,12 @@ pub fn get_capabilities(op: &Operator) -> StorageBackendCapabilities {
     let info = op.info();
     let full = info.capability();
     StorageBackendCapabilities {
-        list_with_versions: full.list_with_versions,
-        read_with_version: full.read_with_version,
-        delete_with_version: full.delete_with_version,
-        presign_read: full.presign_read,
+        list_with_versions: full.list_with_versions(),
+        read_with_version: full.read_with_version(),
+        delete_with_version: full.delete_with_version(),
+        presign_read: full.presign_read(),
         versioning_disabled: false,
-        write_with_user_metadata: full.write_with_user_metadata,
+        write_with_user_metadata: full.write_with_user_metadata(),
     }
 }
 
@@ -705,7 +705,7 @@ fn build_sftp_operator(source: &Source) -> Result<Operator> {
 #[cfg(windows)]
 fn build_sftp_operator(_source: &Source) -> Result<Operator> {
     Err(CoreError::Config(
-        "SFTP is not available in Windows builds because OpenDAL's SFTP backend depends on Unix-only OpenSSH support".to_string(),
+        "SFTP is not enabled in this Windows build".to_string(),
     ))
 }
 
@@ -806,7 +806,10 @@ fn build_s3_operator_with_mode(source: &Source, hosted: bool) -> Result<Operator
 }
 
 fn build_webdav_operator(source: &Source) -> Result<Operator> {
-    let mut builder = Webdav::default();
+    // Preserve the Depth: 1 traversal used before OpenDAL 0.60. Servers such as
+    // nginx and ownCloud can reject Depth: infinity. The auto-simulate feature
+    // walks nested collections using their supported nonrecursive requests.
+    let mut builder = Webdav::default().disable_depth_infinity(true);
 
     if !source.root.is_empty() {
         builder = builder.endpoint(&source.root);
@@ -1391,6 +1394,131 @@ mod tests {
         assert_eq!(normalize_gcs_credential(&with_ws).unwrap(), encoded);
     }
 
+    #[tokio::test]
+    async fn webdav_recursive_listing_uses_depth_one_for_each_collection() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/dav", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "missing WebDAV request");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("WebDAV fixture accept failed: {error}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut parts = line.split_whitespace();
+                assert_eq!(parts.next(), Some("PROPFIND"));
+                let path = parts.next().unwrap().to_string();
+                let mut depth = String::new();
+                let mut content_length = 0usize;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("depth") {
+                        depth = value.trim().to_string();
+                    }
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut request_body = vec![0; content_length];
+                reader.read_exact(&mut request_body).unwrap();
+                requests.push((path.clone(), depth.clone()));
+                if depth != "1" {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    break;
+                }
+
+                let entry = |href: &str, properties: &str| {
+                    format!(
+                        "<D:response><D:href>{href}</D:href><D:propstat><D:prop>{properties}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                    )
+                };
+                let collection = "<D:resourcetype><D:collection/></D:resourcetype>";
+                let entries = match path.as_str() {
+                    "/dav/" => entry("/dav/", collection) + &entry("/dav/nested/", collection),
+                    "/dav/nested/" => {
+                        entry("/dav/nested/", collection)
+                            + &entry(
+                                "/dav/nested/proof.txt",
+                                "<D:resourcetype/><D:getcontentlength>5</D:getcontentlength>",
+                            )
+                    }
+                    _ => panic!("unexpected WebDAV path: {path}"),
+                };
+                let body = format!(
+                    "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">{entries}</D:multistatus>"
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        let operator = build_operator(&Source {
+            id: "webdav-depth-one".into(),
+            name: "WebDAV Depth: 1 fixture".into(),
+            kind: crate::models::SourceKind::WebDav,
+            root: endpoint,
+            config: serde_json::json!({}),
+        })
+        .unwrap();
+        assert!(operator.info().capability().list_with_recursive());
+        let listing = tokio::time::timeout(
+            Duration::from_secs(10),
+            operator.list_with("/").recursive(true),
+        )
+        .await;
+        let requests = server.join().expect("WebDAV fixture must finish");
+        let entries = listing
+            .expect("recursive WebDAV listing must finish")
+            .expect("recursive listing must work without Depth: infinity");
+        let files = entries
+            .iter()
+            .filter(|entry| entry.metadata().is_file())
+            .map(|entry| (entry.path(), entry.metadata().content_length()))
+            .collect::<Vec<_>>();
+        assert_eq!(files, vec![("nested/proof.txt", 5)]);
+        assert_eq!(
+            requests,
+            vec![
+                ("/dav/".into(), "1".into()),
+                ("/dav/nested/".into(), "1".into()),
+            ]
+        );
+    }
+
     #[test]
     fn hosted_s3_requires_explicit_configuration_without_network_access() {
         let source = Source {
@@ -1407,7 +1535,7 @@ mod tests {
             }),
         };
         let operator = build_hosted_s3_operator(&source).unwrap();
-        assert!(operator.info().capability().write_with_if_not_exists);
+        assert!(operator.info().capability().write_with_if_not_exists());
 
         for field in [
             "bucket",
@@ -1472,11 +1600,11 @@ mod tests {
 
         let op = build_operator(&source).expect("operator should build");
         let caps = op.info().capability();
-        assert!(caps.list);
-        assert!(caps.read);
-        assert!(caps.write);
-        assert!(caps.presign_read);
-        assert!(caps.write_with_user_metadata);
+        assert!(caps.list());
+        assert!(caps.read());
+        assert!(caps.write());
+        assert!(caps.presign_read());
+        assert!(caps.write_with_user_metadata());
     }
 
     #[test]
@@ -1522,12 +1650,12 @@ mod tests {
             };
             let op = build_operator(&source).expect("operator should build");
             let caps = op.info().capability();
-            assert!(caps.list);
-            assert!(caps.read);
-            assert!(caps.write);
-            assert!(caps.copy);
-            assert!(caps.presign_read);
-            assert!(!caps.rename);
+            assert!(caps.list());
+            assert!(caps.read());
+            assert!(caps.write());
+            assert!(caps.copy());
+            assert!(caps.presign_read());
+            assert!(!caps.rename());
         }
     }
 
@@ -1564,13 +1692,13 @@ mod tests {
             };
             let op = build_operator(&source).expect("operator should build");
             let caps = op.info().capability();
-            assert!(caps.list);
-            assert!(caps.read);
-            assert!(caps.write);
-            assert!(caps.copy);
-            assert!(caps.rename);
-            assert!(!caps.presign_read);
-            assert_eq!(caps.list_with_versions, versions);
+            assert!(caps.list());
+            assert!(caps.read());
+            assert!(caps.write());
+            assert!(caps.copy());
+            assert!(caps.rename());
+            assert!(!caps.presign_read());
+            assert_eq!(caps.list_with_versions(), versions);
         }
     }
 
@@ -1610,11 +1738,11 @@ mod tests {
 
         let op = build_operator(&source).expect("operator should build");
         let caps = op.info().capability();
-        assert!(caps.list);
-        assert!(caps.read);
-        assert!(caps.write);
-        assert!(caps.copy);
-        assert!(!caps.presign_read);
+        assert!(caps.list());
+        assert!(caps.read());
+        assert!(caps.write());
+        assert!(caps.copy());
+        assert!(!caps.presign_read());
     }
 
     #[test]

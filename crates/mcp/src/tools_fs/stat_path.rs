@@ -92,6 +92,11 @@ pub async fn stat_path(ctx: &FsToolsContext, input: StatPathInput) -> McpResult<
         modified_at: meta.last_modified().map(|dt| dt.to_string()),
         etag: meta.etag().map(|s| s.to_string()),
         content_type: meta.content_type().map(|s| s.to_string()),
-        user_metadata: meta.user_metadata().cloned(),
+        user_metadata: meta.user_metadata().map(|metadata| {
+            metadata
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect()
+        }),
     })
 }

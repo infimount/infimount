@@ -121,7 +121,7 @@ pub async fn ingest_sandbox_output_into_memory(
     if !destination_workspace
         .info()
         .capability()
-        .write_with_if_not_exists
+        .write_with_if_not_exists()
     {
         return Err(CoreError::Config(
             "sandbox output destination lacks safe create-only writes".into(),

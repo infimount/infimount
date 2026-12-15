@@ -309,7 +309,7 @@ The native package does not configure network telemetry export.
 
 ## Build and verify
 
-From the repository root with the pinned Rust 1.94.0 toolchain and a standard
+From the repository root with the pinned Rust 1.95.0 toolchain and a standard
 CPython environment:
 
 ```sh

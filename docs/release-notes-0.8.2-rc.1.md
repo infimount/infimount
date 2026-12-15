@@ -13,6 +13,29 @@ in [ADR 0012](adr/0012-hosted-artifact-data-plane.md) and
 from [ADR 0016](adr/0016-scoped-agent-workspaces.md). Other planned work
 continues in the [v0.8.2 roadmap](roadmaps/v0.8.2-governed-agent-data-plane.md).
 
+## Storage dependency and configuration migration
+
+OpenDAL 0.60.0 and Reqsign 4.x replace affected RSA 0.9 signing consumers with
+RSA 0.10.0. The RSA audit exception is removed. A complete dependency-graph guard
+and actual GCS service-account signature qualification cover the storage signer
+as well as the already updated hosted JWT verifier. The separately scoped
+X25519 exception remains documented in the [audit policy](security.md#dependency-audit-policy).
+
+Building from source now requires Rust 1.95 or newer, with exact Rust 1.95.0
+qualification. Native Python wheels retain their CPython 3.10+ ABI contract.
+
+SFTP now uses a built-in SSH client. It does not read OpenSSH configuration,
+including host aliases, or run `ProxyJump` and `ProxyCommand`. Configure the
+endpoint, user and key explicitly, and follow the
+[SFTP migration notes](backend-capabilities.md#sftp-configuration-migration-in-v082)
+for encrypted keys and certificate limitations. Windows SFTP remains disabled.
+
+Filesystem pagination now uses one continuation order from its first page.
+Admitted managed-file readers use a private descriptor-backed OpenDAL service
+to preserve reads after retirement without reopening the pathname. See
+[ADR 0018](adr/0018-storage-signing-rsa-migration.md) for the migration and its
+required qualification.
+
 ## Desktop MCP binary operations
 
 - The official Rust SDK is upgraded to rmcp 3.13.0 for native MCP 2026-07-28,
@@ -25,8 +48,9 @@ continues in the [v0.8.2 roadmap](roadmaps/v0.8.2-governed-agent-data-plane.md).
   bytes, and invalid or oversized content fails before storage side effects.
 - Configurable read and write limits can reduce the existing desktop ceilings.
   Ordinary MCP calls and Agent Task calls use the same configured limits.
-- Content types are validated and forwarded when supported by the backend.
-  Confirmation requests bind the encoding, content type and exact content.
+- Content types are validated best-effort hints. A backend may omit the value,
+  so use `stat_path` when a stored content type is required. Confirmation
+  requests bind the encoding, content type and exact content.
 - Bounded reads preserve the existing response contract and report content
   metadata. Shared path decoding preserves Unicode and rejects malformed escapes.
 

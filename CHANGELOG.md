@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added an opt-in, single-replica `infimount-hosted` artifact service with per-request OAuth identity, server-owned storage grants, existing storage-policy enforcement, and structured audit.
 - Added authenticated, expiring, single-use downloads and staged streaming uploads with size and SHA-256 validation, create-only commits, bounded capacity, and cancellation cleanup.
 - Added Linux filesystem confinement and explicit S3 configuration, a non-root container build, Kubernetes deployment examples, and synthetic two-tenant filesystem/S3 qualification.
-- Completed configurable downward-only desktop read/write byte limits, capability-gated content types, and confirmation binding across ordinary and Agent Task MCP calls (#249).
+- Completed configurable downward-only desktop read/write byte limits, validated content-type hints, and confirmation binding across ordinary and Agent Task MCP calls (#249).
 - Added opt-in bounded OTLP/HTTP JSON export of fixed-cardinality hosted counters and native Linux amd64/arm64 container release qualification, publication and digest provenance (#251).
 - Added an optional HTTPS delegated download-link issuer with a pinned platform origin, dedicated service credential, provisional grants and authenticated owner-bound redemption (#252).
 - Added a governed PyO3 package with explicit local/S3 configuration, policy and scope checks, binary operations, fail-closed confirmations, bounded audits, and native ABI3 wheel/source release qualification (#254).
@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Upgrade OpenDAL to 0.60.0 and Reqsign to 4.x, removing affected RSA 0.9 signing consumers and the RUSTSEC-2023-0071 audit ignore. Qualify actual GCS service-account signatures and guard the complete dependency graph against affected RSA versions (#288).
+- Raise the source-build minimum to Rust 1.95, with exact 1.95.0 qualification. Native Python wheels retain their CPython 3.10+ ABI contract. SFTP now uses a built-in SSH client and requires explicit connection configuration. See [the SFTP migration notes](docs/backend-capabilities.md#sftp-configuration-migration-in-v082) for OpenSSH configuration, proxy and certificate limitations.
+- Treat MCP Content-Type as a validated best-effort hint. Backends may omit it, so callers requiring a stored value must verify it with `stat_path`. User-metadata and atomic-write capability checks remain enforced.
 - Upgrade rmcp to 3.13.0 for native MCP 2026-07-28 and legacy protocol support. Qualify current FastMCP 4.2.9 and maintained FastMCP 3.4.15 in separate environments. Remove the obsolete RUSTSEC-2026-0462 exception.
 - Focus the next integration on an agent platform using LangGraph, keeping login, agent permission, checkpoints and sandbox execution in the consuming application.
 
@@ -35,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep filesystem traversal in the same continuation order from the first page, preventing duplicate or skipped entries after the OpenDAL migration.
+- Read already admitted managed-file revisions through a private descriptor-backed OpenDAL service, preserving lazy reads after retirement without reopening the pathname. Keep bounded streaming, cancellation retention and the existing independent-mount NFS regression.
 - Allow applications to retain DeepAgents 0.7.15 with the optional `>=0.7.15,<0.8` dependency range. Remove the constructor equality check and qualify exact 0.7.15 and 0.7.49 independently.
 - Replace the legacy discovery-fallback shim with native modern discovery and direct first requests. Preserve legacy wire shapes and validate modern HTTP routing headers before dispatch. Qualify actual MCP Python and OpenAI Agents SDK clients against the sidecar and hosted TLS service.
 - Repair Pi, Claude Desktop and OpenCode example launch arguments, and qualify the Pi starter against the packaged sidecar.

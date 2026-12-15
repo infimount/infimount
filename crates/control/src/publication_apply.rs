@@ -74,7 +74,7 @@ pub async fn ensure_publication_parent(
     let Some((parent, _)) = destination_path.rsplit_once('/') else {
         return Ok(());
     };
-    if parent.is_empty() || !op.info().capability().create_dir {
+    if parent.is_empty() || !op.info().capability().create_dir() {
         return Ok(());
     }
     validate_destination_path(storage, parent)?;
@@ -90,7 +90,7 @@ pub async fn write_publication_receipt(
     path: &str,
     bytes: &[u8],
 ) -> Result<(), CoreError> {
-    if !op.info().capability().write_with_if_not_exists {
+    if !op.info().capability().write_with_if_not_exists() {
         return Err(CoreError::Config(
             "Agent Task workspace does not support safe create-only publication receipts".into(),
         ));
@@ -817,7 +817,7 @@ mod tests {
     #[tokio::test]
     async fn receipts_are_create_only_exactly_verified_and_replay_fails_closed() {
         let op = Operator::new(opendal::services::Memory::default()).unwrap();
-        assert!(op.info().capability().write_with_if_not_exists);
+        assert!(op.info().capability().write_with_if_not_exists());
         let path = "tasks/task/publish-receipt-publication.json";
         let bytes = b"{\"publicationId\":\"publication\"}\n";
         write_publication_receipt(&op, path, bytes).await.unwrap();

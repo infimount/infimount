@@ -230,10 +230,10 @@ def main() -> int:
         # --workspace updates the remaining path packages while retaining their
         # locked external dependencies. Offline resolution cannot select remote
         # updates. The comparison below additionally rejects any cached change.
-        run(["cargo", "+1.94.0", "update", "--workspace", "--offline"], packaged)
+        run(["cargo", "+1.95.0", "update", "--workspace", "--offline"], packaged)
         candidate_bytes = packaged_lock.read_bytes()
         counts = verify_pruned_lock(qualified, tomllib.loads(candidate_bytes.decode("utf-8")))
-        run(["cargo", "+1.94.0", "metadata", "--locked", "--offline", "--format-version", "1"], packaged)
+        run(["cargo", "+1.95.0", "metadata", "--locked", "--offline", "--format-version", "1"], packaged)
         require(packaged_lock.read_bytes() == candidate_bytes, "locked metadata changed the packaged lock")
         files_after = {path.relative_to(packaged) for path in packaged.rglob("*") if path.is_file()}
         require(files_after == files_before, "dependency resolution unexpectedly changed the packaged file inventory")

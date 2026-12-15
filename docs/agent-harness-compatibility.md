@@ -94,7 +94,7 @@ Run the SQLite lab with the pinned dependencies and a built hosted executable:
 
 ```sh
 python -m pip install 'moto[server,s3]==5.2.6' 'deepagents==0.7.49' 'langgraph==1.3.3'
-cargo +1.94.0 build -p infimount_hosted --locked
+cargo +1.95.0 build -p infimount_hosted --locked
 LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false \
   python scripts/qualify-hosted-workspace.py \
   --binary target/debug/infimount-hosted --sqlite-only --require-adapter \

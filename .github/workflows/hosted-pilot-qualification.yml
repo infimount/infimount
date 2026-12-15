@@ -12,6 +12,7 @@ on:
       - "crates/mcp/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
   workflow_dispatch:
 
 permissions:
@@ -30,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install pinned Rust MSRV and Clippy
-        uses: dtolnay/rust-toolchain@1.94.0
+        uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: rustfmt, clippy
       - name: Rust cache
@@ -42,10 +43,10 @@ jobs:
       - name: Prepare verified MCP sidecar
         run: node scripts/prepare-mcp-sidecar.mjs
       - name: Check source formatting
-        run: cargo +1.94.0 fmt --all -- --check
+        run: cargo +1.95.0 fmt --all -- --check
       - name: Compile opt-in pilot with exact MSRV
-        run: cargo +1.94.0 check -p infimount --all-targets --features hosted-live-pilot --locked
+        run: cargo +1.95.0 check -p infimount --all-targets --features hosted-live-pilot --locked
       - name: Strict Clippy with opt-in feature
-        run: cargo +1.94.0 clippy -p infimount --all-targets --features hosted-live-pilot --locked -- -D warnings -A clippy::result_large_err -A clippy::needless_borrows_for_generic_args
+        run: cargo +1.95.0 clippy -p infimount --all-targets --features hosted-live-pilot --locked -- -D warnings -A clippy::result_large_err -A clippy::needless_borrows_for_generic_args
       - name: Run offline native pilot tests only
-        run: cargo +1.94.0 test -p infimount --features hosted-live-pilot --locked
+        run: cargo +1.95.0 test -p infimount --features hosted-live-pilot --locked

@@ -2179,7 +2179,7 @@ pub async fn generate_download_link(
 
     let op = state.operator_for_storage_id(&sourceId)?;
     let caps = op.info().capability();
-    if !caps.presign_read {
+    if !caps.presign_read() {
         return Err(CoreError::Config(
             "storage backend does not support presigned download links".to_string(),
         ));

@@ -31,6 +31,7 @@ enum ConditionalWrite {
     Enforced,
     Ignored,
     MutateThenReject,
+    OperationConflict,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,6 +316,9 @@ async fn s3_request(
             if rejected && provider.conditional == ConditionalWrite::Enforced {
                 return s3_error(StatusCode::PRECONDITION_FAILED, "PreconditionFailed");
             }
+            if rejected && provider.conditional == ConditionalWrite::OperationConflict {
+                return s3_error(StatusCode::CONFLICT, "OperationAborted");
+            }
             let stored = if rejected {
                 provider
                     .rejected_body
@@ -477,6 +481,21 @@ async fn ignoring_conditional_create_is_rejected_with_or_without_shared_state() 
             .collect::<BTreeSet<_>>();
         assert_eq!(deleted, BTreeSet::from(["version-1", "version-2"]));
     }
+}
+
+#[tokio::test]
+async fn an_unrelated_service_conflict_does_not_qualify_conditional_create() {
+    let mut provider = Provider::new(Versioning::Enabled);
+    provider.conditional = ConditionalWrite::OperationConflict;
+    let fixture = Fixture::start(provider).await;
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StoragePlane::new(Arc::new(fixture.config(directory.path(), false))).unwrap();
+    assert_eq!(
+        storage.qualify_create_backends().await,
+        Err(HostedError::Conflict),
+        "an unrelated HTTP 409 is not evidence that If-None-Match was enforced"
+    );
+    assert!(fixture.provider.lock().unwrap().objects.is_empty());
 }
 
 #[tokio::test]

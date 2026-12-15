@@ -153,7 +153,7 @@ pub async fn publish_reviewed_agent_task_file(
     to_path: &str,
     expected: &AgentTaskFileDigest,
 ) -> Result<AgentTaskFileDigest> {
-    if !to_op.info().capability().write_with_if_not_exists {
+    if !to_op.info().capability().write_with_if_not_exists() {
         return Err(CoreError::Config(
             "publication destination does not support safe create-only writes".to_string(),
         ));
@@ -532,7 +532,7 @@ mod tests {
     async fn reviewed_publication_copies_exact_bytes_without_overwrite() {
         let source = memory_operator();
         let destination = memory_operator();
-        assert!(destination.info().capability().write_with_if_not_exists);
+        assert!(destination.info().capability().write_with_if_not_exists());
         source
             .write("outputs/report.txt", "reviewed")
             .await

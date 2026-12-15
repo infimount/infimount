@@ -14,7 +14,7 @@ aggregate. These are check names, not workflow display names.
 | Workflow | Required check context |
 | --- | --- |
 | CI | `Desktop App (Lint & Test)` |
-| CI | `Rust MSRV 1.94.0` |
+| CI | `Rust MSRV` |
 | CI | `macOS Control Crate (Compile & Private Create)` |
 | CI | `Windows v2 Updater (ZIP-free)` |
 | CI | `Rust Core & Tauri` |
@@ -34,6 +34,11 @@ aggregate. These are check names, not workflow display names.
 | Release Rehearsal | `Native signing integrity rehearsal (macOS)` |
 | Release Rehearsal | `Native signing integrity rehearsal (Windows)` |
 | Release Pilot | `Desktop Release Pilot` |
+
+The version-independent `Rust MSRV` context checks the declared Rust 1.95
+baseline with the exact 1.95.0 compiler. The supported storage-signing migration
+and its qualification requirements are recorded in
+[ADR 0018](adr/0018-storage-signing-rsa-migration.md).
 
 The required source for every context is **GitHub Actions** (`github-actions`,
 app/integration ID `15368`), as observed on current pull-request check runs.
