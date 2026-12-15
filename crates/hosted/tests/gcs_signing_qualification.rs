@@ -209,7 +209,7 @@ fn tamper_assertion(body: &[u8]) -> opendal::Result<Vec<u8>> {
 impl HttpTransport for LoopbackTransport {
     async fn fetch(&self, request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
         let (mut parts, body) = request.into_parts();
-        let token_request = parts.uri.to_string() == TOKEN_ENDPOINT && parts.method == Method::POST;
+        let token_request = parts.uri == TOKEN_ENDPOINT && parts.method == Method::POST;
         let object_request = parts.uri.to_string()
             == format!("{STORAGE_ENDPOINT}{STORAGE_PATH}?alt=media")
             && parts.method == Method::GET;

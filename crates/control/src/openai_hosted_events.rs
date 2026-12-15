@@ -110,10 +110,10 @@ impl HostedSessionEventGate {
                     self.state = HostedSessionObservedOutcome::SessionFailed;
                 }
             }
-            "agent.session.requires_action" | "agent.session.action_required" => {
-                if self.state == HostedSessionObservedOutcome::Pending {
-                    self.state = HostedSessionObservedOutcome::RequiresAction;
-                }
+            "agent.session.requires_action" | "agent.session.action_required"
+                if self.state == HostedSessionObservedOutcome::Pending =>
+            {
+                self.state = HostedSessionObservedOutcome::RequiresAction;
             }
             "agent.session.idle" => {}
             _ => {

@@ -54,6 +54,28 @@ stat after writing. Hosted managed metadata and the fixed content-type and
 content-disposition headers for presigned downloads retain their strict
 postconditions.
 
+### Already admitted file readers
+
+Retirement fences new access to an immutable managed revision, while a reader
+that already pinned the revision must be able to finish. OpenDAL 0.60's
+[ordinary FS reader](https://github.com/apache/opendal/blob/v0.60.0/core/services/fs/src/reader.rs)
+reopens a path and obtains its metadata before reading. Reopening the
+procfs path of a retired NFS inode does not establish the required descriptor
+lifetime contract. The independent-mount qualification exposed `ESTALE` when
+the first byte was requested after retirement.
+
+Use a private read-only service through OpenDAL's supported `Service` and
+`PositionRead` APIs. It reads from the already validated, retained descriptor,
+with positioned OS reads on Tokio's blocking pool. OpenDAL continues to plan
+ranges and stream bounded buffers. This keeps pinning synchronous and byte
+reads lazy, without a dependency fork, content prefetch or a change to the
+retirement protocol. Ordinary metadata and writes continue through the FS
+service. The adapter is an explicit part of Infimount's confinement boundary.
+
+The existing retire-before-first-byte NFS assertion remains unchanged. Range,
+descriptor lifetime, cancellation retention and single-worker progress are
+required regression checks for this adapter.
+
 ## Qualification and audit removal
 
 1. Resolve the entire workspace with every member feature and no Cargo platform
