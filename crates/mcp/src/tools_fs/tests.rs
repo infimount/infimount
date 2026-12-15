@@ -519,6 +519,17 @@ async fn list_dir_recursive_pages_are_bounded_and_filter_denied_nested_paths() {
     assert!(paths.contains(&"/Local/allowed/nested/074.txt".to_string()));
     let unique = paths.iter().collect::<std::collections::HashSet<_>>();
     assert_eq!(unique.len(), paths.len());
+    let mut expected = vec![
+        "/Local/allowed".to_string(),
+        "/Local/allowed/nested".to_string(),
+    ];
+    expected.extend((0..75).map(|index| format!("/Local/allowed/nested/{index:03}.txt")));
+    paths.sort();
+    expected.sort();
+    assert_eq!(
+        paths, expected,
+        "every permitted path must be returned once"
+    );
 }
 
 #[tokio::test]
@@ -2834,26 +2845,35 @@ fn write_file_rejects_unsupported_atomic_no_overwrite_backend() {
     assert!(!super::write_file::supports_atomic_no_overwrite(
         &capability
     ));
-    let supported = opendal::Capability {
-        write_with_if_not_exists: true,
-        ..Default::default()
-    };
+    let supported = opendal::Capability::new().with_write_with_if_not_exists(true);
     assert!(super::write_file::supports_atomic_no_overwrite(&supported));
 }
 
 #[tokio::test]
 async fn write_file_no_overwrite_gate_fires_before_parent_creation() {
-    // WebDAV cannot guarantee an atomic no-overwrite write. The capability
-    // gate must reject before any mutation attempt: if parent directories
-    // were created first, this request would fail with a backend/network
-    // error instead of the explicit unsupported-backend rejection.
+    // Google Drive does not expose atomic create-if-absent. The capability
+    // gate must reject before provider I/O, even when parent creation is asked
+    // for. WebDAV now supports this option and is not an unsupported fixture.
+    use infimount_core::secrets::{MemorySecretStore, SecretStore};
     let dir = TempDir::new().unwrap();
-    let registry = registry_in(&dir);
-    let mut storage = StorageRecord::new(
-        "Dav".to_string(),
-        "webdav".to_string(),
-        json!({"endpoint": "http://127.0.0.1:9/dav"}),
+    let secrets = std::sync::Arc::new(MemorySecretStore::new());
+    let registry = crate::registry::StorageRegistry::with_secret_store(
+        Some(dir.path().join("unsupported-create.json")),
+        secrets.clone(),
     );
+    let mut storage = StorageRecord::new(
+        "Drive".to_string(),
+        "gdrive".to_string(),
+        json!({"rootPath": "/"}),
+    );
+    let account = format!("storage/{}", storage.id);
+    secrets
+        .put_json(
+            &account,
+            &json!({"clientId": "synthetic-client", "accessToken": "synthetic-token"}),
+        )
+        .unwrap();
+    storage.secret_ref = Some(account);
     storage.mcp_exposed = true;
     storage.mcp_policy.default_access = McpAccessMode::ReadWrite;
     registry.save_all_atomic(&[storage]).unwrap();
@@ -2872,7 +2892,7 @@ async fn write_file_no_overwrite_gate_fires_before_parent_creation() {
             session_id: None,
             user_metadata: None,
             confirmation_id: None,
-            path: "/Dav/a/b/file.txt".to_string(),
+            path: "/Drive/a/b/file.txt".to_string(),
             content: "hello".to_string(),
             encoding: "utf-8".to_string(),
             overwrite: false,
@@ -2972,11 +2992,36 @@ async fn configured_byte_limits_bound_reads_and_decoded_writes() {
 }
 
 #[tokio::test]
-async fn content_type_is_validated_and_capability_gated_before_parent_creation() {
+async fn filesystem_content_type_is_best_effort_and_stored_metadata_is_reported() {
+    let dir = TempDir::new().unwrap();
+    let (ctx, local_root) = binary_write_ctx(&dir);
+    let path = "/Local/missing/file.bin";
+    let mut request = base64_write(path, "/wAB".into());
+    request.content_type = Some("image/png".into());
+    request.create_parents = true;
+    assert_eq!(write_file(&ctx, request).await.unwrap().written_bytes, 3);
+    assert_eq!(
+        std::fs::read(local_root.join("missing/file.bin")).unwrap(),
+        [255, 0, 1]
+    );
+    let stored = stat_path(
+        &ctx,
+        StatPathInput {
+            path: path.into(),
+            session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored.size_bytes, Some(3));
+    assert_eq!(stored.content_type, None);
+}
+
+#[tokio::test]
+async fn invalid_content_type_and_unsupported_user_metadata_have_no_parent_side_effects() {
     let dir = TempDir::new().unwrap();
     let (ctx, local_root) = binary_write_ctx(&dir);
     for (content_type, expected) in [
-        ("image/png", McpErrorCode::ERR_BACKEND_UNSUPPORTED),
         (
             "text/plain\r\nX-Secret: test",
             McpErrorCode::ERR_INVALID_PATH,

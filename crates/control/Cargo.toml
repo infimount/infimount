@@ -11,7 +11,7 @@ hosted-live-pilot = []
 [dependencies]
 infimount_core = { path = "../core" }
 infimount_mcp = { path = "../mcp" }
-opendal = "0.58.1"
+opendal = { version = "0.60.0", features = ["auto-simulate"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 base64 = "0.22"
@@ -26,6 +26,6 @@ libc = "0.2"
 zeroize = "1"
 
 [dev-dependencies]
-opendal = { version = "0.58.1", features = ["services-fs", "services-memory"] }
+opendal = { version = "0.60.0", features = ["auto-simulate", "services-fs", "services-memory"] }
 tempfile = "3"
 tokio = { version = "1.50.0", features = ["macros", "rt-multi-thread"] }

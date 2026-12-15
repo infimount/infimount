@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.94.0-bookworm AS build
+FROM rust:1.95.0-bookworm AS build
 WORKDIR /source
 RUN apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
     && apt-get install -y --no-install-recommends pkg-config libssl-dev \
@@ -8,7 +8,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
 COPY apps/desktop/src-tauri/ apps/desktop/src-tauri/
 ENV CARGO_PROFILE_RELEASE_DEBUG=0
-RUN cargo +1.94.0 build --locked --release -p infimount_hosted
+RUN cargo +1.95.0 build --locked --release -p infimount_hosted
 
 FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.source="https://github.com/infimount/infimount" \

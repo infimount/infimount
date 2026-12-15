@@ -26,8 +26,36 @@ For backend expansion, a backend is not considered product-ready until it has an
 | Google Drive              | Yes               | No                       | No                       | OAuth-backed Google Drive through OpenDAL. The desktop app can guide connection with a local loopback OAuth + PKCE flow, or advanced users can provide tokens manually. See [Guided OAuth for Google Drive and Microsoft OneDrive](oauth-drive-setup.md). Tokens stay local. |
 | Microsoft OneDrive        | Yes               | No                       | Config-dependent         | OAuth-backed OneDrive Personal through OpenDAL. The desktop app can guide connection with a local loopback OAuth + PKCE flow, or advanced users can provide tokens manually. See [Guided OAuth for Google Drive and Microsoft OneDrive](oauth-drive-setup.md). Enable `versioning` for version listing when the account supports it. Tokens stay local. |
 | WebDAV                    | Yes               | No                       | No                       | Version tools return `ERR_VERSIONS_NOT_SUPPORTED`. Use `disableCreateDir` for servers that reject collection creation probes/placeholders. |
-| SFTP                      | Yes               | No                       | No                       | Linux/macOS only. Key-based SFTP through OpenDAL. Password login is not exposed because the OpenDAL SFTP backend does not support it. Optional remote copy depends on server extension support and `enableCopy`. |
-| FTP                       | No                | No                       | No                       | Temporarily disabled in v0.8 because OpenDAL 0.58.x depends on vulnerable `suppaftp` 8.x (RUSTSEC-2026-0271). Re-enable only after a released OpenDAL version uses `suppaftp >=10.0.2`. |
+| SFTP                      | Yes               | No                       | No                       | Linux/macOS only. Key-based SFTP through OpenDAL. Infimount does not expose password login. Optional remote copy depends on server extension support and `enableCopy`. See the v0.8.2 configuration migration below. |
+| FTP                       | No                | No                       | No                       | Remains disabled following the affected OpenDAL 0.58.x / `suppaftp` 8.x adapter (RUSTSEC-2026-0271). Re-enabling it requires separate qualification of a released adapter using `suppaftp >=10.0.2`. |
+
+## SFTP Configuration Migration in v0.8.2
+
+The OpenDAL 0.60 migration on `main` changes SFTP from an OpenSSH subprocess to
+a built-in client. This section applies to that v0.8.2 source, while the published
+v0.8.1 release retains its earlier behavior. The
+[upstream SFTP contract](https://github.com/apache/opendal/blob/v0.60.0/core/services/sftp/src/docs.md#differences-from-the-openssh-client)
+defines these differences:
+
+| Existing setup | Configuration for v0.8.2 |
+| --- | --- |
+| `~/.ssh/config` with `Host` aliases, `HostName`, `User`, `Port` or `IdentityFile` | Supply the actual host and port in `endpoint`, the login in `user`, and the key in `privateKeyPath`. The client does not read OpenSSH configuration. |
+| `ProxyJump` or `ProxyCommand` | These are unsupported. If a tunnel is required, manage it separately, configure its reachable endpoint explicitly, and verify the host key for that endpoint, including its port. |
+| Passphrase-protected private key on Linux/macOS | Load the key into the Unix SSH agent before launching Infimount, preserve `SSH_AUTH_SOCK` in its environment, and leave `privateKeyPath` unset. An explicitly configured encrypted key returns `ConfigInvalid`. |
+| SSH user or host certificates | Unsupported. Use a plain authentication key and a verified server key in `known_hosts`. |
+
+Explicit endpoint, user and supported key configurations remain the supported
+path. Host key verification remains controlled by `knownHostsStrategy`: `Strict`
+rejects unknown or changed hosts, `Add` records an unknown key before accepting
+it, and `Accept` skips host-key verification. Obtain the expected fingerprint
+through a trusted channel before recording a key. A forwarded localhost endpoint
+has its own `[host]:port` entry.
+
+Infimount continues to disable SFTP on Windows and exposes key-based
+authentication only. OpenDAL's additional Windows and password features are not
+enabled by this migration. Remote copy still needs both `enableCopy` and the
+server's `copy-data` extension. See
+[ADR 0018](adr/0018-storage-signing-rsa-migration.md) for the dependency decision.
 
 ## Atomic No-Overwrite Writes
 

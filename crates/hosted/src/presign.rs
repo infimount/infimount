@@ -12,7 +12,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use infimount_mcp::StorageRecord;
 use opendal::{raw::PresignedRequest, Operator};
 use reqsign_aws_v4::{Credential, RequestSigner};
-use reqsign_core::{Context, SignRequest};
+use reqsign_core::SignRequest;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -308,7 +308,7 @@ impl S3Presigner {
             .0;
         self.signer
             .sign_request(
-                &Context::new(),
+                &opendal::raw::reqsign_context(),
                 &mut parts,
                 Some(&self.credential),
                 Some(Duration::from_secs(ttl_seconds)),

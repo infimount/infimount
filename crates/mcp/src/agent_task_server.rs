@@ -1054,7 +1054,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_dispatch_enforces_configured_limits_and_metadata_capability() {
+    async fn task_dispatch_enforces_configured_limits_and_best_effort_content_type() {
         let (dir, registry, scope) = fixture();
         let tools = ["list_dir", "stat_path", "read_file", "write_file"]
             .map(str::to_owned)
@@ -1071,10 +1071,30 @@ mod tests {
         .unwrap()
         .with_audit_store(AuditStore::new(Some(dir.path().join("audit.json"))));
         let path = "/Workspace storage/workspace/tasks/task-1/outputs/file.bin";
-        let result = server
-            .dispatch_tool("write_file", base64_write_args(path, "/wAB"))
-            .await;
+        let mut write_args = base64_write_args(path, "/wAB");
+        write_args.insert("content_type".into(), json!("image/png"));
+        let result = server.dispatch_tool("write_file", write_args).await;
         assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["data"]["written_bytes"], 3);
+        assert_eq!(
+            std::fs::read(
+                dir.path()
+                    .join("root/workspace/tasks/task-1/outputs/file.bin")
+            )
+            .unwrap(),
+            [0xff, 0x00, 0x01]
+        );
+        // A valid MIME hint does not prevent a filesystem write. Stat reports
+        // only stored metadata, so the hint must not be echoed as persisted.
+        let stat = server
+            .dispatch_tool(
+                "stat_path",
+                json!({ "path": path }).as_object().unwrap().clone(),
+            )
+            .await;
+        assert_eq!(stat["ok"], true, "{stat}");
+        assert_eq!(stat["data"]["size_bytes"], 3);
+        assert_eq!(stat["data"].get("content_type"), Some(&Value::Null));
         let read_args = json!({ "path": path, "as_text": false })
             .as_object()
             .unwrap()
@@ -1098,12 +1118,14 @@ mod tests {
                 .await["error"]["code"],
             "ERR_INVALID_PATH"
         );
-        let mut metadata = base64_write_args(rejected, "/wAB");
-        metadata.insert("content_type".into(), json!("image/png"));
-        assert_eq!(
-            server.dispatch_tool("write_file", metadata).await["error"]["code"],
-            "ERR_BACKEND_UNSUPPORTED"
-        );
+        for content_type in ["bad\r\nheader", "not a media type"] {
+            let mut metadata = base64_write_args(rejected, "/wAB");
+            metadata.insert("content_type".into(), json!(content_type));
+            assert_eq!(
+                server.dispatch_tool("write_file", metadata).await["error"]["code"],
+                "ERR_INVALID_PATH"
+            );
+        }
         assert!(!dir
             .path()
             .join("root/workspace/tasks/task-1/outputs/rejected.bin")

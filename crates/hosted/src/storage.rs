@@ -97,13 +97,11 @@ impl PreparedRead {
         }
         let info = self.operator.info();
         let capability = info.capability();
-        if !capability.presign_read
-            || !capability.read_with_override_content_disposition
-            || !capability.read_with_override_content_type
-            || !capability.read_with_override_cache_control
-        {
+        if !capability.presign_read() {
             return Err(HostedError::Unsupported);
         }
+        // OpenDAL 0.60 treats presentation headers as best effort. The signed
+        // URL is checked below for every required response override and binding.
         let mut options = opendal::options::ReadOptions {
             override_content_disposition: Some("attachment".into()),
             override_content_type: Some("application/octet-stream".into()),
@@ -114,7 +112,7 @@ impl PreparedRead {
             if version.is_empty()
                 || version == "null"
                 || version.len() > 4096
-                || !capability.read_with_version
+                || !capability.read_with_version()
             {
                 return Err(HostedError::Unsupported);
             }
@@ -125,7 +123,7 @@ impl PreparedRead {
                 || etag.is_empty()
                 || etag.len() > 512
                 || etag == "*"
-                || !capability.read_with_if_match
+                || !capability.read_with_if_match()
             {
                 return Err(HostedError::Unsupported);
             }
@@ -178,12 +176,12 @@ impl PreparedRead {
         let mut request = self.operator.reader_with(&self.key);
         if self.identity.local.is_none() {
             if let Some(version) = &self.identity.version {
-                if !self.operator.info().capability().read_with_version {
+                if !self.operator.info().capability().read_with_version() {
                     return Err(HostedError::Unsupported);
                 }
                 request = request.version(version);
             } else if let Some(etag) = &self.identity.etag {
-                if !self.operator.info().capability().read_with_if_match {
+                if !self.operator.info().capability().read_with_if_match() {
                     return Err(HostedError::Unsupported);
                 }
                 request = request.if_match(etag);
@@ -382,7 +380,7 @@ impl StoragePlane {
                     };
                     let operator = infimount_core::registry::build_hosted_s3_operator(&source)
                         .map_err(map_core)?;
-                    if !operator.info().capability().write_with_if_not_exists {
+                    if !operator.info().capability().write_with_if_not_exists() {
                         return Err(HostedError::Unsupported);
                     }
                     Backend::Remote(operator)
@@ -1361,9 +1359,10 @@ impl StoragePlane {
         }
         match &object.storage.backend {
             Backend::ManagedFile(_) => Ok(()),
-            Backend::Remote(operator) if operator.info().capability().write_with_content_type => {
-                Ok(())
-            }
+            // Hosted remote writes are restricted to S3. OpenDAL 0.60 accepts
+            // Content-Type as best-effort presentation metadata, without a
+            // separate capability flag.
+            Backend::Remote(_) if object.storage.record.backend == "s3" => Ok(()),
             _ => Err(HostedError::Unsupported),
         }
     }
@@ -2054,9 +2053,9 @@ pub(crate) fn validate_content_type(value: Option<&str>) -> Result<()> {
 
 pub(crate) fn map_storage(error: opendal::Error) -> HostedError {
     match error.kind() {
-        opendal::ErrorKind::AlreadyExists | opendal::ErrorKind::ConditionNotMatch => {
-            HostedError::Conflict
-        }
+        opendal::ErrorKind::AlreadyExists
+        | opendal::ErrorKind::ConditionNotMatch
+        | opendal::ErrorKind::Conflict => HostedError::Conflict,
         opendal::ErrorKind::NotFound | opendal::ErrorKind::PermissionDenied => {
             HostedError::NotFound
         }

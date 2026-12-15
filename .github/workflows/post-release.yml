@@ -74,8 +74,8 @@ jobs:
           INFIMOUNT_RELEASE_BASE_URL: https://github.com/infimount/infimount/releases/download/${{ steps.release.outputs.tag }}
         run: ./scripts/check-release-links.sh
 
-      - name: Install exact release MSRV (Rust 1.94)
-        uses: dtolnay/rust-toolchain@1.94
+      - name: Install exact release MSRV (Rust 1.95.0)
+        uses: dtolnay/rust-toolchain@1.95.0
 
       - uses: actions/setup-python@v6
         with:

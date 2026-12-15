@@ -2466,10 +2466,17 @@ mod tests {
 
     #[tokio::test]
     async fn configured_limits_and_metadata_fail_before_confirmation_and_invalidate_approvals() {
+        use infimount_core::secrets::{MemorySecretStore, SecretStore};
+
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("root");
         std::fs::create_dir_all(&root).unwrap();
+        let secrets = Arc::new(MemorySecretStore::new());
         let mut ctx = test_context(&dir);
+        ctx.registry = StorageRegistry::with_secret_store(
+            Some(dir.path().join("storages.json")),
+            secrets.clone(),
+        );
         ctx.byte_limits = McpByteLimits {
             max_read_bytes: 2,
             max_write_bytes: 3,
@@ -2478,7 +2485,26 @@ mod tests {
             StorageRecord::new("Local".into(), "local".into(), json!({ "root": root }));
         storage.mcp_exposed = true;
         storage.mcp_policy.default_access = McpAccessMode::ReadWrite;
-        ctx.registry.save_all_atomic(&[storage]).unwrap();
+        // Local filesystems support user metadata on Unix. Drive gives this
+        // test an actual unsupported capability without needing cloud access.
+        let mut unsupported =
+            StorageRecord::new("Drive".into(), "gdrive".into(), json!({ "rootPath": "/" }));
+        let account = format!("storage/{}", unsupported.id);
+        secrets
+            .put_json(
+                &account,
+                &json!({ "clientId": "synthetic-client", "accessToken": "synthetic-token" }),
+            )
+            .unwrap();
+        unsupported.secret_ref = Some(account);
+        unsupported.mcp_exposed = true;
+        unsupported.mcp_policy.default_access = McpAccessMode::ReadWrite;
+        ctx.registry
+            .save_all_atomic(&[storage, unsupported.clone()])
+            .unwrap();
+        let drive = crate::opendal_adapter::build_operator(&unsupported, &ctx.registry).unwrap();
+        assert!(drive.info().capability().write());
+        assert!(!drive.info().capability().write_with_user_metadata());
         let confirmations = ConfirmationManager::new();
         let mut server = InfimountMcpServer::with_confirmation_manager(
             ctx,
@@ -2492,8 +2518,8 @@ mod tests {
             json!({ "content": "éé" }),
             json!({ "content": "AAAAAA==", "encoding": "base64" }),
             json!({ "content": "%%%", "encoding": "base64" }),
-            json!({ "content_type": "image/png" }),
             json!({ "content_type": "bad\r\nheader" }),
+            json!({ "content_type": "not a media type" }),
             json!({ "content_type": 123 }),
             json!({ "unexpected": "secret" }),
         ] {
@@ -2510,6 +2536,79 @@ mod tests {
             assert!(confirmations.list_pending().await.is_empty());
             assert!(!root.join("missing").exists());
         }
+
+        // Overwrite avoids the independent atomic-create capability gate.
+        // Unsupported user metadata must fail before asking for approval or
+        // attempting any provider operation with these synthetic credentials.
+        let unsupported_args = json!({
+            "path": "/Drive/missing/a.bin",
+            "content": "x",
+            "overwrite": true,
+            "create_parents": true,
+            "user_metadata": { "name": "value" }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let error = server
+            .dispatch_tool_json("write_file", Some(unsupported_args))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error_code_from_error_data(&error),
+            "ERR_BACKEND_UNSUPPORTED"
+        );
+        assert!(confirmations.list_pending().await.is_empty());
+        assert!(!root.join("missing").exists());
+
+        // Valid Content-Type is best effort, but still needs exact approval
+        // before even creating the local parent directory.
+        let path = "/Local/missing/a.bin";
+        let mut content_type_args = json!({
+            "path": path,
+            "content": "/wAB",
+            "encoding": "base64",
+            "overwrite": false,
+            "create_parents": true,
+            "content_type": "image/png"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let pending = server
+            .dispatch_tool_json("write_file", Some(content_type_args.clone()))
+            .await
+            .unwrap();
+        assert_eq!(pending["data"]["status"], "requires_confirmation");
+        assert_eq!(confirmations.list_pending().await.len(), 1);
+        assert!(!root.join("missing").exists());
+        let id = pending["data"]["operation_id"].as_str().unwrap();
+        confirmations.approve(id).await.unwrap();
+        content_type_args.insert("confirmation_id".into(), json!(id));
+        let written = server
+            .dispatch_tool_json("write_file", Some(content_type_args))
+            .await
+            .unwrap();
+        assert_eq!(written["ok"], true, "{written}");
+        assert_eq!(written["data"]["written_bytes"], 3);
+        assert_eq!(
+            std::fs::read(root.join("missing/a.bin")).unwrap(),
+            [0xff, 0x00, 0x01]
+        );
+        assert!(confirmations.list_pending().await.is_empty());
+        let stat = server
+            .dispatch_tool_json(
+                "stat_path",
+                Some(json!({ "path": path }).as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stat["ok"], true, "{stat}");
+        assert_eq!(stat["data"]["size_bytes"], 3);
+        assert_eq!(
+            stat["data"].get("content_type"),
+            Some(&serde_json::Value::Null)
+        );
 
         let mut args = json!({ "path": "/Local/a.bin", "content": "x" })
             .as_object()

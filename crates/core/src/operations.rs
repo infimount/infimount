@@ -5,7 +5,7 @@ use chacha20poly1305::{
 };
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use futures::{StreamExt, TryStreamExt};
-use opendal::{ErrorKind, Metadata, Operator};
+use opendal::{ErrorKind, Metadata, MetadataBuilder, Operator};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -638,7 +638,11 @@ async fn entry_from_listed(op: &Operator, object: opendal::Entry) -> Result<Entr
         match op.stat(&full_path).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                Metadata::new(opendal::EntryMode::from_path(&full_path))
+                if full_path.ends_with('/') {
+                    MetadataBuilder::dir().build()
+                } else {
+                    MetadataBuilder::file(0).build()
+                }
             }
             Err(error) => return Err(error.into()),
         }
@@ -756,7 +760,7 @@ where
             "list limit must be between 1 and {MAX_LIST_LIMIT}"
         )));
     }
-    let supports_start_after = op.info().capability().list_with_start_after;
+    let supports_start_after = op.info().capability().list_with_start_after();
     // Position-based continuation advances without replaying the preceding
     // history. Bound each page and replayed prefix below, rather than truncating
     // the whole traversal. Providers without start_after retain a signed total
@@ -790,9 +794,11 @@ where
             position: None,
         },
     };
-    let resume_position = supports_start_after
-        .then_some(cursor.position.as_deref())
-        .flatten();
+    // Start in the backend's continuation order on the first page too. For
+    // example, FS streams in filesystem/postorder without start_after but uses
+    // lexicographic order when it is present. Switching order after page one
+    // would skip or repeat entries even when the filesystem is unchanged.
+    let resume_position = supports_start_after.then_some(cursor.position.as_deref().unwrap_or(""));
     let skip_count = if supports_start_after {
         0
     } else {
@@ -909,7 +915,7 @@ pub async fn write_full_with_user_metadata(
     user_metadata: Option<HashMap<String, String>>,
 ) -> Result<()> {
     let user_metadata = sanitize_user_metadata(user_metadata);
-    if user_metadata.is_some() && !op.info().capability().write_with_user_metadata {
+    if user_metadata.is_some() && !op.info().capability().write_with_user_metadata() {
         return Err(crate::models::CoreError::Config(
             "storage backend does not support user metadata writes".into(),
         ));
@@ -970,9 +976,8 @@ pub fn validate_write_options(
         ));
     }
     let capability = op.info().capability();
-    if (!overwrite && !capability.write_with_if_not_exists)
-        || (content_type.is_some() && !capability.write_with_content_type)
-        || (has_user_metadata && !capability.write_with_user_metadata)
+    if (!overwrite && !capability.write_with_if_not_exists())
+        || (has_user_metadata && !capability.write_with_user_metadata())
     {
         return Err(opendal::Error::new(
             ErrorKind::Unsupported,
@@ -984,7 +989,8 @@ pub fn validate_write_options(
 }
 
 /// Write bytes with explicit create/overwrite semantics and capability-checked
-/// metadata. Validation happens before the backend writer is opened.
+/// user metadata. Content-Type is forwarded as best-effort presentation metadata,
+/// matching OpenDAL's contract. Validation happens before the writer is opened.
 pub async fn write_full_with_options(
     op: &Operator,
     path: &str,
@@ -2012,7 +2018,7 @@ where
         .into());
     }
 
-    if to_op.info().capability().rename {
+    if to_op.info().capability().rename() {
         return transactional_create_transfer(
             from_op,
             to_op,
@@ -2339,7 +2345,7 @@ where
     C: Fn() -> bool + Sync,
 {
     let capabilities = to_op.info().capability();
-    if !capabilities.rename || !capabilities.delete {
+    if !capabilities.rename() || !capabilities.delete() {
         return Err(crate::models::CoreError::Config(
             "safe transactional overwrite is unsupported by this backend".to_string(),
         ));
@@ -3087,7 +3093,7 @@ where
         Err(error) => return Err(error.into()),
     };
     let capabilities = op.info().capability();
-    if !capabilities.rename {
+    if !capabilities.rename() {
         if target_exists {
             return Err(crate::models::CoreError::Config(
                 "safe overwrite is unsupported by this backend".to_string(),
@@ -3985,6 +3991,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filesystem_pages_keep_continuation_order_from_the_first_page() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("allowed/nested")).unwrap();
+        std::fs::create_dir_all(root.path().join("private/nested")).unwrap();
+        // Creation order must not determine either the first page or its
+        // continuation. Ordinary FS recursive traversal is also postorder.
+        for index in (0..24).rev() {
+            for path in [
+                format!("allowed/nested/{index:03}.txt"),
+                format!("private/nested/{index:03}.txt"),
+                format!("top-{index:03}.txt"),
+            ] {
+                std::fs::write(root.path().join(path), b"fixture").unwrap();
+            }
+        }
+        let op =
+            Operator::new(opendal::services::Fs::default().root(root.path().to_str().unwrap()))
+                .unwrap();
+        assert!(op.info().capability().list_with_start_after());
+
+        for recursive in [false, true] {
+            let mut expected = vec!["allowed/".to_string()];
+            if recursive {
+                expected.push("allowed/nested/".to_string());
+                expected.extend((0..24).map(|index| format!("allowed/nested/{index:03}.txt")));
+            }
+            expected.extend((0..24).map(|index| format!("top-{index:03}.txt")));
+            expected.sort();
+
+            let mut cursor = None;
+            let mut paths = Vec::new();
+            let mut pages = 0;
+            loop {
+                let page =
+                    list_entries_page_with_filter(&op, "/", 7, cursor, recursive, 22, |path| {
+                        Ok(!path.starts_with("private"))
+                    })
+                    .await
+                    .unwrap();
+                assert!(page.entries.len() <= 7);
+                assert!(!page.truncated);
+                paths.extend(page.entries.into_iter().map(|entry| entry.path));
+                cursor = page.next_cursor;
+                pages += 1;
+                assert!(pages < 20, "filesystem cursor must advance");
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(paths, expected, "recursive={recursive}");
+        }
+    }
+
+    #[tokio::test]
     async fn denied_heavy_pages_stop_at_scan_budget_and_resume() {
         let op = create_test_operator().await;
         for index in 0..300 {
@@ -4022,13 +4082,15 @@ mod tests {
 
     #[tokio::test]
     async fn filtered_recursive_replay_stops_at_signed_total_scan_ceiling() {
-        let op = create_test_operator().await;
-        assert!(!op.info().capability().list_with_start_after);
-        for index in 0..=MAX_PAGE_TOTAL_SCANNED {
-            op.write(&format!("denied-{index:05}.txt"), b"x".as_slice())
-                .await
-                .unwrap();
-        }
+        // Memory now supports start_after natively. Exercise replay with a
+        // backend that actually lacks it instead of depending on that detail.
+        let op = flat_sim_operator(
+            false,
+            (0..=MAX_PAGE_TOTAL_SCANNED)
+                .map(|index| (format!("denied-{index:05}.txt"), 1))
+                .collect(),
+        );
+        assert!(!op.info().capability().list_with_start_after());
 
         let mut cursor = None;
         let mut pages = 0usize;
@@ -4272,8 +4334,8 @@ mod tests {
 
     #[tokio::test]
     async fn write_full_with_user_metadata_rejects_unsupported_backends() {
-        let op = create_test_operator().await;
-        assert!(!op.info().capability().write_with_user_metadata);
+        let op = flat_sim_operator(false, std::collections::BTreeMap::new());
+        assert!(!op.info().capability().write_with_user_metadata());
 
         let err = write_full_with_user_metadata(
             &op,
@@ -4290,6 +4352,105 @@ mod tests {
         assert!(err
             .to_string()
             .contains("storage backend does not support user metadata writes"));
+        assert!(!op.exists("metadata.txt").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn oversized_user_metadata_is_rejected_without_creating_or_overwriting() {
+        let op = create_test_operator().await;
+        assert!(op.info().capability().write_with_user_metadata());
+        let metadata = HashMap::from([("note".to_string(), "x".repeat(usize::from(u16::MAX)))]);
+
+        // Public write options must return the compact-encoding error before
+        // opening a writer, without imposing an application-specific limit.
+        let error = write_full_with_user_metadata(
+            &op,
+            "new.txt",
+            b"must not be created",
+            Some(metadata.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::models::CoreError::Storage(ref error)
+                if error.kind() == ErrorKind::ConfigInvalid
+        ));
+        assert!(!op.exists("new.txt").await.unwrap());
+
+        op.write("existing.txt", "original").await.unwrap();
+        let error = write_full_with_options(
+            &op,
+            "existing.txt",
+            b"must not replace original".to_vec(),
+            true,
+            Some("text/plain"),
+            Some(metadata),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::models::CoreError::Storage(ref error)
+                if error.kind() == ErrorKind::ConfigInvalid
+        ));
+        assert_eq!(op.read("existing.txt").await.unwrap().to_vec(), b"original");
+    }
+
+    #[tokio::test]
+    async fn content_type_is_best_effort_without_weakening_create_only_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let op =
+            Operator::new(opendal::services::Fs::default().root(root.path().to_str().unwrap()))
+                .unwrap();
+
+        write_full_with_options(
+            &op,
+            "content.txt",
+            b"original".to_vec(),
+            false,
+            Some("text/plain; charset=utf-8"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(op.read("content.txt").await.unwrap().to_vec(), b"original");
+        assert!(op
+            .stat("content.txt")
+            .await
+            .unwrap()
+            .content_type()
+            .is_none());
+
+        let error = write_full_with_options(
+            &op,
+            "content.txt",
+            b"replacement".to_vec(),
+            false,
+            Some("text/plain"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::models::CoreError::Storage(ref error)
+                if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::ConditionNotMatch)
+        ));
+        assert_eq!(op.read("content.txt").await.unwrap().to_vec(), b"original");
+
+        let error = write_full_with_options(
+            &op,
+            "invalid.txt",
+            b"invalid content type".to_vec(),
+            false,
+            Some("text/plain\r\nX-Header: value"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, crate::models::CoreError::Config(_)));
+        assert!(!op.exists("invalid.txt").await.unwrap());
     }
 
     #[test]
@@ -4349,7 +4510,7 @@ mod tests {
             false,
             std::collections::BTreeMap::from([("oversized.bin".into(), 16 * 1024)]),
         );
-        service.capability.read = true;
+        service.capability = service.capability.with_read(true);
         service.ignored_range_chunks = Some(chunks_read.clone());
         let op = Operator::from_parts(
             opendal::OperationContext::default(),
@@ -5339,13 +5500,11 @@ mod tests {
             supports_start_after: bool,
             entries: std::collections::BTreeMap<String, u64>,
         ) -> Self {
-            let capability = opendal::Capability {
-                list: true,
-                list_with_recursive: true,
-                list_with_start_after: supports_start_after,
-                stat: true,
-                ..Default::default()
-            };
+            let capability = opendal::Capability::new()
+                .with_list(true)
+                .with_list_with_recursive(true)
+                .with_list_with_start_after(supports_start_after)
+                .with_stat(true);
             let info = opendal::raw::ServiceInfo::new(
                 "flat-sim",
                 "/",
@@ -5426,7 +5585,7 @@ mod tests {
                 self.listed_entries.fetch_add(1, Ordering::SeqCst);
                 return Ok(Some(opendal::raw::oio::Entry::new(
                     &path,
-                    opendal::Metadata::new(opendal::EntryMode::FILE).with_content_length(size),
+                    MetadataBuilder::file(size).build(),
                 )));
             }
         }
@@ -5438,6 +5597,7 @@ mod tests {
         type Lister = opendal::raw::oio::HierarchyLister<FlatSimLister>;
         type Deleter = ();
         type Copier = ();
+        type Composer = ();
 
         fn info(&self) -> opendal::raw::ServiceInfo {
             self.info.clone()
@@ -5445,6 +5605,10 @@ mod tests {
 
         fn capability(&self) -> opendal::Capability {
             self.capability
+        }
+
+        fn hints(&self) -> opendal::Hints {
+            opendal::Hints::new().with_file_and_dir_coexist(true)
         }
 
         async fn create_dir(
@@ -5467,13 +5631,11 @@ mod tests {
         ) -> opendal::Result<opendal::raw::RpStat> {
             let path = path.trim_end_matches('/');
             if path.is_empty() {
-                return Ok(opendal::raw::RpStat::new(opendal::Metadata::new(
-                    opendal::EntryMode::DIR,
-                )));
+                return Ok(opendal::raw::RpStat::new(MetadataBuilder::dir().build()));
             }
             match self.entries.get(path) {
                 Some(size) => Ok(opendal::raw::RpStat::new(
-                    opendal::Metadata::new(opendal::EntryMode::FILE).with_content_length(*size),
+                    MetadataBuilder::file(*size).build(),
                 )),
                 None => Err(opendal::Error::new(
                     opendal::ErrorKind::NotFound,
@@ -5545,7 +5707,6 @@ mod tests {
             _: &str,
             _: &str,
             _: opendal::raw::OpCopy,
-            _: opendal::raw::OpCopier,
         ) -> opendal::Result<Self::Copier> {
             Err(opendal::Error::new(
                 opendal::ErrorKind::Unsupported,

@@ -256,7 +256,7 @@ mod tests {
     #[tokio::test]
     async fn publication_receipts_are_create_only_and_integrity_checked() {
         let op = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
-        assert!(op.info().capability().write_with_if_not_exists);
+        assert!(op.info().capability().write_with_if_not_exists());
         let path = "tasks/task/publish-receipt-publication.json";
         let bytes = b"{\"publicationId\":\"publication\"}\n";
 

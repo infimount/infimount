@@ -397,19 +397,19 @@ fn load_context(
     let source_op = state.operator_for_storage_id(&source_storage.id)?;
     let workspace_op = state.operator_for_storage_id(&workspace_storage.id)?;
     let source_caps = source_op.info().capability();
-    if !source_caps.stat || !source_caps.read || !source_caps.list {
+    if !source_caps.stat() || !source_caps.read() || !source_caps.list() {
         return Err(CoreError::Config(
             "Agent Task source storage lacks required read/list capabilities".to_string(),
         ));
     }
     let workspace_caps = workspace_op.info().capability();
-    if !workspace_caps.stat
-        || !workspace_caps.read
-        || !workspace_caps.write
-        || !workspace_caps.create_dir
-        || !workspace_caps.list
-        || !workspace_caps.delete
-        || !workspace_caps.rename
+    if !workspace_caps.stat()
+        || !workspace_caps.read()
+        || !workspace_caps.write()
+        || !workspace_caps.create_dir()
+        || !workspace_caps.list()
+        || !workspace_caps.delete()
+        || !workspace_caps.rename()
     {
         return Err(CoreError::Config(
             "Agent Task local workspace lacks required package capabilities".to_string(),

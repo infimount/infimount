@@ -230,7 +230,7 @@ binary or SDK.
 Supply the exact pinned Silo executable and the built production service:
 
 ```bash
-cargo +1.94.0 build -p infimount_hosted --locked
+cargo +1.95.0 build -p infimount_hosted --locked
 python scripts/qualify-hosted-presign.py \
   --binary target/debug/infimount-hosted \
   --provider-binary /tmp/infimount-silo-20261112 \

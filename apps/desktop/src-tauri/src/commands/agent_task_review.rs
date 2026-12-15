@@ -794,7 +794,7 @@ fn load_review_context(
 
     let op = state.operator_for_storage_id(&storage.id)?;
     let capabilities = op.info().capability();
-    if !capabilities.stat || !capabilities.read || !capabilities.list {
+    if !capabilities.stat() || !capabilities.read() || !capabilities.list() {
         return Err(CoreError::Config(
             "Agent Task workspace lacks required read/list capabilities for output review".into(),
         ));

@@ -215,7 +215,7 @@ pub async fn write_file(
 
 /// Whether the backend can guarantee an atomic create-if-absent write.
 pub(crate) fn supports_atomic_no_overwrite(capability: &opendal::Capability) -> bool {
-    capability.write_with_if_not_exists
+    capability.write_with_if_not_exists()
 }
 
 pub(crate) fn validate_content_type(content_type: Option<&str>) -> McpResult<()> {

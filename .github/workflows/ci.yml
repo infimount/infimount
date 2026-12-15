@@ -66,19 +66,19 @@ jobs:
         run: node --test scripts/qualify-openai-hosted-synthetic.test.mjs
 
   msrv:
-    name: Rust MSRV 1.94.0
+    name: Rust MSRV
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install Rust 1.94.0
-        uses: dtolnay/rust-toolchain@1.94.0
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@1.95.0
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: msrv-1.94.0
+          key: msrv-1.95.0
 
       - name: Install Linux dependencies
         run: bash scripts/ci-apt-install.sh libgtk-3-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
@@ -87,10 +87,10 @@ jobs:
         run: node scripts/prepare-mcp-sidecar.mjs
 
       - name: Check workspace with exact MSRV
-        run: cargo +1.94.0 check --workspace --all-targets --locked
+        run: cargo +1.95.0 check --workspace --all-targets --locked
 
       - name: Check opt-in Claude qualification feature (not release enabled)
-        run: cargo +1.94.0 check -p infimount --all-targets --features claude-pilot --locked
+        run: cargo +1.95.0 check -p infimount --all-targets --features claude-pilot --locked
 
 
   check-macos-control:
@@ -100,19 +100,30 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install Rust 1.94.0
-        uses: dtolnay/rust-toolchain@1.94.0
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@1.95.0
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-control-msrv-1.94.0
+          key: macos-control-msrv-1.95.0
 
       - name: Compile default control crate and tests
-        run: cargo +1.94.0 check -p infimount_control --all-targets --locked
+        run: cargo +1.95.0 check -p infimount_control --all-targets --locked
 
       - name: Test private exclusive file creation
-        run: cargo +1.94.0 test -p infimount_control --locked exclusive_file_create_preserves_private_mode_and_existing_bytes
+        run: cargo +1.95.0 test -p infimount_control --locked exclusive_file_create_preserves_private_mode_and_existing_bytes
+
+      - name: Install Node.js for native sidecar preparation
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Prepare native macOS MCP sidecar and checksum resource
+        run: node scripts/prepare-mcp-sidecar.mjs
+
+      - name: Compile native macOS desktop with exact MSRV
+        run: cargo +1.95.0 check -p infimount --all-targets --locked
 
   updater-windows-v2:
     name: Windows v2 Updater (ZIP-free)
@@ -121,8 +132,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install Rust 1.94.0
-        uses: dtolnay/rust-toolchain@1.94.0
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@1.95.0
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -138,7 +149,7 @@ jobs:
         run: node scripts/prepare-mcp-sidecar.mjs
 
       - name: Compile Windows desktop with v2 updater and no legacy ZIP
-        run: cargo +1.94.0 check -p infimount --target x86_64-pc-windows-msvc --locked
+        run: cargo +1.95.0 check -p infimount --target x86_64-pc-windows-msvc --locked
 
   check-rust:
     name: Rust Core & Tauri

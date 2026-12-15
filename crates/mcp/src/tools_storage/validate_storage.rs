@@ -98,7 +98,7 @@ async fn validate_with_operator(
     let validation = timeout(
         Duration::from_secs(VALIDATE_STORAGE_TIMEOUT_SECONDS),
         async {
-            if caps.list {
+            if caps.list() {
                 let _ = op.lister("").await?;
             } else {
                 let _ = op.stat("").await?;
@@ -149,16 +149,16 @@ fn storage_capabilities(storage: &StorageRecord, op: &opendal::Operator) -> Stor
     }
 
     StorageCapabilities {
-        list: caps.list,
-        stat: caps.stat,
-        read: caps.read,
-        write: caps.write,
-        delete: caps.delete,
-        copy: caps.copy,
-        rename: caps.rename,
-        presign_read: caps.presign_read,
-        create_dir: caps.create_dir,
-        write_with_user_metadata: caps.write_with_user_metadata,
+        list: caps.list(),
+        stat: caps.stat(),
+        read: caps.read(),
+        write: caps.write(),
+        delete: caps.delete(),
+        copy: caps.copy(),
+        rename: caps.rename(),
+        presign_read: caps.presign_read(),
+        create_dir: caps.create_dir(),
+        write_with_user_metadata: caps.write_with_user_metadata(),
         list_with_versions: versioning_caps.list_with_versions,
         read_with_version: versioning_caps.read_with_version,
         delete_with_version: versioning_caps.delete_with_version,

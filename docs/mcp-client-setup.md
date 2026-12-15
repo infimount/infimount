@@ -199,7 +199,7 @@ Current tool groups include:
 Version listing and write operations are bounded for safety:
 
 - `list_versions` scans at most 10,000 versions per path, returns at most 1,000 per page, and reports `truncated: true` when more versions may exist. Pagination uses a signed cursor bound to the storage, path, and storage revision.
-- `write_file` is disabled by default. Send UTF-8 text with the default `encoding: "utf-8"`, or binary files (images, spreadsheets, archives) as standard padded base64 with `encoding: "base64"`. Limits apply to decoded bytes. `read_file` with `as_text: false` returns the same base64 form. No-overwrite writes require an atomic create-if-absent-capable backend. Unsupported write guarantees or metadata return `ERR_BACKEND_UNSUPPORTED` before parent directories or files are created.
+- `write_file` is disabled by default. Send UTF-8 text with the default `encoding: "utf-8"`, or binary files (images, spreadsheets, archives) as standard padded base64 with `encoding: "base64"`. Limits apply to decoded bytes. `read_file` with `as_text: false` returns the same base64 form. No-overwrite writes require an atomic create-if-absent-capable backend. Unsupported write guarantees or user metadata return `ERR_BACKEND_UNSUPPORTED` before parent directories or files are created. Content type follows the best-effort behavior described below.
 
 ### File byte limits and content type
 
@@ -235,10 +235,11 @@ and directories inside that task's output prefix. Task writes default to
 
 `write_file` accepts optional `content_type`, for example `image/png` or
 `text/plain; charset=utf-8`. It must be a valid ASCII media type of at most 255
-bytes. The backend must advertise OpenDAL `write_with_content_type`, and the
-value is passed to that writer. A local filesystem cannot persist this object
-metadata and rejects an explicit content type. Omitting the field preserves
-the existing write behavior.
+bytes. The value is a best-effort presentation hint passed to the writer. A
+backend may omit or replace it. For example, the local filesystem accepts the
+write without retaining a content type. Use `stat_path` after writing when a
+workflow requires a particular stored value. User metadata and atomic
+no-overwrite guarantees retain their capability checks.
 
 `read_file` and `read_file_version` include optional `content_type` when the
 backend returns a valid value in its metadata. The field is absent when the

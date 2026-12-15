@@ -254,7 +254,7 @@ mod tests {
         .expect("operator should build");
         let caps = get_capabilities(&op);
         assert!(!caps.read_with_version);
-        assert!(op.info().capability().copy);
+        assert!(op.info().capability().copy());
         assert!(!caps.presign_read);
     }
 
@@ -285,10 +285,10 @@ mod tests {
             let op = build_operator_from_config(&storage(backend, config))
                 .expect("operator should build");
             let caps = get_capabilities(&op);
-            assert!(op.info().capability().copy);
-            assert!(op.info().capability().rename);
+            assert!(op.info().capability().copy());
+            assert!(op.info().capability().rename());
             assert!(!caps.presign_read);
-            assert_eq!(op.info().capability().list_with_versions, versions);
+            assert_eq!(op.info().capability().list_with_versions(), versions);
         }
     }
 

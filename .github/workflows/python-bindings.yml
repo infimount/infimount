@@ -16,6 +16,7 @@ on:
       - "python/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "scripts/check-distribution-assets.py"
       - "scripts/build-python-sdist.py"
       - "scripts/test-python-sdist.py"
@@ -29,6 +30,7 @@ on:
       - "python/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "scripts/check-distribution-assets.py"
       - "scripts/build-python-sdist.py"
       - "scripts/test-python-sdist.py"
@@ -89,7 +91,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           maturin-version: "v1.16.0"
-          rust-toolchain: "1.94.0"
+          rust-toolchain: "1.95.0"
           target: ${{ matrix.target }}
           manylinux: "2_28"
           working-directory: python
@@ -125,7 +127,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -140,13 +142,13 @@ jobs:
         run: node scripts/sync-release-version.mjs "$RELEASE_TAG"
       - name: Strict Rust checks for the governed binding
         run: |
-          cargo +1.94.0 clippy -p infimount_python --all-targets --locked -- -D warnings
-          cargo +1.94.0 test -p infimount_python --locked
+          cargo +1.95.0 clippy -p infimount_python --all-targets --locked -- -D warnings
+          cargo +1.95.0 test -p infimount_python --locked
       - name: Build source archive and rebuild outside the checkout
         run: |
           set -euo pipefail
           python -m pip install 'maturin==1.16.0'
-          cargo +1.94.0 fetch --locked
+          cargo +1.95.0 fetch --locked
           python scripts/test-python-sdist.py -v
           python scripts/build-python-sdist.py --out python/dist
           mkdir -p "$RUNNER_TEMP/python-source-rebuild"

@@ -13,7 +13,7 @@ the actual storage deployment before making the corresponding claim.
 
 ## Run the gate
 
-The VM must already have `nfs-kernel-server`, `nfs-common`, `strace`, Rust 1.94.0,
+The VM must already have `nfs-kernel-server`, `nfs-common`, `strace`, Rust 1.95.0,
 the hosted Python fixture dependencies, and the built
 `target/debug/infimount-hosted` executable.
 Provide the PostgreSQL qualification URL in `INFIMOUNT_TEST_POSTGRES_URL`, or one

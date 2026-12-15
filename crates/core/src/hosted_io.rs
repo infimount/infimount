@@ -925,16 +925,12 @@ pub async fn publish_stage_checked<F>(
 where
     F: Fn() -> Result<()>,
 {
-    if !stage.finished || !destination.info().capability().write_with_if_not_exists {
+    if !stage.finished || !destination.info().capability().write_with_if_not_exists() {
         return Err(CoreError::Config(
             "safe create-only writes are unsupported".into(),
         ));
     }
-    if content_type.is_some() && !destination.info().capability().write_with_content_type {
-        return Err(CoreError::Config(
-            "content type writes are unsupported".into(),
-        ));
-    }
+    crate::operations::validate_write_options(destination, false, content_type, false)?;
     check()?;
     let mut reader = stage.reader_with_retention(
         0,
@@ -1671,11 +1667,15 @@ mod tests {
         type Lister = opendal::raw::oio::Lister;
         type Deleter = opendal::raw::oio::Deleter;
         type Copier = opendal::raw::oio::Copier;
+        type Composer = opendal::raw::oio::Composer;
         fn info(&self) -> opendal::raw::ServiceInfo {
             self.inner.info()
         }
         fn capability(&self) -> opendal::Capability {
             self.inner.capability()
+        }
+        fn hints(&self) -> opendal::Hints {
+            self.inner.hints()
         }
         async fn create_dir(
             &self,
@@ -1729,9 +1729,16 @@ mod tests {
             from: &str,
             to: &str,
             args: opendal::raw::OpCopy,
-            options: opendal::raw::OpCopier,
         ) -> opendal::Result<Self::Copier> {
-            self.inner.copy(ctx, from, to, args, options)
+            self.inner.copy(ctx, from, to, args)
+        }
+        fn compose(
+            &self,
+            ctx: &opendal::OperationContext,
+            to: &str,
+            args: opendal::raw::OpCompose,
+        ) -> opendal::Result<Self::Composer> {
+            self.inner.compose(ctx, to, args)
         }
         async fn rename(
             &self,

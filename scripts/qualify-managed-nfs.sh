@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Ubuntu VM qualification, not an installer or a production export recipe.
-# Requires nfs-kernel-server, nfs-common, strace, Rust 1.94.0, the Python fixture dependencies,
+# Requires nfs-kernel-server, nfs-common, strace, Rust 1.95.0, the Python fixture dependencies,
 # a built hosted binary, and a disposable PostgreSQL admin URL in the test env.
 set -euo pipefail
 
@@ -138,14 +138,14 @@ export INFIMOUNT_TEST_MANAGED_FILE_ROOT="$NFS_TEST_PRIMARY"
 export INFIMOUNT_TEST_MANAGED_FILE_PEER="$NFS_TEST_PEER"
 # Compile before tracing so a failure tail contains namespace activity rather
 # than compiler output. Use the same pinned toolchain as the hosted release gate.
-cargo +1.94.0 test -p infimount_core managed_file::tests --no-run --locked
+cargo +1.95.0 test -p infimount_core managed_file::tests --no-run --locked
 if ! strace -f -qq -o "$NFS_TEST_FIXTURE/namespace.trace" \
   -e trace=openat,statx,linkat,unlinkat,renameat,fsync,close,mkdirat \
-  cargo +1.94.0 test -p infimount_core managed_file::tests::same_payload_race_returns_one_portable_reference --locked; then
+  cargo +1.95.0 test -p infimount_core managed_file::tests::same_payload_race_returns_one_portable_reference --locked; then
   tail -n 350 "$NFS_TEST_FIXTURE/namespace.trace" >&2
   exit 1
 fi
-cargo +1.94.0 test -p infimount_core managed_file::tests --locked
+cargo +1.95.0 test -p infimount_core managed_file::tests --locked
 "$NFS_TEST_PYTHON" scripts/qualify-hosted-replicated.py \
   --backend file --content-root "$NFS_TEST_PRIMARY" \
   --binary "$NFS_TEST_BINARY" --report "$NFS_TEST_REPORT"
